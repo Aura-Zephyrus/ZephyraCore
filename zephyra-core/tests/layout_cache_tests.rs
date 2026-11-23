@@ -133,17 +133,38 @@ impl Fixture {
 /// 子项数量。
 const N: usize = 6;
 
-/// R2/D15：measure 缓存键包含视口。窗口尺寸变化会改变视口，因此会重测。
+/// 只改**高度**不得重测子树。
+///
+/// 这是 `layout.rs` 里 `Stack::child_constraints` 注释（两处）引用的门禁，原先缺失。
+/// 纵向堆叠的子项在主轴（高度）上拿的是 `INFINITY`，交叉轴（宽度）不变 ⇒
+/// 高度从 600 改到 700 时子项约束一个字都没变 ⇒ 缓存命中 ⇒ 0 次整形。
+/// 视口**不参与**测量缓存键（`Node::cached_measure`）：把它放进键会让每次高度
+/// 变化都误伤整棵树，那正是本测试钉住的退化。
 #[test]
-fn viewport_change_remeasures_subtree() {
+fn height_only_change_does_not_remeasure_subtree() {
     let mut f = Fixture::new(N);
     let first = f.layout((800.0, 600.0));
     assert!(first > 0, "首趟必然要测量（实际 {first}）");
 
     let second = f.layout((800.0, 700.0));
     assert_eq!(
-        second, first,
-        "R2/D15: 视口变化使缓存键变化，应重测；实际 {second}，首趟 {first}"
+        second, 0,
+        "只改高度时子项约束不变，应整段命中缓存；实际新增 {second} 次整形"
+    );
+}
+
+/// 视口变化**若能改变约束**（这里是宽度）仍然必须重测。
+///
+/// 与 `width_change_remeasures_subtree` 配对，证明「视口不入键」不等于
+/// 「约束不入键」：约束仍然是缓存键，宽度变化照旧让每节点重测。
+#[test]
+fn viewport_change_that_alters_constraints_remeasures() {
+    let mut f = Fixture::new(N);
+    let first = f.layout((800.0, 600.0));
+    let again = f.layout((900.0, 600.0));
+    assert_eq!(
+        again, first,
+        "宽度变化改变约束，必须重测（首趟 {first}、本次 {again}）"
     );
 }
 

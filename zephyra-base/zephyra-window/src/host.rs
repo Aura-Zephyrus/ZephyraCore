@@ -30,7 +30,7 @@ pub enum HostEventOutcome {
 /// N 个窗口会互相覆盖 —— 最后一个说话的那个决定整个循环，而它可能恰好是
 /// 空闲的那个。所以宿主只**报告**自己的需要，由 [`crate::WindowSet`] 聚合后
 /// 设置一次。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct HostTick {
     /// 本 tick 真的画了一帧（仅用于 trace / 统计）。
     pub painted: bool,
@@ -40,8 +40,27 @@ pub struct HostTick {
     pub device_dead: bool,
     /// 调试桥有客户端：要求连续轮询。
     pub wants_poll: bool,
+    /// 窗口当前是否可见（未最小化、未被完全遮挡）。
+    ///
+    /// 默认 `true`：非 winit 宿主（测试替身 / CPU-only）不受影响。可见性由
+    /// winit 宿主在 `handle_event` 里从 `Occluded` / 最小化状态写入，
+    /// `WindowSet::aggregate_tick` 据此把隐藏窗口从 `ControlFlow::Poll` 摘下来。
+    pub visible: bool,
     /// 没有别的事情时，最早该被唤醒的时刻。
     pub wake_at: Option<Instant>,
+}
+
+impl Default for HostTick {
+    fn default() -> Self {
+        Self {
+            painted: false,
+            busy: false,
+            device_dead: false,
+            wants_poll: false,
+            visible: true,
+            wake_at: None,
+        }
+    }
 }
 
 /// 单个窗口的宿主。
@@ -94,6 +113,12 @@ pub trait WindowHost {
 
     /// 设置标题。
     fn set_title(&mut self, title: &str);
+
+    /// 最小化 / 还原本窗口。
+    ///
+    /// 真实宿主转发给 `winit::window::Window::set_minimized`。默认空实现 ——
+    /// 测试替身与无窗口宿主无需处理，因此这是一次向后兼容的增量改动。
+    fn set_minimized(&mut self, _minimized: bool) {}
 
     /// 请求重绘。
     fn request_redraw(&self);

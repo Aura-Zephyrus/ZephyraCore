@@ -112,6 +112,34 @@ impl Node {
         self.num(key, ctx).unwrap_or(default)
     }
 
+    /// 绘制层序（P3 / G58，`z-index`）。`auto` 映射为中性 0。
+    /// 只影响 `DisplayList` 的排序，不改布局盒，因此是 repaint-only 键。
+    pub fn z_index(&self, ctx: Context<'_>) -> i32 {
+        self.prop::<crate::layout_extra::ZIndex>(&crate::props::Z_INDEX, ctx)
+            .map(|z| z.z())
+            .unwrap_or(0)
+    }
+
+    /// 文字阴影：同时支持 `#hex` 载荷与 `@token` 载荷（P0 / G44）。
+    ///
+    /// `@token` 的颜色由当前主题解析；角色名拼错时返回 `None`（不静默回退成黑色）。
+    pub fn text_shadow(&self, ctx: Context<'_>) -> Option<crate::text::TextShadow> {
+        use crate::text::TextShadow;
+
+        if let Some(shadow) = self.prop::<TextShadow>(&crate::props::TEXT_SHADOW, ctx) {
+            return Some(shadow);
+        }
+        let token = self.prop::<crate::text::TextShadowToken>(&crate::props::TEXT_SHADOW, ctx)?;
+        let resource = PropertyValue::Resource(token.color_token.clone());
+        let resolved = crate::theme::resolve_resource(ctx.theme, &resource)?;
+        let color = resolved.get::<crate::core::Color>()?;
+        Some(TextShadow {
+            color,
+            offset: token.offset,
+            blur_sigma: token.blur_sigma,
+        })
+    }
+
     /// 文本样式（由本节点的文本属性合成，不含字体 —— 字体是宿主的事）。
     ///
     /// 所有新字段都通过 `PropertyValue::custom` 读取；结构化值由 `.zstyle` 解析器
@@ -120,7 +148,7 @@ impl Node {
         use crate::props as p;
         use crate::text::{
             LcdOrder, StrutStyle, TextAlign, TextDecoration, TextDecorationMode,
-            TextDecorationStyle, TextDirection, TextPath, TextShadow,
+            TextDecorationStyle, TextDirection, TextPath,
         };
 
         crate::text::TextStyle {
@@ -177,7 +205,7 @@ impl Node {
             ),
             decoration_offset: self.opt_num(&p::TEXT_DECORATION_OFFSET, ctx),
             embolden: self.opt_num(&p::TEXT_EMBOLDEN, ctx),
-            shadow: self.prop::<TextShadow>(&p::TEXT_SHADOW, ctx),
+            shadow: self.text_shadow(ctx),
             lcd: self.prop::<LcdOrder>(&p::TEXT_LCD, ctx),
         }
     }
@@ -399,22 +427,43 @@ impl Node {
     /// 绘制时 X 偏移（DIP）。
     ///
     /// 取本节点的值（不沿父链相加）—— 累加由绘制趟负责，理由同 [`Self::opacity`]。
+    /// P4/G14: 若写了 `translate: dx dy`，先按节点尺寸把百分比解析掉，再走既有
+    /// `TRANSLATE_X` 的权威路径；没有糖时行为与以前逐字节一致。
     pub fn translate_x(&self, ctx: Context<'_>) -> f32 {
+        if let Some(v) =
+            self.prop::<crate::transform_values::Translate2D>(&crate::props::TRANSLATE, ctx)
+        {
+            let rect = self.rect();
+            return v.as_split_px((rect.width, rect.height)).0;
+        }
         self.number_or(&crate::props::TRANSLATE_X, 0.0, ctx)
     }
 
     /// 绘制时 Y 偏移（DIP）。见 [`Self::translate_x`]。
     pub fn translate_y(&self, ctx: Context<'_>) -> f32 {
+        if let Some(v) =
+            self.prop::<crate::transform_values::Translate2D>(&crate::props::TRANSLATE, ctx)
+        {
+            let rect = self.rect();
+            return v.as_split_px((rect.width, rect.height)).1;
+        }
         self.number_or(&crate::props::TRANSLATE_Y, 0.0, ctx)
     }
 
     /// 绘制时 X 缩放（以元素中心为原点）。见 [`crate::props::SCALE_X`]。
+    /// P4/G15: `scale: x y` 糖按 `as_split()` 展开，仍由同一处消毒。
     pub fn scale_x(&self, ctx: Context<'_>) -> f32 {
+        if let Some(v) = self.prop::<crate::transform_values::Scale2D>(&crate::props::SCALE, ctx) {
+            return sanitized_scale(v.as_split().0);
+        }
         sanitized_scale(self.number_or(&crate::props::SCALE_X, 1.0, ctx))
     }
 
     /// 绘制时 Y 缩放。见 [`Self::scale_x`]。
     pub fn scale_y(&self, ctx: Context<'_>) -> f32 {
+        if let Some(v) = self.prop::<crate::transform_values::Scale2D>(&crate::props::SCALE, ctx) {
+            return sanitized_scale(v.as_split().1);
+        }
         sanitized_scale(self.number_or(&crate::props::SCALE_Y, 1.0, ctx))
     }
 

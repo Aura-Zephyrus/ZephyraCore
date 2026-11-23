@@ -2,7 +2,7 @@
 name = "zephyra-winit-d3d12"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 rust-version = "1.87"
 description = "ZephyraUI 的 D3D12 渲染后端"
 

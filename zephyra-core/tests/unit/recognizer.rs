@@ -2,7 +2,7 @@
 // 模块路径不变（src 里的声明用 #[path] 指过来），所以 use super::* 与私有可见性都照旧。
 
 use super::*;
-use crate::input::pointer::PointerSource;
+use crate::input::pointer::{PointerSource, DEFAULT_POINTER_PRESSURE, UNKNOWN_CONTACT_SIZE};
 
 fn ev(id: u64, x: f32, y: f32, phase: PointerPhase) -> PointerEvent {
     PointerEvent {
@@ -13,6 +13,9 @@ fn ev(id: u64, x: f32, y: f32, phase: PointerPhase) -> PointerEvent {
         source: PointerSource::Touch,
         // 时刻：默认单调递增（静态手势的时长判据需要它）。
         time_ms: id * 16,
+        pressure: DEFAULT_POINTER_PRESSURE,
+        contact_width: UNKNOWN_CONTACT_SIZE,
+        contact_height: UNKNOWN_CONTACT_SIZE,
     }
 }
 

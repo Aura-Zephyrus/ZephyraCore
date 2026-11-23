@@ -229,10 +229,16 @@ fn parse_items(toks: &[Tok]) -> Option<Vec<Item>> {
                 loop {
                     match toks.get(i) {
                         Some(Tok::Text(t)) => {
-                            if !sel.is_empty() {
+                            if !sel.is_empty() && !sel.ends_with(':') {
                                 sel.push(' ');
                             }
                             sel.push_str(t);
+                            i += 1;
+                        }
+                        // P1: 伪状态选择器 `control.button:focused` 里的 `:`。
+                        // 它只在 `{` 之前出现，不会和声明里的 `name:` 混淆。
+                        Some(Tok::Colon) => {
+                            sel.push(':');
                             i += 1;
                         }
                         Some(Tok::Open) => {

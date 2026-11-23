@@ -11,9 +11,15 @@
 //!
 //! # 平台 surface
 //!
-//! - Linux：**Wayland surface**（WSLg 原生合成路径；实测避开 X11 + libxkbcommon-x11）。
+//! - Linux：**Wayland surface only**（WSLg 原生合成路径；实测避开 X11 + libxkbcommon-x11）。
 //!   `current_extent` 在 Wayland 上可为 `u32::MAX`，extent 由应用给（`window.inner_size()`）。
+//!   X11（`VK_KHR_xlib_surface` / `VK_KHR_xcb_surface`）**尚未接**：winit 给出 X11 handle 时
+//!   `wayland_handles()` 会明确报错，而不是静默建出错误的 surface。
 //! - Windows：**Win32 surface**（`VK_KHR_win32_surface`），使本 crate 在当前 Windows Vulkan 环境可运行。
+//! - macOS：**未实现 GPU surface**。窗口（winit/AppKit）能建，但这里没有
+//!   `VK_EXT_metal_surface` / `VK_MVK_macos_surface` 的扩展选择与句柄转换，
+//!   [`Surface::new`] 会返回明确错误。MoltenVK 也可用于别的程序，本 crate 没接；
+//!   也没有独立的 Metal 渲染后端。见 `docs/CROSS_PLATFORM_STATUS.md`。
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -322,6 +328,9 @@ impl Device {
         ext_names.push(std::ffi::CString::new("VK_KHR_wayland_surface").unwrap());
         #[cfg(windows)]
         ext_names.push(std::ffi::CString::new("VK_KHR_win32_surface").unwrap());
+        // macOS 这里只启用 VK_KHR_surface：WSI 的具体扩展（VK_EXT_metal_surface /
+        // VK_MVK_macos_surface）尚未接入，Surface::new 会直接返回「未实现」。
+        // 不假装支持一个没有对应 surface 创建路径的扩展。
         let layer_name = std::ffi::CString::new("VK_LAYER_KHRONOS_validation").unwrap();
         let validation_available = debug_on
             && entry
@@ -1021,7 +1030,22 @@ fn create_platform_surface(
         }
         .map_err(|e| SurfaceError::new("vkCreateWin32SurfaceKHR", e.to_string()))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (device, window);
+        // 不是「驱动没装」这种可恢复错误：本 crate 根本没有 macOS 的 WSI 分支。
+        // MoltenVK 把 Vulkan 映射到 Metal，但要建 surface 仍需选
+        // VK_EXT_metal_surface（或 VK_MVK_macos_surface）并把 winit 的 AppKit
+        // NSView 转成 CAMetalLayer —— 这段尚未实现，也没有 Metal 渲染后端。
+        // 明确报错，避免「窗口开得出来、画面永远是空的」这种无声失败。
+        Err(SurfaceError::new(
+            "macOS surface",
+            "not implemented: no VK_EXT_metal_surface / VK_MVK_macos_surface \
+             WSI (MoltenVK not wired); no Metal renderer backend. \
+             Use Windows (D3D11/D3D12/Vulkan) or Linux/Wayland (Vulkan) instead",
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (device, window);
         Err(SurfaceError::new(

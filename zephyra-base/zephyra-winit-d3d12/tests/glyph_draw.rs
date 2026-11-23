@@ -322,3 +322,63 @@ fn count_non_clear(pixels: &[u8]) -> usize {
         .filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8)
         .count()
 }
+
+/// H1 的运行时判别器：>300 个互不相同的汉字**强制图集 LRU 淘汰 + 整张重排**，
+/// 上传后把 GPU 图集纹理逐字节读回，与 CPU 那份位图比对。
+///
+/// - 字节不等 ⇒ 图集上传这一环坏了（错误被吞掉 / 行距错 / 纹理状态错）；
+/// - 字节相等但画面仍错 ⇒ 上传是好的，问题在 UV 或着色器（H1 的另一半）。
+///
+/// 这里刻意**不做**「画面和 CPU 一样」的断言：`glyphs_on_gpu_match_cpu_reference_image`
+/// 负责那件事；本条只回答「上传的字节对不对」。
+#[test]
+#[ignore = "需要真 GPU。手动跑：--ignored --nocapture"]
+fn cjk_eviction_uploads_atlas_bytes_bit_for_bit() {
+    // 1024² RGBA 图集在 SDF 字形（含留白约 80px）下只装得下约 150~200 个；
+    // 336 个不同汉字必然多次触发 rebuild（每次重写所有幸存者的 uv）。
+    const DISTINCT: u32 = 336;
+    let lines: Vec<&'static str> = (0..DISTINCT)
+        .step_by(24)
+        .map(|start| {
+            let s: String = (start..(start + 24).min(DISTINCT))
+                .filter_map(|i| char::from_u32(0x4E00 + i))
+                .collect();
+            Box::leak(s.into_boxed_str()) as &'static str
+        })
+        .collect();
+    let lines: &'static [&'static str] = Box::leak(lines.into_boxed_slice());
+
+    let mut cpu = CpuHost::new(TextHeavy { lines }, (SIZE, SIZE));
+    let frame = cpu.frame();
+    let glyphs = glyph_quads(&cpu.batch());
+    assert!(
+        frame.render.quads > 0 && glyphs > 0,
+        "CJK 页没展开出任何字形四边形 —— 这次运行没有真正填充图集"
+    );
+    let cpu_atlas = cpu.atlas_pixels();
+    let atlas_side = cpu.atlas_size();
+    assert_eq!(
+        cpu_atlas.len(),
+        (atlas_side * atlas_side * 4) as usize,
+        "CPU 图集位图大小与边长不符 —— 逐字节比对没有意义"
+    );
+
+    let mut gpu = Gpu::new().expect("建不出 D3D12 设备");
+    let mut renderer = Renderer::new(&gpu.device, atlas_side, 1).expect("建渲染器");
+    gpu.begin_frame().expect("开帧失败");
+    renderer
+        .record_upload_atlas(gpu.list(), &cpu_atlas)
+        .expect("上传图集失败");
+    let staging = renderer
+        .record_readback_atlas(gpu.list())
+        .expect("记录图集回读失败");
+    gpu.submit().expect("提交失败");
+    gpu.wait_gpu().expect("等 GPU 失败");
+    let gpu_atlas = Offscreen::map(&staging, (atlas_side, atlas_side));
+
+    assert_eq!(
+        gpu_atlas, cpu_atlas,
+        "GPU 图集纹理字节与 CPU 位图不同 —— H1 确认：图集上传 / 纹理状态这一环坏了。\
+         若相等而画面仍错，则问题在 UV 或着色器"
+    );
+}

@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// 模块头把大小从 32 字节改为 40 字节 —— 这里锁住这个承诺，防止后续加字段
+/// 时文档与实现漂移（这是按值传递的热路径类型）。
+#[test]
+fn pointer_event_size_matches_documented_budget() {
+    assert_eq!(std::mem::size_of::<PointerEvent>(), 40);
+}
+
 #[test]
 fn down_move_up_lifecycle() {
     let mut t = PointerTable::new();

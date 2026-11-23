@@ -7,7 +7,7 @@
 //! 定位**：改路由只跑 `cargo test -p zephyra-core input::router`，改命中只跑
 //! `cargo test -p zephyra-core hit`。
 
-use crate::input::pointer::PointerPhase;
+use crate::input::pointer::{PointerPhase, DEFAULT_POINTER_PRESSURE, UNKNOWN_CONTACT_SIZE};
 // 本模块是 router 的子模块，可直接调用其私有的 RoutedEvents::push 来压测容量边界。
 use crate::input::router::{InputRouter, RoutedEvent, RoutedEvents, MAX_EVENTS_PER_INPUT};
 use crate::test_support::{ev, route, tree, two_buttons};
@@ -220,6 +220,9 @@ fn a_two_finger_pinch_is_reported_alongside_hover_changes() {
             phase: PointerPhase::Down,
             source: crate::input::pointer::PointerSource::Touch,
             time_ms: 0,
+            pressure: DEFAULT_POINTER_PRESSURE,
+            contact_width: UNKNOWN_CONTACT_SIZE,
+            contact_height: UNKNOWN_CONTACT_SIZE,
         },
     );
     let events = route(
@@ -232,6 +235,9 @@ fn a_two_finger_pinch_is_reported_alongside_hover_changes() {
             phase: PointerPhase::Down,
             source: crate::input::pointer::PointerSource::Touch,
             time_ms: 16,
+            pressure: DEFAULT_POINTER_PRESSURE,
+            contact_width: UNKNOWN_CONTACT_SIZE,
+            contact_height: UNKNOWN_CONTACT_SIZE,
         },
     );
     assert!(

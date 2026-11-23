@@ -42,6 +42,32 @@ fn already_formatted_stays_byte_identical() {
 }
 
 #[test]
+fn zstyle_coverage_spellings_round_trip_byte_identically() {
+    // P0–P5 的新写法：函数列表、@token、伪状态选择器、组合器、CSS 别名。
+    // 排版器只动空白，所以这些字节必须原样保留；IR 也必须解析无错。
+    let src = concat!(
+        "control.button:focused {\n",
+        "    box-shadow: 0 4px 8px #00000080;\n",
+        "    blend-mode: color-dodge;\n",
+        "    font-variation-settings: wght=700;\n",
+        "    font-feature-settings: tnum=1;\n",
+        "    z-index: 5;\n",
+        "    translate: 8px -4px;\n",
+        "    transform: rotate(30deg) scale(1.1);\n",
+        "    background: linear-gradient(90deg, @accent_fill 0%, transparent 100%);\n",
+        "}\n",
+        "\n",
+        "box.card > text.title {\n",
+        "    margin: 8px 12px;\n",
+        "}\n",
+    );
+    let out = format(src).expect("new spellings must be recognized by the formatter");
+    assert_eq!(out, src);
+    assert!(is_formatted(src));
+    same_ir(src, &out);
+}
+
+#[test]
 fn single_line_rule_expands() {
     let src = "box.page-guide    { direction: vertical; spacing: 24px; cross-align: stretch; }\n";
     let out = format(src).expect("one-line rule must be recognized");

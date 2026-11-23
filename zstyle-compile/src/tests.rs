@@ -113,6 +113,27 @@ fn advanced_text_properties_parse_into_typed_values() {
         .is_some());
 }
 
+/// 省略号属性只认带引号的字符串；裸 `true` / `none` 是编译错误。
+///
+/// `text-ellipsis` 必须与 `text-max-width` + `text-max-lines: 1` 同写才会真正补省略号，
+/// 这里只钉住值的形态：引号形式解析成 `Str`，裸布尔被拒。
+#[test]
+fn text_ellipsis_accepts_quoted_string_and_rejects_bare_bool() {
+    use std::sync::Arc;
+
+    let r = ok("control { text-ellipsis: \"…\"; }");
+    assert_eq!(
+        r.sheet.rules()[0].declarations[0]
+            .value
+            .get::<Arc<str>>()
+            .as_deref(),
+        Some("…")
+    );
+
+    let err = bad("control { text-ellipsis: true; }");
+    assert!(!err.is_empty(), "text-ellipsis: true 必须报错: {err}");
+}
+
 // ---------------------------------------------------------------------------
 //  正常路径
 // ---------------------------------------------------------------------------

@@ -553,9 +553,9 @@ impl Stack {
     ///
     /// # 为什么这一行就是 resize 便宜的**全部**原因
     ///
-    /// 测量缓存按「约束 + 视口」精确匹配（见 `Node::cached_measure`）。子项在堆叠轴上拿的是
-    /// 无穷，于是**只改窗口高度时，子项的约束一个字都没变** ⇒ 缓存命中 ⇒ 整段子树
-    /// 跳过测量，也就不再重新整形那几百行文字。
+    /// 测量缓存**只按约束**精确匹配（见 `Node::cached_measure`；视口不入键）。
+    /// 子项在堆叠轴上拿的是无穷，于是**只改窗口高度时，子项的约束一个字都没变**
+    /// ⇒ 缓存命中 ⇒ 整段子树跳过测量，也就不再重新整形那几百行文字。
     /// 门禁 `layout_cache_tests::height_only_change_does_not_remeasure_subtree` 钉的就是这一条。
     pub fn child_constraints(&self, deflated: Constraints) -> Constraints {
         match self.direction {
@@ -1026,7 +1026,10 @@ pub fn layout(node: &mut Node, bounds: Rect, ctx: Context<'_>) {
     // 窗口大小，于是所有 `Width` / `Height` 全部失效（子树内容再大也不缩）。
     // 根节点最终仍由 `arrange` 铺满 `bounds` —— 那是"填满窗口"的正确语义，
     // 但测量阶段必须允许内容小于窗口。
-    measure(
+    //
+    // 只有这里的根节点是**文档滚动容器**（Chrome `LayoutView`：由构造决定，
+    // 不是作者写 CSS 声明出来的）。后代一律不是，见 `measure_inner` 的形参。
+    measure_inner(
         node,
         Constraints {
             min: Size::new(0.0, 0.0),
@@ -1034,18 +1037,31 @@ pub fn layout(node: &mut Node, bounds: Rect, ctx: Context<'_>) {
         },
         &env,
         ctx,
+        true,
     );
     arrange(node, bounds, &env, ctx);
 }
 
 /// 测量并在必要时重排节点树，返回整棵树的内容尺寸。
 ///
-/// 测量结果按「约束 + 视口 → 结果」缓存：约束与视口不变则直接命中。
+/// 这是**普通节点**的入口：文档滚动容器只由 [`layout`] 标记，递归下去的后代
+/// 都走这里（`is_document_scroller = false`），行为与改动前逐字节一致。
+/// 测量结果按「约束 → 结果」缓存：约束不变则直接命中。
 pub fn measure(
     node: &mut Node,
     constraints: Constraints,
     env: &LayoutEnv,
     ctx: Context<'_>,
+) -> Size {
+    measure_inner(node, constraints, env, ctx, false)
+}
+
+fn measure_inner(
+    node: &mut Node,
+    constraints: Constraints,
+    env: &LayoutEnv,
+    ctx: Context<'_>,
+    is_document_scroller: bool,
 ) -> Size {
     if !node.subtree_needs_layout() {
         if let Some(size) = node.cached_measure(constraints, env.viewport) {
@@ -1054,22 +1070,44 @@ pub fn measure(
     }
     let padding = node.padding(ctx);
     let (own_w, own_h) = explicit_size(node, ctx);
-    // 滚动容器（`overflow: scroll / auto`）：视口尺寸由**显式** `width` / `height`
-    // 决定（没有显式尺寸时容器就等于内容大小，也就没什么可滚的）。
-    //
-    // ⚠ 这与 CSS 一致：`overflow` 不改变元素自己的尺寸，只改变**内容**的处理方式。
     let scrollable = node.overflow(ctx).scrollable();
+
+    // Chrome `layout_view.h:52-60` / `layout_view.cc:894-901`：LayoutView 的盒子
+    // 就是 initial containing block（视口），而且**由构造就是**文档滚动容器 ——
+    // 作者不用写 `overflow`，根写 `visible` 也照滚（`paint_layer_scrollable_area.
+    // cc:1414-1419`）。反过来，普通容器只有 `overflow: auto/scroll` 才建 scroller
+    // （`paint_layer_scrollable_area.cc:1788-1804`）—— 这就是菜单/卡片不会突然
+    // 变成滚动容器的闸门。
+    //
+    // 分工：root 身份只决定**视口来源**与**自身客户盒的固定尺寸**；子项主轴
+    // 约束仍按 `overflow` 走（flex 的 grow/shrink/换行保持原样，否则根节点上的
+    // flex 会失去分配能力，现有 flex 门禁测试会红）。
     let deflated = constraints.deflate(padding);
+    let viewport = if is_document_scroller {
+        // Chrome `layout_view.h:52-60`：ICB = 窗口视口，直接取，不经显式尺寸/父上界。
+        env.viewport
+    } else {
+        Size::new(
+            own_w.unwrap_or(deflated.max.width),
+            own_h.unwrap_or(deflated.max.height),
+        )
+    };
     let mut content = match node.flex(ctx) {
-        Some(flex) => measure_flex(node, constraints, flex, scrollable, env, ctx),
+        Some(flex) => measure_flex(
+            node,
+            constraints,
+            flex,
+            scrollable,
+            env,
+            ctx,
+            is_document_scroller,
+        ),
         None => {
             let stack = node.stack(ctx);
             // ⚠ `measure_stack` 收到的是**已扣内边距**的约束（它自己不扣）。
-            let child_c = if scrollable {
-                let viewport = Size::new(
-                    own_w.unwrap_or(deflated.max.width),
-                    own_h.unwrap_or(deflated.max.height),
-                );
+            // 文档滚动容器即使写 `visible` 也按 scroller 取子项约束（Chrome 同上）；
+            // 这与 stack 原本的「主轴 ∞ + 交叉轴有限」逐值相同，不改既有布局。
+            let child_c = if scrollable || is_document_scroller {
                 scroll_child_constraints(stack.direction, deflated, viewport)
             } else {
                 deflated
@@ -1082,15 +1120,18 @@ pub fn measure(
     if let Some(shaped) = &shaped {
         content = shaped.size;
     }
-    let (own_w, own_h) = explicit_size(node, ctx);
-    let result = MeasureResult {
-        size: Size::new(
-            pick_axis(own_w, content.width, Axis::Horizontal, constraints, padding),
-            pick_axis(own_h, content.height, Axis::Vertical, constraints, padding),
-        ),
-        content,
-    };
-    let size = result.size;
+    let mut size = Size::new(
+        pick_axis(own_w, content.width, Axis::Horizontal, constraints, padding),
+        pick_axis(own_h, content.height, Axis::Vertical, constraints, padding),
+    );
+    if is_document_scroller {
+        // Chrome `layout_view.cc:894-901`：`SetIsFixedInlineSize(true);
+        // SetIsFixedBlockSize(true); SetAvailableSize(initial_size=ICB)` ——
+        // 文档滚动容器的**客户盒恒等于 ICB**，与内容多小无关。宿主据此算
+        // `clientHeight` 与滚动条拇指；超出的部分只进 `content`，不撑大盒子。
+        size = env.viewport;
+    }
+    let result = MeasureResult { size, content };
     node.cache_measure(constraints, env.viewport, result);
     node.merge_dirty(Dirty::Layout);
     size
@@ -1126,8 +1167,11 @@ pub fn arrange(node: &mut Node, bounds: Rect, env: &LayoutEnv, ctx: Context<'_>)
     let padding = node.padding(ctx);
     let inner = bounds.inset(padding);
     if let Some(flex) = node.flex(ctx) {
-        // 滚动容器：主轴无界 —— 与测量趟同源（那边 `available_main = INFINITY`）。
-        // 两趟不同源的后果是「测量时一行、排列时两行」⇒ 行高算错。
+        // 滚动容器：主轴无界 —— 与测量趟同源（那边 `available_main = INFINITY`，
+        // 见 `measure_flex`）。文档滚动容器（布局树根）的盒子就是 `bounds` =
+        // 窗口视口（Chrome `layout_view.cc:894-901`），但它超出视口的内容仍由
+        // 子项的完整缓存尺寸落矩形、由窗口裁掉；视口不参与折行，两趟都按 ∞
+        // 折行才不会「测量时一行、排列时两行」⇒ 行高算错。
         let inner = if node.overflow(ctx).scrollable() {
             if flex.main_is_horizontal() {
                 Rect::new(inner.x, inner.y, f32::INFINITY, inner.height)
@@ -1355,7 +1399,8 @@ fn measure_stack(
 /// 滚动容器的**子项**约束。
 ///
 /// - **主轴**（滚动方向）：无界 —— 内容可以比视口大，超出部分被裁剪并可滚动。
-/// - **交叉轴**：按容器**自己的视口尺寸**收紧（没有显式尺寸就沿用父给的）。
+/// - **交叉轴**：按容器**自己的视口尺寸**收紧。文档滚动容器传 `env.viewport`
+///   （ICB）；普通滚动容器没有显式尺寸时沿用父给的可用上界。
 ///
 /// # 交叉轴为什么也要收紧
 ///
@@ -1420,16 +1465,22 @@ fn measure_flex(
     scrollable: bool,
     env: &LayoutEnv,
     ctx: Context<'_>,
+    is_document_scroller: bool,
 ) -> Size {
     let padding = node.padding(ctx);
     let deflated = constraints.deflate(padding);
     let (own_w, own_h) = explicit_size(node, ctx);
     let child_constraints = if scrollable {
         // 滚动容器：交叉轴按视口收紧，主轴无界（见 [`scroll_child_constraints`]）。
-        let viewport = Size::new(
-            own_w.unwrap_or(deflated.max.width),
-            own_h.unwrap_or(deflated.max.height),
-        );
+        // 文档滚动容器直接用窗口 ICB，普通容器沿用老口径。
+        let viewport = if is_document_scroller {
+            env.viewport
+        } else {
+            Size::new(
+                own_w.unwrap_or(deflated.max.width),
+                own_h.unwrap_or(deflated.max.height),
+            )
+        };
         let direction = if flex.main_is_horizontal() {
             Direction::Horizontal
         } else {

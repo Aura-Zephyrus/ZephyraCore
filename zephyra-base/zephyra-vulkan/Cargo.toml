@@ -4,7 +4,7 @@ description = "ZephyraUI 的裸 Vulkan(ash) 渲染后端：winit 窗口 + Displa
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.87"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 publish = false
 
 # # 为什么是「裸 Vulkan(ash)」而不是 wgpu
@@ -38,9 +38,9 @@ winit = "0.30"
 raw-window-handle = "0.6"
 ash = "0.37"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-zephyra-platform-linux = { path = "../zephyra-platform-linux" }
-
+# 非 Windows 的平台实现由 `zephyra-platform::current()` 按编译目标分派
+# （Linux / macOS 的实现已由平台层直接编进来），本后端不再单独依赖某个平台 crate。
+# Windows 实现含 unsafe，仍只能从 `zephyra-platform-win` 取。
 [target.'cfg(windows)'.dependencies]
 zephyra-platform-win = { path = "../zephyra-platform-win" }
 

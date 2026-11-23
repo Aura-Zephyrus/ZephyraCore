@@ -11,9 +11,97 @@ use zephyra_core::id::NodeTag;
 use zephyra_core::node::Node;
 use zephyra_core::property::{PropertyKey, PropertyValue};
 
-use crate::ir::StyleSheet;
+use crate::ir::{Combinator, Selector, StyleSheet};
+use crate::state::{StateFlags, StateSelector, TreeContext};
 
 type MatchOut = Arc<[(&'static PropertyKey, PropertyValue)]>;
+
+/// 祖先链的紧凑表示（P1 组合器匹配用）。分类名都是 `&'static str`，复制便宜。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AncestorRef {
+    tag: NodeTag,
+    names: Box<[&'static str]>,
+}
+
+/// 命中缓存的完整键。除了原来的 `(tag, 分类名)`，还包含 P1 的伪状态位、
+/// 树位置与祖先链——否则 `:hover` 规则会被普通规则的缓存结果污染。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MatchKey {
+    names: Box<[&'static str]>,
+    states: u16,
+    index: usize,
+    count: usize,
+    ancestors: Box<[AncestorRef]>,
+}
+
+/// 从节点属性读出当前激活的伪状态位。
+///
+/// `CHECKED` 没有独立键；按 zstyle 既有语义用 `SELECTED` 代替（与控件层一致）。
+fn active_states(node: &Node) -> StateFlags {
+    use zephyra_core::props;
+
+    fn is_true(node: &Node, key: &'static PropertyKey) -> bool {
+        node.props()
+            .lookup(key)
+            .and_then(|(v, _)| v.get::<bool>())
+            .unwrap_or(false)
+    }
+
+    let mut out = StateFlags::EMPTY;
+    if is_true(node, &props::FOCUSED) {
+        out.insert(StateFlags::FOCUSED);
+    }
+    if is_true(node, &props::FOCUSABLE) {
+        out.insert(StateFlags::FOCUSABLE);
+    }
+    if is_true(node, &props::ACTIVATABLE) {
+        out.insert(StateFlags::ACTIVATABLE);
+    }
+    if is_true(node, &props::SELECTED) {
+        out.insert(StateFlags::SELECTED);
+        out.insert(StateFlags::CHECKED);
+    }
+    if is_true(node, &props::DISABLED) {
+        out.insert(StateFlags::DISABLED);
+    }
+    if is_true(node, &props::HOVERED) {
+        out.insert(StateFlags::HOVERED);
+    }
+    if is_true(node, &props::PRESSED) {
+        out.insert(StateFlags::PRESSED);
+    }
+    out
+}
+
+/// 组合器链匹配：链按「外层 → 内层」存放，当前节点对应链尾。
+fn chain_matches(chain: &[(Combinator, Selector)], ancestors: &[AncestorRef]) -> bool {
+    let mut at = ancestors.len();
+    for (combinator, selector) in chain.iter().rev() {
+        match combinator {
+            Combinator::Child => {
+                if at == 0 {
+                    return false;
+                }
+                at -= 1;
+                let a = &ancestors[at];
+                if !selector.matches(a.tag, &a.names) {
+                    return false;
+                }
+            }
+            Combinator::Descendant => {
+                let found = (0..at).rev().find(|&j| {
+                    let a = &ancestors[j];
+                    selector.matches(a.tag, &a.names)
+                });
+                match found {
+                    Some(j) => at = j,
+                    None => return false,
+                }
+            }
+        }
+    }
+    true
+}
 
 /// 命中缓存：`(tag, 分类名)` → 命中的声明。
 ///
@@ -34,7 +122,7 @@ type MatchOut = Arc<[(&'static PropertyKey, PropertyValue)]>;
 /// 旧实现是 `HashMap<(NodeTag, Vec<&'static str>), _>`，查找前先
 /// `s.names.clone()` —— 于是**每节点每次分配**。实测（gallery，release，
 /// 稳态）这一处独占每帧 390 次分配中的约 88 次。
-type MatchCache = HashMap<NodeTag, Vec<(Box<[&'static str]>, MatchOut)>>;
+type MatchCache = HashMap<NodeTag, Vec<(MatchKey, MatchOut)>>;
 
 impl StyleSheet {
     /// 把整份样式表应用到这棵子树。
@@ -48,27 +136,64 @@ impl StyleSheet {
             names: Vec::new(),
             want: Vec::new(),
         };
-        self.apply_to_inner(node, &mut s, None);
+        self.apply_to_inner(node, &mut s, None, &[], 0, 1);
     }
 
-    fn apply_to_inner(&self, node: &mut Node, s: &mut Scratch, mut cache: Option<&mut MatchCache>) {
-        apply_node(self, node, s, cache.as_deref_mut());
-        for child in node.children_mut() {
-            self.apply_to_inner(child, s, cache.as_deref_mut());
+    fn apply_to_inner(
+        &self,
+        node: &mut Node,
+        s: &mut Scratch,
+        mut cache: Option<&mut MatchCache>,
+        ancestors: &[AncestorRef],
+        index: usize,
+        count: usize,
+    ) {
+        apply_node(self, node, s, cache.as_deref_mut(), ancestors, index, count);
+        let mut below = ancestors.to_vec();
+        below.push(AncestorRef {
+            tag: node.tag(),
+            names: node.style_names().into(),
+        });
+        let count = node.children().len();
+        for (i, child) in node.children_mut().iter_mut().enumerate() {
+            self.apply_to_inner(child, s, cache.as_deref_mut(), &below, i, count);
         }
     }
 
+    /// 原有两参数入口：无状态、无树上下文（仅供既有测试使用）。
+    #[cfg(test)]
     fn match_decls(
         &self,
         tag: NodeTag,
         names: &[&'static str],
+    ) -> Vec<(&'static PropertyKey, PropertyValue)> {
+        self.match_decls_with(tag, names, StateFlags::EMPTY, TreeContext::NONE, &[])
+    }
+
+    /// P1: 带伪状态、结构化位置与祖先链的匹配。
+    fn match_decls_with(
+        &self,
+        tag: NodeTag,
+        names: &[&'static str],
+        active: StateFlags,
+        ctx: TreeContext,
+        ancestors: &[AncestorRef],
     ) -> Vec<(&'static PropertyKey, PropertyValue)> {
         let mut want: Vec<(&'static PropertyKey, PropertyValue)> = Vec::new();
         for rule in self.rules() {
             if rule.is_empty() {
                 continue;
             }
-            if !rule.selector.matches(tag, names) {
+            let stateful = StateSelector {
+                base: rule.selector.clone(),
+                require: rule.require,
+                exclude: rule.exclude,
+                structural: rule.structural.clone(),
+            };
+            if !stateful.matches(tag, names, active, ctx) {
+                continue;
+            }
+            if !chain_matches(&rule.chain, ancestors) {
                 continue;
             }
             for decl in &rule.declarations {
@@ -117,7 +242,7 @@ impl zephyra_core::styler::Styler for SheetStyler {
             want: Vec::new(),
         };
         self.sheet
-            .apply_to_inner(root, &mut s, Some(&mut self.cache));
+            .apply_to_inner(root, &mut s, Some(&mut self.cache), &[], 0, 1);
     }
 }
 
@@ -132,22 +257,37 @@ fn apply_node(
     node: &mut Node,
     s: &mut Scratch,
     cache: Option<&mut MatchCache>,
+    ancestors: &[AncestorRef],
+    index: usize,
+    count: usize,
 ) {
     let tag = node.tag();
     s.names.clear();
     s.names.extend(node.style_names().iter().copied());
+    let active = active_states(node);
+    let ctx = TreeContext { index, count };
 
     if let Some(cache) = cache {
-        // 查找**零分配**：外层按 `NodeTag` 哈希，内层线性扫分类名表。
+        // 外层按 `NodeTag` 哈希，内层线性扫完整键。键包含 P1 的状态位与树位置，
+        // 所以 `:hover` / `:first-child` 规则不会与普通规则共用命中结果。
+        let key = MatchKey {
+            names: s.names.as_slice().into(),
+            states: active.bits(),
+            index,
+            count,
+            ancestors: ancestors.into(),
+        };
         let bucket = cache.entry(tag).or_default();
-        let hit = bucket
-            .iter()
-            .position(|(names, _)| names.as_ref() == s.names.as_slice());
+        let hit = bucket.iter().position(|(k, _)| *k == key);
         let decls = match hit {
             Some(i) => bucket[i].1.clone(),
             None => {
-                let out: MatchOut = Arc::from(sheet.match_decls(tag, &s.names).into_boxed_slice());
-                bucket.push((s.names.as_slice().into(), out.clone()));
+                let out: MatchOut = Arc::from(
+                    sheet
+                        .match_decls_with(tag, &s.names, active, ctx, ancestors)
+                        .into_boxed_slice(),
+                );
+                bucket.push((key, out.clone()));
                 out
             }
         };
@@ -160,7 +300,8 @@ fn apply_node(
         node.retain_styled_props(|key| decls.iter().any(|(k, _)| std::ptr::eq(*k, key)));
     } else {
         s.want.clear();
-        s.want.extend(sheet.match_decls(tag, &s.names));
+        s.want
+            .extend(sheet.match_decls_with(tag, &s.names, active, ctx, ancestors));
         for (key, value) in &s.want {
             node.set_styled_prop(key, value.clone());
         }

@@ -1,5 +1,5 @@
 #![deny(rustdoc::broken_intra_doc_links)]
-//! 平台能力抽象层 —— **本 crate 一行平台代码都没有**。
+//! 平台能力抽象层 —— 类型的**唯一定义处**；[`current`] 按编译目标分派到真实实现。
 //!
 //! # 为什么要有这一层
 //!
@@ -7,11 +7,27 @@
 //! [`REWRITE.md`](../../../../ZephyraUI/REWRITE.md) 的 D1）。但完全不抽象也不行：
 //! 应用要能问一句「这台机器支持 DWM 圆角吗」，而答案在 Linux 上是「不支持」。
 //!
-//! 于是这里只做一件事：**定义"能力"是什么**，不含任何 `cfg(windows)`。
-//! 实现分两个 crate：
+//! 于是这里负责两件事：**定义"能力"是什么**，以及**给出当前目标的实现**。
+//! 实现分布在三个 crate，再加一个兜底：
 //!
 //! - `zephyra_platform_win` —— Windows 实现（DWM / 版本探测 / 系统主题）；
-//! - [`stub`] —— 其它平台的空实现（**Linux 适配只需改这一个文件**）。
+//! - `zephyra_platform_linux` —— Linux 实现（gsettings / GTK_THEME / LANGUAGE）；
+//! - `zephyra_platform_macos` —— macOS 实现（`sw_vers` / `defaults`）；
+//! - [`stub`] —— 其余目标的空实现，**作为公开 API 保留**（测试与其它目标仍用）。
+//!
+//! # 为什么分派用 `#[path]` 复用实现源码，而不是加 Cargo 依赖
+//!
+//! 三个实现 crate 都依赖**本 crate** 的 trait —— 那是它们公开 API 的一部分。
+//! 本 crate 因此**不能**反向依赖它们：Cargo 会把这种依赖判成环
+//! （`cyclic package dependency`），而且环判定与 target cfg / optional 无关，
+//! 一条 Windows 目标依赖就能让 Windows 和 Linux 的构建**一起**失败。
+//!
+//! 所以 Linux / macOS 的 std-only 实现源码在 `#[cfg]` 下被直接编进本 crate
+//! （`extern crate self as zephyra_platform;` 让源码里的 `use zephyra_platform::…`
+//! 解析回本 crate）。它与独立实现 crate 编译的是**同一份文件**，探测逻辑一致。
+//! Windows 实现含 `unsafe` 与 `windows` crate，不能塞进本 crate 的
+//! `#![forbid(unsafe_code)]`；Windows 上应用调用 `zephyra_platform_win::current()`
+//! 即可拿到真实实现，本 crate 的 [`current`] 保持 stub（没有回归：此前它一直如此）。
 //!
 //! # 上层怎么用（这决定了本 crate 的形状）
 //!
@@ -44,6 +60,29 @@
 use std::fmt;
 
 pub mod stub;
+
+// 让下面 `#[path]` 包含进来的实现源码继续写 `use zephyra_platform::{…}`：
+// 那些文件原本是独立 crate 的根，路径解析必须仍指向定义 trait 的这一个 crate。
+extern crate self as zephyra_platform;
+
+/// Linux 实现的**同一份源码**，只在 Linux 目标编译。
+///
+/// 为什么不是 `zephyra-platform-linux` 的 Cargo 依赖：见模块文档的「为什么分派用
+/// `#[path]`」—— 那个 crate 已经依赖本 crate，反向依赖会成环。`linux.rs` 只用
+/// `std`，无 unsafe、无 FFI，可以直接编进来；独立 crate 仍照常对外发布。
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // 给独立 crate 的测试用的 `with_facts` 在这里用不到。
+#[path = "../../zephyra-platform-linux/src/linux.rs"]
+mod linux_impl;
+
+/// macOS 实现的**同一份源码**，只在 macOS 目标编译。
+///
+/// 与 Linux 同理：`macos.rs` 只用 `std`（`sw_vers` / `defaults` 子进程），
+/// 无 unsafe、无 Cargo 依赖，复用源码不会引入环。
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // 同上：源码同时被独立 crate 与这里编译。
+#[path = "../../zephyra-platform-macos/src/macos.rs"]
+mod macos_impl;
 
 /// 不透明窗口句柄。
 ///
@@ -299,7 +338,38 @@ pub trait Platform {
 /// 注册过的系统主题监听），而且单例会引入 `static mut`/`OnceLock` 的
 /// 初始化顺序问题 —— 那类问题在窗口创建早期最难查。
 pub fn current() -> &'static dyn Platform {
-    crate::stub::platform()
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::current()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::current()
+    }
+    // Windows 走 `zephyra_platform_win::current()`（含 unsafe，不能编进本 crate）；
+    // 其余目标才落到 stub。两者都不是「失败」：降级路径在能力位上如实报 false。
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        crate::stub::platform()
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    /// 钉死 `current()` 的分派：Linux / macOS 必须是真实实现，其余目标才是 stub。
+    #[test]
+    fn current_dispatches_to_the_target_implementation() {
+        let expected = if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "stub"
+        };
+        assert_eq!(current().name(), expected);
+    }
 }
 
 #[cfg(test)]

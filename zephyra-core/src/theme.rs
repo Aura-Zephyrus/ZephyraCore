@@ -175,20 +175,23 @@ impl Theme {
     /// 色值取自应用现有的硬编码深色（`#1a1a1a` 底、`#e5e5e5` 文本、`#2a2a2a`
     /// 控件填充）——即迁移前的实际观感，所以切换到本框架后视觉不回退。
     pub fn dark() -> Theme {
+        // AETHER 调色板。颜色存线性空间；注释里的 #hex 是宿主编码到 sRGB 后的上屏目标。
+        // 深色底是带蓝绿的 petrol（#0C1721）而非中性近黑 —— 玻璃与描边在冷色底上才有层次；
+        // 强调色是亮青（#2BB3C2），配深墨字，让选中态在暗底上仍读得出。
         let palette = Palette {
-            neutral_0: Color::rgb(0.090, 0.098, 0.106),
-            neutral_100: Color::rgb(0.137, 0.149, 0.161),
-            neutral_200: Color::rgb(0.184, 0.196, 0.212),
-            neutral_300: Color::rgb(0.239, 0.255, 0.275),
-            neutral_400: Color::rgb(0.400, 0.427, 0.455),
-            neutral_500: Color::rgb(0.541, 0.573, 0.604),
-            neutral_600: Color::rgb(0.898, 0.898, 0.898),
-            neutral_700: Color::rgb(0.694, 0.694, 0.694),
-            neutral_800: Color::rgb(0.102, 0.110, 0.118),
-            neutral_900: Color::rgb(0.063, 0.071, 0.078),
-            accent_light: Color::rgb(0.153, 0.310, 0.639),
-            accent: Color::rgb(0.231, 0.510, 0.965),
-            accent_dark: Color::rgb(0.882, 0.941, 1.0),
+            neutral_0: Color::rgb(0.0194, 0.0437, 0.0666),
+            neutral_100: Color::rgb(0.0110, 0.0262, 0.0423), // #1B2D3A control_fill
+            neutral_200: Color::rgb(0.0194, 0.0437, 0.0666), // #263B49 hover
+            neutral_300: Color::rgb(0.0319, 0.0704, 0.1022), // #324B5A pressed
+            neutral_400: Color::rgb(0.1441, 0.2016, 0.2462), // #6A7C88 disabled
+            neutral_500: Color::rgb(0.3050, 0.4020, 0.4678), // #96AAB6 secondary
+            neutral_600: Color::rgb(0.8070, 0.8796, 0.9047), // #E8F1F4 content
+            neutral_700: Color::rgb(0.5000, 0.6000, 0.6500),
+            neutral_800: Color::rgb(0.0075, 0.0176, 0.0296), // #152430 surface_alt
+            neutral_900: Color::rgb(0.0037, 0.0086, 0.0152), // #0C1721 surface
+            accent_light: Color::rgb(0.0120, 0.0900, 0.1100),
+            accent: Color::rgb(0.0242, 0.4508, 0.5395), // #2BB3C2
+            accent_dark: Color::rgb(0.0037, 0.0086, 0.0152), // 深墨字压在亮青上
         };
         Theme {
             variant: ThemeVariant::Dark,
@@ -198,86 +201,57 @@ impl Theme {
             content: palette.neutral_600,
             content_secondary: palette.neutral_500,
             content_disabled: palette.neutral_400,
-            stroke: palette.neutral_300,
+            stroke: Color::rgb(0.0252, 0.0545, 0.0802), // #2C4250
             control_fill: palette.neutral_100,
             control_fill_hover: palette.neutral_200,
             control_fill_pressed: palette.neutral_300,
             accent_fill: palette.accent,
             on_accent_fill: palette.accent_dark,
             focus_ring: palette.accent,
-            // 深色主题：内圈是近黑——focus 环压在浅色卡片上时才看得出（RinUI 的
-            // focusBorderInner）。卡片与各级填充的 alpha 全部取自 RinUI dark.qml。
+            // 内圈近黑：focus 环压在亮青描边与浅色卡片上时才看得出。
             focus_inner: Color::rgba(0.0, 0.0, 0.0, 0.70),
-            card: Color::rgba(1.0, 1.0, 1.0, 0.0512),
-            card_secondary: Color::rgba(1.0, 1.0, 1.0, 0.0326),
-            card_border: Color::rgba(0.0, 0.0, 0.0, 0.10),
-            control_secondary: Color::rgba(1.0, 1.0, 1.0, 0.0837),
-            control_tertiary: Color::rgba(1.0, 1.0, 1.0, 0.0419),
-            control_strong: Color::rgba(1.0, 1.0, 1.0, 0.5442),
-            switch_accent: Color::rgb(
-                0x30 as f32 / 255.0,
-                0xd1 as f32 / 255.0,
-                0x58 as f32 / 255.0,
-            ),
-            switch_track: Color::rgba(120.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0, 0.36),
-            control_border: Color::rgba(0.0, 0.0, 0.0, 0.09),
-            control_border_strong: Color::rgba(1.0, 1.0, 1.0, 0.6047),
-            divider: Color::rgba(1.0, 1.0, 1.0, 0.0837),
-            layer: Color::rgba(0.227, 0.227, 0.227, 0.30),
-            success: Color::rgb(
-                0x6c as f32 / 255.0,
-                0xcb as f32 / 255.0,
-                0x5f as f32 / 255.0,
-            ),
-            caution: Color::rgb(0xfc as f32 / 255.0, 0xe1 as f32 / 255.0, 0.00_f32 / 255.0),
-            critical: Color::rgb(
-                0xff as f32 / 255.0,
-                0x99 as f32 / 255.0,
-                0xa4 as f32 / 255.0,
-            ),
-            // 严重级**背景**档（InfoBar / Toast 的卡片底，RinUI 的
-            // system*BackgroundColor）。深色主题是低饱和暗色调。
-            success_bg: Color::rgb(
-                0x39 as f32 / 255.0,
-                0x3d as f32 / 255.0,
-                0x1b as f32 / 255.0,
-            ),
-            caution_bg: Color::rgb(
-                0x43 as f32 / 255.0,
-                0x35 as f32 / 255.0,
-                0x19 as f32 / 255.0,
-            ),
-            critical_bg: Color::rgb(
-                0x44 as f32 / 255.0,
-                0x27 as f32 / 255.0,
-                0x26 as f32 / 255.0,
-            ),
+            card: Color::rgba(1.0, 1.0, 1.0, 0.055),
+            card_secondary: Color::rgba(1.0, 1.0, 1.0, 0.035),
+            card_border: Color::rgba(0.6867, 0.8070, 0.8632, 0.12),
+            control_secondary: Color::rgba(0.6867, 0.8070, 0.8632, 0.10),
+            control_tertiary: Color::rgba(0.6867, 0.8070, 0.8632, 0.05),
+            control_strong: Color::rgba(1.0, 1.0, 1.0, 0.52),
+            switch_accent: Color::rgb(0.0497, 0.6376, 0.2623), // #3FD18C
+            switch_track: Color::rgba(0.1900, 0.2400, 0.2800, 0.38),
+            control_border: Color::rgba(0.6867, 0.8070, 0.8632, 0.10),
+            control_border_strong: Color::rgba(0.6867, 0.8070, 0.8632, 0.58),
+            divider: Color::rgba(0.6867, 0.8070, 0.8632, 0.11),
+            layer: Color::rgba(0.0110, 0.0423, 0.0612, 0.42),
+            success: Color::rgb(0.0782, 0.5972, 0.2542), // #4FCB8A
+            caution: Color::rgb(0.9131, 0.5395, 0.0685), // #F5C24A
+            critical: Color::rgb(1.0, 0.1981, 0.2346),   // #FF7B85
+            // 严重级背景：低饱和暗色调，让亮色文字读得清。
+            success_bg: Color::rgb(0.0120, 0.0750, 0.0480),
+            caution_bg: Color::rgb(0.1100, 0.0750, 0.0180),
+            critical_bg: Color::rgb(0.1200, 0.0400, 0.0480),
             spacing: Spacing::Medium,
         }
     }
 
     /// 内置浅色主题。
     pub fn light() -> Theme {
+        // AETHER 调色板。颜色存线性空间；注释里的 #hex 是上屏后的 sRGB 目标。
+        // 浅色底是冷雾白（#EDF2F4）而非暖奶油；强调色是深青（#0B7280）配白字，
+        // 严重级则是薄荷 / 琥珀 / 珊瑚，三者都与冷雾底同色温。
         let palette = Palette {
-            // RinUI light.qml:52 的 backgroundColor 是 #F3F3F3，这里当初误填成纯白，
-            // 于是那套「白 alpha 叠底」的结构令牌（card / layer / control_secondary…
-            // ）合成出来正好等于 surface —— 卡片、圆角边框、hover 全部消失。
-            // 用 Apple systemGroupedBackground #F2F2F7 同样能恢复层级。
-            // 颜色在线性空间，宿主上屏时编码到 sRGB：线性 0.888 ≈ sRGB #F2F2F7。
-            // 早先填 0.949 上屏仍是 #FCFCFD，白 alpha 卡片依旧和背景同色。
-            neutral_0: Color::rgb(0.888, 0.888, 0.930),
-            neutral_100: Color::rgb(0.973, 0.976, 0.980),
-            // Apple systemGray5 / systemGray4：hover 与 pressed 要有明显的两级差。
-            neutral_200: Color::rgb(0.898, 0.898, 0.918),
-            neutral_300: Color::rgb(0.820, 0.820, 0.839),
-            neutral_400: Color::rgb(0.541, 0.573, 0.604),
-            neutral_500: Color::rgb(0.400, 0.427, 0.455),
-            neutral_600: Color::rgb(0.118, 0.133, 0.149),
-            neutral_700: Color::rgb(0.290, 0.310, 0.333),
-            neutral_800: Color::rgb(0.976, 0.980, 0.984),
+            neutral_0: Color::rgb(0.7913, 0.8550, 0.8796), // #E6EEF1 surface
+            neutral_100: Color::rgb(0.9047, 0.9387, 0.9560), // #F4F8FA surface_alt
+            // hover 与 pressed 是明显的两级冷灰，不用暖灰。
+            neutral_200: Color::rgb(0.7758, 0.8469, 0.8714), // #E4EDF0
+            neutral_300: Color::rgb(0.6240, 0.7231, 0.7682), // #CFDDE3
+            neutral_400: Color::rgb(0.2961, 0.3663, 0.4179), // #94A3AD disabled
+            neutral_500: Color::rgb(0.1022, 0.1620, 0.2159), // #5A7080 secondary
+            neutral_600: Color::rgb(0.0075, 0.0194, 0.0331), // #152633 content
+            neutral_700: Color::rgb(0.1800, 0.2600, 0.3100),
+            neutral_800: Color::rgb(0.9301, 0.9560, 0.9647),
             neutral_900: Color::rgb(1.0, 1.0, 1.0),
-            accent_light: Color::rgb(0.878, 0.925, 1.0),
-            accent: Color::rgb(0.157, 0.388, 0.921),
+            accent_light: Color::rgb(0.7758, 0.9131, 0.9295),
+            accent: Color::rgb(0.0033, 0.1683, 0.2159), // #0B7280
             accent_dark: Color::rgb(1.0, 1.0, 1.0),
         };
         Theme {
@@ -288,64 +262,36 @@ impl Theme {
             content: palette.neutral_600,
             content_secondary: palette.neutral_500,
             content_disabled: palette.neutral_400,
-            stroke: palette.neutral_300,
-            control_fill: palette.neutral_100,
+            stroke: Color::rgb(0.5457, 0.6445, 0.6939), // #C3D2D9
+            control_fill: palette.neutral_900,
             control_fill_hover: palette.neutral_200,
             control_fill_pressed: palette.neutral_300,
             accent_fill: palette.accent,
             on_accent_fill: palette.accent_dark,
             focus_ring: palette.accent,
-            // 浅色主题的 focus 内圈反过来是近白（RinUI light 的 focusBorderInner）。
-            // 卡片在浅底上是「半透明白」，所以卡片的观感是比 surface 更亮的一点。
+            // 浅色主题的 focus 内圈是近白：focus 环压在深青描边上时才看得出。
             focus_inner: Color::rgb(1.0, 1.0, 1.0),
-            card: Color::rgba(1.0, 1.0, 1.0, 0.7),
-            card_secondary: Color::rgba(0.976, 0.976, 0.976, 0.5),
-            card_border: Color::rgba(0.0, 0.0, 0.0, 0.12),
-            control_secondary: Color::rgba(0.976, 0.976, 0.976, 0.5),
-            control_tertiary: Color::rgba(0.976, 0.976, 0.976, 0.3),
-            control_strong: Color::rgba(0.0, 0.0, 0.0, 0.4458),
-            switch_accent: Color::rgb(
-                0x34 as f32 / 255.0,
-                0xc7 as f32 / 255.0,
-                0x59 as f32 / 255.0,
-            ),
-            switch_track: Color::rgba(120.0 / 255.0, 120.0 / 255.0, 120.0 / 255.0, 0.2),
-            control_border: Color::rgba(0.0, 0.0, 0.0, 0.10),
-            control_border_strong: Color::rgba(0.0, 0.0, 0.0, 0.6063),
-            divider: Color::rgba(0.0, 0.0, 0.0, 0.16),
-            layer: Color::rgba(1.0, 1.0, 1.0, 0.5),
-            success: Color::rgb(
-                0x0f as f32 / 255.0,
-                0x7b as f32 / 255.0,
-                0x0f as f32 / 255.0,
-            ),
-            caution: Color::rgb(
-                0x9d as f32 / 255.0,
-                0x5d as f32 / 255.0,
-                0x00 as f32 / 255.0,
-            ),
-            critical: Color::rgb(
-                0xc4 as f32 / 255.0,
-                0x2b as f32 / 255.0,
-                0x1c as f32 / 255.0,
-            ),
-            // 浅色主题的严重级背景是低饱和亮色调（RinUI light 的
-            // system*BackgroundColor）。
-            success_bg: Color::rgb(
-                0xdf as f32 / 255.0,
-                0xf6 as f32 / 255.0,
-                0xdd as f32 / 255.0,
-            ),
-            caution_bg: Color::rgb(
-                0xff as f32 / 255.0,
-                0xf4 as f32 / 255.0,
-                0xce as f32 / 255.0,
-            ),
-            critical_bg: Color::rgb(
-                0xfd as f32 / 255.0,
-                0xe7 as f32 / 255.0,
-                0xe9 as f32 / 255.0,
-            ),
+            // 卡片比雾底亮一档，层级靠亮度差读出来，而不是靠阴影。
+            card: Color::rgba(1.0, 1.0, 1.0, 0.82),
+            card_secondary: Color::rgba(0.9047, 0.9387, 0.9560, 0.5),
+            card_border: Color::rgba(0.0075, 0.0194, 0.0331, 0.10),
+            // 冷白高光：与 surface 的雾白拉开亮度，hover / pressed 才不会被抹平。
+            control_secondary: Color::rgba(0.9760, 0.9880, 0.9920, 0.70),
+            control_tertiary: Color::rgba(0.9760, 0.9880, 0.9920, 0.42),
+            control_strong: Color::rgba(0.0075, 0.0194, 0.0331, 0.42),
+            switch_accent: Color::rgb(0.0273, 0.3419, 0.1470), // #2E9E6B
+            switch_track: Color::rgba(0.0550, 0.0800, 0.0980, 0.24),
+            control_border: Color::rgba(0.0075, 0.0194, 0.0331, 0.12),
+            control_border_strong: Color::rgba(0.0075, 0.0194, 0.0331, 0.60),
+            divider: Color::rgba(0.0075, 0.0194, 0.0331, 0.14),
+            layer: Color::rgba(1.0, 1.0, 1.0, 0.82),
+            success: Color::rgb(0.0273, 0.3419, 0.1470), // #2E9E6B
+            caution: Color::rgb(0.3050, 0.1170, 0.0044), // #96600E
+            critical: Color::rgb(0.6724, 0.0595, 0.0802), // #D64550
+            // 严重级背景：低饱和亮色调，与冷雾底同色温。
+            success_bg: Color::rgb(0.7758, 0.9131, 0.8388),
+            caution_bg: Color::rgb(0.9647, 0.8714, 0.7011),
+            critical_bg: Color::rgb(0.9647, 0.8148, 0.8228),
             spacing: Spacing::Medium,
         }
     }
@@ -440,25 +386,9 @@ pub mod roles {
     pub const CAUTION_BG: &str = "caution_bg";
     pub const CRITICAL_BG: &str = "critical_bg";
 
-    /// 把 `props::SELECTED` / `props::DISABLED` 翻译成该用的填充色资源键。
-    ///
-    /// 这是控件"可重样式"的最小实现：控件不自己写死选中色，而是问"当前状态下
-    /// 我该用哪个语义角色"。于是换主题只改 `Theme`，控件代码一行不动。
-    ///
-    /// （住在 `roles` 而不是 `props`：它产出的是**资源键名**，跟角色常量是同一
-    /// 张表的事；`props` 只声明属性键本身。）
-    pub fn control_fill_role(selected: bool, disabled: bool, hovered: bool) -> &'static str {
-        if disabled {
-            return SURFACE_ALT;
-        }
-        if selected {
-            return CONTROL_FILL_PRESSED;
-        }
-        if hovered {
-            return CONTROL_FILL_HOVER;
-        }
-        CONTROL_FILL
-    }
+    // `control_fill_role` 已迁到 `zephyra_ui::migrated::control_fill_role`：
+    // 它按控件状态选令牌，属于控件层语义。core 这里只保留令牌解析（Theme::role /
+    // resource_value），不再知道 selected / disabled / hovered 这类控件状态。
 }
 
 /// 运行时主题状态：当前主题 + 切换。

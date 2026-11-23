@@ -59,12 +59,16 @@
 //! 剩下的 49 µs 是地板：除非应用自己复用声明树（那是架构改动），否则
 //! `view()` 必须跑才能知道有没有变。
 
+use std::time::{Duration, Instant};
+
 use crate::context::Context;
 use crate::core::Rect;
 use crate::diff::{diff, DiffStats};
 use crate::element::Element;
-use crate::node::{clear_dirty, Dirty, Node};
+use crate::id::ElementKey;
+use crate::node::{clear_dirty, recompute_layout_descendants, Dirty, Node};
 use crate::paint::DisplayList;
+use crate::tooltip;
 
 /// 本帧需要重画的范围。
 ///
@@ -203,6 +207,16 @@ pub struct RenderFrame {
     dirty_rects: Vec<Rect>,
     /// 上一帧的分段耗时。
     timings: StageTimings,
+    /// 当前悬停的元素（由宿主每帧喂进来）。
+    hovered: Option<ElementKey>,
+    /// 悬停开始时刻，用来算 tooltip 延迟。
+    tooltip_since: Option<Instant>,
+    /// tooltip 是否正在显示（用于检测「刚出现 / 刚消失」的边沿）。
+    tooltip_visible: bool,
+    /// 悬停元素是否真的带 tooltip；避免对没有 tooltip 的元素也请求唤醒。
+    tooltip_has_target: bool,
+    /// 悬停多久才显示 tooltip。默认 [`tooltip::DEFAULT_TOOLTIP_DELAY`]。
+    tooltip_delay: Duration,
     #[cfg(debug_assertions)]
     debug_paint_oracle: bool,
 }
@@ -263,6 +277,63 @@ impl RenderFrame {
         self.forced = true;
     }
 
+    /// 宿主把当前悬停元素喂进来（来自命中测试 / `InputState::hovered`）。
+    ///
+    /// 悬停变化时会顺手 [`Self::invalidate`]，保证「气泡立刻消失 / 新延迟开始」
+    /// 那一帧一定被画。值没变则是纯比较，零副作用。
+    pub fn set_hovered(&mut self, hovered: Option<ElementKey>) {
+        if self.hovered == hovered {
+            return;
+        }
+        self.hovered = hovered;
+        self.tooltip_since = if self.hovered.is_some() {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.tooltip_visible = false;
+        self.tooltip_has_target = false;
+        self.invalidate();
+    }
+
+    /// 当前悬停元素（诊断用）。
+    pub fn hovered(&self) -> Option<&ElementKey> {
+        self.hovered.as_ref()
+    }
+
+    /// 改 tooltip 的悬停延迟。默认 [`tooltip::DEFAULT_TOOLTIP_DELAY`]。
+    pub fn set_tooltip_delay(&mut self, delay: Duration) {
+        self.tooltip_delay = delay;
+    }
+
+    /// tooltip 的延迟是否已经到点、但气泡还没被画出来。
+    ///
+    /// 宿主用它把 `dirty` 置真：空闲时事件循环是睡着的，必须有这一条才会
+    /// 再跑一帧把气泡画上屏。
+    pub fn tooltip_due(&self) -> bool {
+        !self.tooltip_visible
+            && self.tooltip_has_target
+            && self
+                .tooltip_since
+                .is_some_and(|at| at.elapsed() >= self.tooltip_delay)
+    }
+
+    /// tooltip 正在等延迟结束时，宿主该在哪个时刻再泵一帧。
+    ///
+    /// 返回 `None` 表示不需要额外唤醒（没有悬停 / 没有 tooltip / 已经显示 /
+    /// 已经到点该由 [`Self::tooltip_due`] 直接触发帧）。
+    pub fn tooltip_wake_at(&self) -> Option<Instant> {
+        if self.tooltip_visible || !self.tooltip_has_target || self.tooltip_due() {
+            return None;
+        }
+        self.tooltip_since.map(|at| at + self.tooltip_delay)
+    }
+
+    /// 这一帧是否正在显示 tooltip（诊断用）。
+    pub fn tooltip_visible(&self) -> bool {
+        self.tooltip_visible
+    }
+
     /// 装一个样式注入点（每帧 diff 之后、布局之前调用）。
     pub fn set_styler(&mut self, styler: Box<dyn crate::styler::Styler>) {
         self.styler = Some(styler);
@@ -314,6 +385,17 @@ impl RenderFrame {
         };
         timings.diff_us = t0.elapsed().as_micros() as u32;
 
+        // ---- 1.2 悬停状态类（声明式 hover）----
+        //
+        // 命中测试给出的悬停元素自动带上 `hovered` 分类名，于是样式表里任何
+        // `control.foo.hovered { … }` 规则都由既有的 `Styler` 正常命中 —— 应用
+        // 不必再在 `view()` 里逐控件算 hover。排在 diff 之后（否则会被分类名对账
+        // 冲掉）、styler 之前（否则本帧的规则匹配不到）。
+        // 分类名下一帧由 diff 从声明树重建，因此悬停消失时它自然退出。
+        if let (Some(key), Some(node)) = (self.hovered.as_ref(), self.node.as_mut()) {
+            apply_hover_class(node, key);
+        }
+
         // ---- 1.5 应用样式 ----
         //
         // ⚠️ **必须在 diff 之后、布局之前**，这是硬契约：
@@ -332,6 +414,34 @@ impl RenderFrame {
         if let (Some(hook), Some(node)) = (self.post_diff.as_mut(), self.node.as_mut()) {
             hook(node);
         }
+
+        // 把这一帧所有来源（diff / apply / post_diff）写下的布局脏标记归并成
+        // 祖先上的 O(1) 聚合计数。`apply` 是逐节点直接标脏、没有父上下文，
+        // 所以 `subtree_needs_layout()` 的计数必须在这里整树重算一次（O(N)），
+        // 否则 `measure()` 里每个节点各做一次 O(子树) 递归 ⇒ 全树 O(N²)。
+        if let Some(node) = self.node.as_mut() {
+            recompute_layout_descendants(node);
+        }
+
+        // ---- 1.7 tooltip 延迟判定 ----
+        //
+        // 只对「真的带 tooltip 的悬停元素」计时；气泡出现 / 消失是独立的一帧，
+        // 靠 `forced` 保证即便树里没有任何脏节点也会被画出来。
+        let tooltip_ready = {
+            let has_target = self
+                .hovered
+                .as_ref()
+                .and_then(|key| self.node.as_ref().and_then(|node| node.find(key)))
+                .is_some_and(tooltip::tooltip_text_is_some);
+            self.tooltip_has_target = has_target;
+            let ready = has_target
+                && self
+                    .tooltip_since
+                    .is_some_and(|at| at.elapsed() >= self.tooltip_delay);
+            let changed = ready != self.tooltip_visible;
+            self.tooltip_visible = ready;
+            changed
+        };
 
         // ---- 2. 要不要重排 ----
         //
@@ -393,7 +503,7 @@ impl RenderFrame {
         //
         // 所以真实判据是「树里有没有节点的 dirty 不是 None」。`Dirty` 派生自
         // `Ord` 且 `None` 是最小值，所以 `!= None` 等价于 `>= Dirty::Paint`。
-        let forced = std::mem::take(&mut self.forced);
+        let forced = std::mem::take(&mut self.forced) || tooltip_ready;
 
         if !forced && !some_dirty {
             // 稳态：树没变、列表还是上次那份。宿主可整帧跳过，连 present 都省。
@@ -439,12 +549,27 @@ impl RenderFrame {
         //
         // 顺序不能反：脏标记是 `damage` 的**输入**，清掉了就再也算不出矩形。
         let t0 = std::time::Instant::now();
+        // tooltip 的目标在绘制趟之前取好（只读树），随后作为浮层 overlay 交给
+        // 绘制趟：它的字形与主树共用同一趟图集收敛，不会跨 revision 串位。
+        let tooltip_target = if self.tooltip_visible {
+            self.hovered
+                .as_ref()
+                .and_then(|key| self.node.as_ref().and_then(|node| node.find(key)))
+                .and_then(tooltip::target_for)
+        } else {
+            None
+        };
+        let overlay = |out: &mut DisplayList, pass_ctx: Context<'_>| {
+            if let Some(target) = &tooltip_target {
+                tooltip::append(out, target, pass_ctx, viewport);
+            }
+        };
         if let Some(node) = self.node.as_mut() {
-            crate::paint::render(node, ctx, &mut self.list);
+            crate::paint::render_with_overlay(node, ctx, &mut self.list, &overlay);
             #[cfg(debug_assertions)]
             if self.debug_paint_oracle {
                 let mut oracle = DisplayList::default();
-                crate::paint::render(node, ctx, &mut oracle);
+                crate::paint::render_with_overlay(node, ctx, &mut oracle, &overlay);
                 debug_assert_eq!(
                     self.list, oracle,
                     "P2b paint oracle: DisplayList diverged from full repaint"
@@ -473,6 +598,25 @@ impl RenderFrame {
     /// 「那两段**没跑**」—— 读的人要按「没画 = 没花」理解。
     pub fn timings(&self) -> StageTimings {
         self.timings
+    }
+}
+
+/// 悬停状态分类名。
+///
+/// 命中测试选中的元素在帧生成时自动带上这个名字，于是 `.zstyle` 里
+/// `control.some-button.hovered { … }` 之类的规则可以直接命中。
+pub const HOVERED_CLASS: &str = "hovered";
+
+/// 给 key 匹配的节点补上 [`HOVERED_CLASS`]。已有时不重复追加。
+fn apply_hover_class(node: &mut Node, key: &ElementKey) {
+    if node.key() == Some(key) {
+        if !node.styles.contains(&HOVERED_CLASS) {
+            node.styles.push(HOVERED_CLASS);
+        }
+        return;
+    }
+    for child in node.children_mut() {
+        apply_hover_class(child, key);
     }
 }
 

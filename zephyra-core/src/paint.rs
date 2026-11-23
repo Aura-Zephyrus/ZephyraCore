@@ -59,21 +59,49 @@ pub fn render(node: &Node, ctx: Context<'_>, out: &mut DisplayList) {
     //
     // 注意前值必须在 `render_rec` **之前**读；放到之后读到的是终值，比较无意义。
     // 这里用 helper 把「带 revision 快照的一趟」包起来，避免前值读错位置。
-    render_stable(node, ctx, out);
+    render_stable(node, ctx, out, None);
+}
+
+/// 绘制趟末尾追加浮层命令的钩子（tooltip 用）。
+pub type OverlayPass<'a> = dyn Fn(&mut DisplayList, Context<'_>) + 'a;
+
+/// 与 [`render`] 相同，但在**每一趟**（含图集收敛重跑）末尾追加一层浮层命令。
+///
+/// tooltip 必须走这里：它的文字也在同一趟里整形，图集 revision 比对才能覆盖
+/// 浮层的 uv。若在主趟之外追加，主趟可能已经收敛，而浮层这次才触发淘汰重排 ——
+/// 于是同一份 `DisplayList` 里前半段 uv 属于旧图集、气泡属于新图集。
+pub fn render_with_overlay(
+    node: &Node,
+    ctx: Context<'_>,
+    out: &mut DisplayList,
+    overlay: &OverlayPass<'_>,
+) {
+    render_stable(node, ctx, out, Some(overlay));
 }
 
 /// 跑绘制趟，并在检测到图集重排时重跑到收敛（见 [`render`] 的说明）。
-fn render_stable(node: &Node, ctx: Context<'_>, out: &mut DisplayList) {
+fn render_stable(
+    node: &Node,
+    ctx: Context<'_>,
+    out: &mut DisplayList,
+    overlay: Option<&OverlayPass<'_>>,
+) {
     let Some(engine) = ctx.engine else {
         out.clear();
         let mut order = 0u32;
         render_rec(node, ctx, &mut order, out, PaintState::ROOT);
+        if let Some(overlay) = overlay {
+            overlay(out, ctx);
+        }
         return;
     };
     let rev_before = engine.borrow().atlas_revision();
     out.clear();
     let mut order = 0u32;
     render_rec(node, ctx, &mut order, out, PaintState::ROOT);
+    if let Some(overlay) = overlay {
+        overlay(out, ctx);
+    }
     // 本帧没有文字命令 ⇒ 没有 uv 会受图集重排影响，直接跳过 revision 比对。
     if !out
         .iter()
@@ -87,19 +115,36 @@ fn render_stable(node: &Node, ctx: Context<'_>, out: &mut DisplayList) {
         // 重跑前 revision 已稳定（字形都在图集里，touch 命中不再淘汰），
         // 至多再重排一次；若真的还在变（极端小的图集），循环到收敛或到达上限。
         let mut converged = false;
+        // revision 历史只在未收敛时才有用，但必须在循环里顺手记下 —— 事后再读
+        // 只剩终值，看不出「反复横跳」还是「单调增长后停住」，而两者的成因不同。
+        let mut rev_history = vec![rev_before, rev_after];
         for _ in 0..4 {
             let before = engine.borrow().atlas_revision();
             out.clear();
             let mut order = 0u32;
             render_rec(node, ctx, &mut order, out, PaintState::ROOT);
-            if engine.borrow().atlas_revision() == before {
+            if let Some(overlay) = overlay {
+                overlay(out, ctx);
+            }
+            let after = engine.borrow().atlas_revision();
+            rev_history.push(after);
+            if after == before {
                 converged = true;
                 break;
             }
         }
         // 未收敛说明上游图集在极端小容量下反复淘汰；这是配置错误而非偶发，
         // debug 下直接暴露，release 仍保留最后一次结果让画面尽量可用。
-        debug_assert!(converged, "图集 revision 在 4 趟内未收敛");
+        //
+        // ⚠ release 也要留下证据：原先只有 debug_assert，release 下未收敛时画面
+        // 上「前一批字落在别人的槽位上」却没有半条日志，排查只能靠猜。
+        if !converged {
+            eprintln!(
+                "[zephyra-core] 图集 revision 在首趟 + 4 趟内未收敛：{rev_history:?} —— \
+                 本帧 DisplayList 里可能有属于不同图集布局的 uv"
+            );
+        }
+        debug_assert!(converged, "图集 revision 在 4 趟内未收敛：{rev_history:?}");
     }
 }
 
@@ -380,6 +425,8 @@ fn render_rec(
     // 效果与混合模式取自节点自身，不沿父链继承（见 props.rs 的理由）。
     let filter = node.filter(ctx);
     let blend = node.blend_mode(ctx);
+    // P3/G58: z-index 只参与 DisplayList 排序，不改几何。
+    let z = node.z_index(ctx);
 
     // 自身外观：背景 + 描边合成到一条 Quad（描边复用同一条命令的 stroke 字段，
     // 于是圆角矩形永远是一个 draw call —— 这正是本模块选 Quad 图元的原因）。
@@ -416,7 +463,7 @@ fn render_rec(
         out.push(
             SortKey {
                 layer,
-                z: 0,
+                z,
                 order: next_order(order),
             },
             Command::Quad {
@@ -448,7 +495,7 @@ fn render_rec(
         out.push(
             SortKey {
                 layer,
-                z: 0,
+                z,
                 order: next_order(order),
             },
             Command::Image {
@@ -490,7 +537,7 @@ fn render_rec(
                     out.push(
                         SortKey {
                             layer,
-                            z: 0,
+                            z,
                             order: next_order(order),
                         },
                         cmd,
@@ -525,7 +572,7 @@ fn render_rec(
                 out.push(
                     SortKey {
                         layer,
-                        z: 0,
+                        z,
                         order: next_order(order),
                     },
                     Command::Path {
@@ -559,7 +606,7 @@ fn render_rec(
         out.push(
             SortKey {
                 layer,
-                z: 0,
+                z,
                 order: next_order(order),
             },
             cmd,
@@ -576,7 +623,7 @@ fn render_rec(
         out.push(
             SortKey {
                 layer,
-                z: 0,
+                z,
                 order: next_order(order),
             },
             Command::Custom {
@@ -609,7 +656,7 @@ fn render_rec(
         out.push(
             SortKey {
                 layer,
-                z: 0,
+                z,
                 order: next_order(order),
             },
             Command::PushClip(abs_clip),
@@ -633,7 +680,7 @@ fn render_rec(
         out.push(
             SortKey {
                 layer,
-                z: 0,
+                z,
                 order: next_order(order),
             },
             Command::PopClip,
@@ -739,6 +786,33 @@ fn text_command(node: &Node, ctx: Context<'_>, offset: Point, opacity: f32) -> O
             // 跳成正确的 40。
             let shaped = engine.shape(text, &style, max_width);
             let (atlas, v) = engine.glyph_quads(&shaped, Point::new(0.0, 0.0), &style)?;
+            // ★ H1 的核心修正：`glyph_quads` **内部才真正栅格化并入图集**。中文页
+            // 装满时它会触发 LRU 淘汰 + `GlyphAtlas::rebuild`，清空画布、重排所有
+            // 幸存者并 revision+1 —— 也就是把本函数上面读到的 `revision` 作废。
+            // 缓存的 revision 必须记**调用之后**的值，才与 `v` 里 uv 所属的图集布局
+            // 一致；否则下一帧命中一个"版本对了但 uv 属于旧布局"的缓存项。
+            let revision_after = engine.atlas_revision();
+            if revision_after != revision {
+                // 本趟 shaping 触发了重排：刚算出的这批 uv 属于新布局，但同一绘制趟里
+                // 更早的节点仍持有旧 uv。不同的绘制趟必须全部重跑才能收敛 —— 那是
+                // `render_stable` 的职责（它比较首尾 revision 并重跑到稳定）。
+                // 这里只需保证缓存键用新 revision，让重跑那一趟能正确命中。
+            }
+            // FIX 5（Skia 式断言）：淘汰重排后 uv 必须仍归一化在图集内。越界 uv
+            // 会静默采样到邻格 / 纹理外，症状是"字跑到别的位置"而没有错误。
+            // 容差 1e-4：uv 由像素坐标除以边长得到（如 6/7 + 1/7 在 f32 里是
+            // 1.00000004），拿它当"越界"会把完全合法的字形炸掉。
+            const UV_EPS: f32 = 1e-4;
+            for q in &v {
+                debug_assert!(
+                    q.uv.x >= -UV_EPS
+                        && q.uv.y >= -UV_EPS
+                        && q.uv.x + q.uv.width <= 1.0 + UV_EPS
+                        && q.uv.y + q.uv.height <= 1.0 + UV_EPS,
+                    "字形 uv {:?} 越过图集边界 —— 图集重排后像素与 uv 版本不一致",
+                    q.uv
+                );
+            }
             let g: std::sync::Arc<[crate::paint::GlyphQuad]> = v.into();
             // 借用守卫在**写回之前**就必须放掉：`glyph_quads` 已经是 `RefCell`，
             // 在还持着读守卫时 `borrow_mut()` 会 panic。上面的读借用写在
@@ -748,7 +822,8 @@ fn text_command(node: &Node, ctx: Context<'_>, offset: Point, opacity: f32) -> O
                 style: style.clone(),
                 style_fingerprint: style_fp,
                 max_width,
-                revision,
+                // 用 shaping 之后的 revision：它才是这批 uv 真正所属的图集布局版本。
+                revision: revision_after,
                 atlas: atlas.clone(),
                 glyphs: std::sync::Arc::clone(&g),
             }));

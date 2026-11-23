@@ -32,10 +32,15 @@
 pub mod anim;
 pub mod apply;
 pub mod ir;
+/// P1: 伪状态位标志、结构化伪类与 zstyle 原生 motion 词汇表。
+pub mod state;
 
 #[cfg(test)]
 #[path = "../tests/unit/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod state_tests;
 
 pub use apply::SheetStyler;
 pub use ir::{Declaration, Selector, StyleRule, StyleSheet};

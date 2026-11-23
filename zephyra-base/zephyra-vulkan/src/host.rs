@@ -25,7 +25,7 @@ use zephyra_core::input::{InputRouter, PointerPhase, RoutedEvent, RoutedEvents};
 use zephyra_core::node::Node;
 use zephyra_core::theme::{Theme, ThemeVariant};
 
-use zephyra_fx::{Frame, InputState, TextEngine, View};
+use zephyra_fx::{Frame, InputState, TextEngine, View, WindowLifecycle};
 
 use crate::renderer::{RenderCtx, RenderHook, Renderer};
 use crate::surface::{Device, Surface};
@@ -124,6 +124,10 @@ pub struct HostWindow<V: View> {
     /// 直接返回空帧、不 layout、不 paint、不 present。恢复可见时
     /// `cache.invalidate()` 强制下一帧完整重绘。
     window_visible: bool,
+    /// 生命周期去重用：最小化（`Resized(0,0)`）/ 完全遮挡后为 `true`，
+    /// 下一次隐藏→可见的边沿只发一次 `WindowLifecycle::Restored` 或 `Shown`。
+    /// 普通 resize 不置位，故不会误报恢复。
+    window_lifecycle_hidden: bool,
     /// 上一次呈现的时刻（用于 VSync 帧 pacing）。
     last_present_at: Option<std::time::Instant>,
     /// 显示器刷新周期（纳秒精度的 `Duration`）。
@@ -325,6 +329,7 @@ impl<V: View> HostWindow<V> {
             pending_scroll: None,
             dirty: true,
             window_visible: true,
+            window_lifecycle_hidden: false,
             last_present_at: None,
             present_interval: refresh_interval(&window),
             engine: std::cell::RefCell::new(engine),
@@ -493,6 +498,9 @@ impl<V: View> HostWindow<V> {
             let ctx =
                 Context::with_engine(theme, &self.engine).with_icons(zephyra_core::icon::builtin());
             let element = self.view.view(&ctx);
+            // 悬停元素喂给核心：驱动声明式 `hovered` 状态类与 tooltip 计时。
+            let hovered = self.router.hovered().cloned();
+            self.cache.set_hovered(hovered);
             let outcome = self
                 .cache
                 .frame(&element, ctx, (size.0 as f32, size.1 as f32));
@@ -876,6 +884,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Move,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         let theme = self.theme;
         self.route(|router, node, out| {
@@ -927,6 +938,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Down,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         let theme = self.theme;
         self.route(|router, node, out| {
@@ -946,6 +960,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Up,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         let theme = self.theme;
         let (changed, out) = self.route(|router, node, out| {
@@ -993,6 +1010,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: fx_phase,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         // 触控也要更新「指针当前位置」—— IME 插入点用它当代理。
         self.pointer_pos = (x, y);
@@ -1129,6 +1149,10 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         //
         // ⚠ 那时**连 present 都不能做**：本后端是 flip model，`Present` 之后后缓冲内容未定义。
         // 不画就 present 会把未定义内容推上屏（通常是黑，或上一次的帧）。
+        // tooltip 延迟到点：空闲的事件循环不会自己醒，必须在这里把这一帧叫出来。
+        if self.cache.tooltip_due() {
+            self.dirty = true;
+        }
         if self.dirty {
             self.dirty = false;
             self.sync_input();
@@ -1167,6 +1191,10 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         }
 
         tick.busy = animating;
+        // 放在 frame() 之后：tooltip 的目标与计时状态是在那一帧里算出来的。
+        if let Some(at) = self.cache.tooltip_wake_at() {
+            tick.wake_at = Some(tick.wake_at.map_or(at, |w| w.min(at)));
+        }
         tick
     }
 
@@ -1174,12 +1202,22 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         use winit::event::{ElementState, MouseButton, WindowEvent};
         // 窗口遮挡/最小化感知：必须在 match 之前处理，避免 Ime 等非 Copy 类型导致部分移动。
         if let WindowEvent::Occluded(occluded) = event {
-            if occluded && self.window_visible {
-                self.window_visible = false;
-            } else if !occluded && !self.window_visible {
-                self.window_visible = true;
-                self.cache.invalidate();
-                self.dirty = true;
+            if occluded {
+                if self.window_visible {
+                    self.window_visible = false;
+                }
+                self.window_lifecycle_hidden = true;
+            } else {
+                if !self.window_visible {
+                    self.window_visible = true;
+                    self.cache.invalidate();
+                    self.dirty = true;
+                }
+                if self.window_lifecycle_hidden {
+                    self.window_lifecycle_hidden = false;
+                    self.view.on_window_event(WindowLifecycle::Shown);
+                    self.dirty = true;
+                }
             }
             return HostEventOutcome::Continue;
         }
@@ -1190,7 +1228,16 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                 // 帧在 `tick` 里跑（`WindowSet` 每轮都会调它）。这里只标脏。
                 self.dirty = true;
             }
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(size) => {
+                // Windows 最小化发 `Resized(0,0)`，恢复发非零尺寸 —— 用它做
+                // 隐藏→可见边沿的判据（winit 0.30 没有 Restored 事件）。
+                if size.width == 0 || size.height == 0 {
+                    self.window_lifecycle_hidden = true;
+                } else if self.window_lifecycle_hidden {
+                    self.window_lifecycle_hidden = false;
+                    self.view.on_window_event(WindowLifecycle::Restored);
+                    self.dirty = true;
+                }
                 // 先销毁帧缓冲/视图再 resize：旧 fb 引用着即将被销毁的交换链图，
                 // 顺序反了就是悬垂句柄 —— 下一次 present 踩到的可能是已回收的内存。
                 let shared = Arc::clone(&self.device);
@@ -1287,15 +1334,25 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                 }
                 self.dirty = true;
             }
-            WindowEvent::Focused(false) => {
-                // 窗口失焦：焦点必须清空（否则回来后旧焦点还亮着，且按键全落到
-                // 一个看不见的节点上）。`clear` 会写回 FOCUSED=false 到旧节点。
-                // 激活闩也清（与 D3D11 / D3D12 宿主一致）。
-                if let Some(node) = self.cache.node_mut() {
-                    self.focus.clear(Some(node));
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    // 恢复路径兜底：某些平台只发 Focused(true) 而不发非零 Resized。
+                    if self.window_lifecycle_hidden {
+                        self.window_lifecycle_hidden = false;
+                        self.view.on_window_event(WindowLifecycle::Restored);
+                    }
+                    self.view.on_window_event(WindowLifecycle::Focused);
                     self.dirty = true;
+                } else {
+                    // 窗口失焦：焦点必须清空（否则回来后旧焦点还亮着，且按键全落到
+                    // 一个看不见的节点上）。`clear` 会写回 FOCUSED=false 到旧节点。
+                    // 激活闩也清（与 D3D11 / D3D12 宿主一致）。
+                    if let Some(node) = self.cache.node_mut() {
+                        self.focus.clear(Some(node));
+                        self.dirty = true;
+                    }
+                    self.activation.clear();
                 }
-                self.activation.clear();
             }
             WindowEvent::Ime(ime) => {
                 // 候选窗贴焦点文本框的光标下沿，不再跟鼠标跑。
@@ -1339,6 +1396,10 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
 
     fn set_title(&mut self, title: &str) {
         self.window.set_title(title);
+    }
+
+    fn set_minimized(&mut self, minimized: bool) {
+        self.window.set_minimized(minimized);
     }
 
     fn request_redraw(&self) {
@@ -1597,6 +1658,8 @@ impl<V: View + 'static> ApplicationHandler for HostWindow<V> {
         // （N 个窗口各自设控制流会互相覆盖，最后一个说话的决定整个循环）。
         if tick.busy {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+        } else if let Some(wake) = tick.wake_at {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(wake));
         } else {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
         }
@@ -1634,12 +1697,44 @@ fn platform_current() -> &'static dyn zephyra_platform::Platform {
     {
         zephyra_platform_win::current()
     }
-    #[cfg(target_os = "linux")]
-    {
-        platform_current()
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    // 非 Windows 的目标（Linux / macOS / 其它）统一走 zephyra-platform 的
+    // 目标分派 —— 平台实现归平台层管，后端不该在这里再抄一份 cfg 表。
+    //
+    // ⚠ 这里原先在 Linux 分支写成了 `platform_current()`（自我递归），编译只报
+    // unconditional_recursion 警告，运行时第一次建窗口就栈溢出。
+    #[cfg(not(windows))]
     {
         zephyra_platform::current()
+    }
+}
+
+#[cfg(test)]
+mod platform_dispatch_tests {
+    use super::platform_current;
+
+    /// Regression guard for the old Linux branch that called itself: merely
+    /// invoking this helper used to overflow the stack on Linux targets.
+    /// The test is pure (no GPU, no window) so it runs on every host.
+    #[test]
+    fn platform_current_dispatches_to_target_impl() {
+        let expected = if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(windows) {
+            "windows"
+        } else {
+            "stub"
+        };
+        assert_eq!(platform_current().name(), expected);
+
+        // On non-Windows targets the backend deliberately delegates to the
+        // generic dispatcher; the two must resolve to the same implementation.
+        #[cfg(not(windows))]
+        assert_eq!(
+            platform_current().name(),
+            zephyra_platform::current().name(),
+            "backend platform dispatch must match zephyra-platform::current()"
+        );
     }
 }

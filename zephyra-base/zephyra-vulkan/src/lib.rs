@@ -1,4 +1,8 @@
-//! ZephyraUI 的裸 Vulkan(ash) 渲染后端：窗口 + 渲染器 + 帧循环（Linux/Windows）。
+//! ZephyraUI 的裸 Vulkan(ash) 渲染后端：窗口 + 渲染器 + 帧循环。
+//!
+//! 支持矩阵（详见 `docs/CROSS_PLATFORM_STATUS.md`）：Windows（Win32 surface，实测）、
+//! Linux（Wayland surface，WSLg 实测）、macOS（**能编译**，但 WSI 未接 —— 没有
+//! `VK_EXT_metal_surface` / MoltenVK 桥，也没有 Metal 渲染后端；运行时明确报错）。
 //!
 //! # 模块划分
 //!

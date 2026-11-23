@@ -374,6 +374,15 @@ pub use zephyra_core::input::PointerSource;
 /// `id` 是**指针身份**：触控时每根手指一个（多点触控的基础），
 /// 鼠标恒为 0。`source` 说明它来自触控 / 笔 / 鼠标 —— 应用据此决定
 /// 「要不要给悬停反馈」（触控是**双状态**的，见官方触控指南）。
+///
+/// # 压力与接触几何
+///
+/// `pressure` ∈ 0.0..=1.0：触控 / 笔在 OS 报告压力时为真实值，鼠标与 OS 未报告
+/// 压力时为 `0.5`（[`zephyra_core::input::pointer::DEFAULT_POINTER_PRESSURE`]）。
+///
+/// `contact_width` / `contact_height` 是接触区**客户区物理像素**尺寸。winit 0.30
+/// 不暴露接触几何，宿主恒填 `0.0`；掌面拒绝因此**不能**用接触面积判据，必须
+/// 用「≥4 个接触 id + 跨度 < 300px」的回退启发式（id 已由 `id` 字段提供）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointerInput {
     /// 指针身份（触控时每根手指一个）。
@@ -383,6 +392,12 @@ pub struct PointerInput {
     pub phase: PointerInputPhase,
     /// 这个指针的来源。
     pub source: zephyra_core::input::PointerSource,
+    /// 归一化压力 0.0..=1.0；无真实压力时为 0.5。
+    pub pressure: f32,
+    /// 接触区宽度（物理像素）；winit 0.30 不提供，恒为 0.0。
+    pub contact_width: f32,
+    /// 接触区高度（物理像素）；winit 0.30 不提供，恒为 0.0。
+    pub contact_height: f32,
 }
 
 /// 指针路径的生命周期相位。
@@ -482,6 +497,30 @@ pub struct GestureEvent {
     pub target: ElementKey,
 }
 
+/// 窗口生命周期信号。
+///
+/// 宿主把 winit 的窗口事件翻译成这个枚举，再交给 [`View::on_window_event`]。
+///
+/// # 为什么需要它
+///
+/// 保留式 UI 平时不画帧：窗口从最小化 / 遮挡恢复后，应用需要知道「我回来了」
+/// 才能重启被暂停的动画时钟（相机自动巡航就是一例）。winit 0.30 没有统一的
+/// `Restored` 事件 —— Windows 上恢复表现为 `Resized(非零尺寸)` + `Focused(true)`，
+/// 所以由宿主在**隐藏→可见的边沿**上合成一次 [`Self::Restored`]，避免把普通
+/// resize 误报成恢复。
+///
+/// 宿主只对状态跳变去重（同一段隐藏只报一次 `Restored`）；应用侧仍可按需再加
+/// 时间防抖（ViewStage 用 300ms）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowLifecycle {
+    /// 窗口从最小化 / 隐藏恢复为可见（隐藏→可见边沿，宿主去重后只发一次）。
+    Restored,
+    /// 窗口获得焦点（由 `winit::event::WindowEvent::Focused(true)` 逐次转发）。
+    Focused,
+    /// 窗口不再被遮挡（支持 `Occluded` 的平台上由 `Occluded(false)` 触发）。
+    Shown,
+}
+
 /// 一帧里应用要做的事：宿主把「当前状态」变成一棵 `Element`。
 ///
 /// # 两段式：先同步状态，再造树
@@ -527,6 +566,16 @@ pub trait View {
     /// 因此状态变更当帧可见。默认空实现。
     fn on_message(&mut self, _msg: &mut dyn std::any::Any) {}
 
+    /// 窗口生命周期变化：恢复 / 聚焦 / 显示。
+    ///
+    /// 宿主在 winit 窗口事件里检测隐藏→可见边沿与 `Focused(true)`，再调用这里。
+    /// 默认空实现 —— 不关心窗口可见性的视图无需改任何代码。
+    ///
+    /// ⚠ 宿主只对边沿去重：同一段恢复通常先后来 [`WindowLifecycle::Restored`] 与
+    /// [`WindowLifecycle::Focused`] 两条。需要「只重启一次」的应用应自己做时间
+    /// 防抖（例如 ViewStage 的 300ms 守卫），框架不替应用做业务层去重。
+    fn on_window_event(&mut self, _event: WindowLifecycle) {}
+
     /// 取出本帧「用外部程序打开 URL」的意图（默认无）。
     ///
     /// `View` 不碰系统 API —— 它在点击处理里记下 URL，宿主每帧 drain 后调用平台
@@ -569,4 +618,62 @@ pub struct Frame {
     ///
     /// 要判断「有没有东西可见」不能看 `render`，得看这个字段。
     pub redrawn: bool,
+}
+
+#[cfg(test)]
+mod window_lifecycle_tests {
+    use zephyra_core::context::Context;
+    use zephyra_core::element::Element;
+    use zephyra_core::id::NodeTag;
+
+    use super::{InputState, View, WindowLifecycle};
+
+    /// 记录生命周期事件的替身 View：不需要窗口、不需要 GPU，直接喂合成事件。
+    struct RecordingView {
+        events: Vec<WindowLifecycle>,
+    }
+
+    impl View for RecordingView {
+        fn on_input(&mut self, _state: &InputState) {}
+
+        fn view(&self, _ctx: &Context<'_>) -> Element {
+            Element::new(NodeTag::Box)
+        }
+
+        fn on_window_event(&mut self, event: WindowLifecycle) {
+            self.events.push(event);
+        }
+    }
+
+    #[test]
+    fn mock_view_records_synthetic_lifecycle_events() {
+        let mut view = RecordingView { events: Vec::new() };
+        // 合成一次典型的「从最小化恢复」序列：宿主会先报 Restored，再报 Focused。
+        view.on_window_event(WindowLifecycle::Restored);
+        view.on_window_event(WindowLifecycle::Focused);
+        view.on_window_event(WindowLifecycle::Shown);
+
+        assert_eq!(
+            view.events,
+            vec![
+                WindowLifecycle::Restored,
+                WindowLifecycle::Focused,
+                WindowLifecycle::Shown,
+            ]
+        );
+    }
+
+    /// 默认空实现保证既有 View 不受影响：只实现两个必需方法的 View 仍能编译、调用。
+    #[test]
+    fn default_lifecycle_hook_is_noop_for_existing_views() {
+        struct Minimal;
+        impl View for Minimal {
+            fn on_input(&mut self, _state: &InputState) {}
+            fn view(&self, _ctx: &Context<'_>) -> Element {
+                Element::new(NodeTag::Box)
+            }
+        }
+        let mut view = Minimal;
+        view.on_window_event(WindowLifecycle::Restored);
+    }
 }

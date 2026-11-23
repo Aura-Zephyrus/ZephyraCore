@@ -40,6 +40,14 @@ use std::time::{Duration, Instant};
 // 协议常量定义在 crate 根（dev / release 都存在，CLI 的跨仓门禁要引用）。
 pub use crate::{DEFAULT_PORT, MCP_PORT_ENV, PORT_ENV};
 
+/// `trace_start` 把采样器切到「输出 Chrome Trace Event」模式。
+///
+/// 桥的 `execute()` 只有 `&mut dyn BridgeHost`，够不到宿主私有的 `profiler` 字段；
+/// 于是命令侧只翻这个 debug-only 开关，真正的 `FrameTiming` 仍由各后端每帧喂给
+/// [`PerformanceProfiler::record`]，`profile_report()` 在 `report()` 里据此改写输出。
+#[cfg(debug_assertions)]
+static TRACE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 一条从 TCP 上解析出来的命令。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -83,6 +91,12 @@ pub enum Command {
     ProfileStart { duration_seconds: u64 },
     /// 查询性能采样状态或已完成报告。
     ProfileReport,
+    /// 开启 Chrome Trace Event (X) 采样：`trace_start <seconds>`。
+    #[cfg(debug_assertions)]
+    TraceStart { duration_seconds: u64 },
+    /// 停止 trace 采样并回一段可载入 Perfetto / `about:tracing` 的 JSON。
+    #[cfg(debug_assertions)]
+    TraceStop,
     /// 注入一个逻辑键的按下与抬起。
     PressKey { key: String },
     /// 在给定指针位置注入滚轮增量。
@@ -94,6 +108,9 @@ pub enum Command {
     },
     /// 获取进程 CPU/GPU 与内存资源数据。
     Resources,
+    /// 只读 GPU 身份 / 配置快照（debug-only，见 [`gpu_info_json`]）。
+    #[cfg(debug_assertions)]
+    GpuInfo,
     /// 渲一帧并读回像素，回 BMP 二进制（见 [`Response::Binary`]）。
     Shot {
         /// 强制整帧重画（默认沿用本帧脏区，见 [`ShotOptions`]）。
@@ -439,6 +456,44 @@ pub fn stats_after_skipped(drawn: &FrameStats, current: &FrameStats) -> FrameSta
     }
 }
 
+/// `gpu_info` 命令的 JSON 输出（debug-only，只读）。
+///
+/// 只汇总结桥里**已经存在**的数据：AGENTS.md §5 列出的 debug 环境变量覆盖
+/// （`ZEPHYRA_ADAPTER` / `ZEPHYRA_MSAA` / `ZEPHYRA_DCOMP`）与 [`FrameStats`]
+/// 里已有的离屏趟数。**不发起任何新的 GPU 查询** —— 桥按设计「一个 GPU 类型
+/// 都不碰」（见模块文档），所以 adapter/backend/feature level/atlas revision
+/// 的真实值在没有覆盖时如实报 `null`，而不是编一个。
+#[cfg(debug_assertions)]
+pub fn gpu_info_json(stats: &FrameStats) -> String {
+    let env_or_null = |name: &str| match std::env::var(name) {
+        Ok(value) => json_string(&value),
+        Err(_) => "null".to_string(),
+    };
+    let mut out = String::from("{");
+    out.push_str(&format!("\"adapter\":{}", env_or_null("ZEPHYRA_ADAPTER")));
+    out.push_str(",\"backend\":null");
+    out.push_str(",\"feature_level\":null");
+    out.push_str(&format!(
+        ",\"present_model\":{}",
+        env_or_null("ZEPHYRA_DCOMP")
+    ));
+    out.push_str(&format!(",\"msaa\":{}", env_or_null("ZEPHYRA_MSAA")));
+    out.push_str(",\"atlas_revision\":null");
+    out.push_str(&format!(
+        ",\"refraction_passes\":{}",
+        stats.refraction_passes
+    ));
+    out.push_str(&format!(
+        ",\"backdrop_blur_passes\":{}",
+        stats.backdrop_blur_passes
+    ));
+    out.push_str(&format!(",\"offscreen_passes\":{}", stats.offscreen_passes));
+    out.push_str(&format!(",\"lens_passes\":{}", stats.lens_passes));
+    out.push_str(",\"note\":\"backend/feature_level/atlas_revision need host support; env overrides and pass counts are reported verbatim\"");
+    out.push('}');
+    out
+}
+
 /// 截图选项。
 ///
 /// # 为什么有「沿用本帧脏区」这一档
@@ -459,6 +514,35 @@ pub fn stats_after_skipped(drawn: &FrameStats, current: &FrameStats) -> FrameSta
 pub struct ShotOptions {
     /// 强制整帧重画（默认 `false` = 沿用本帧脏区）。
     pub repaint: bool,
+}
+
+/// Why a pixel readback did not produce an image.
+///
+/// # Why this is not just `Option`
+///
+/// [`BridgeHost::screenshot`] predates detailed errors and uses `None` for both
+/// "this backend has no readback path" and "readback was attempted but failed".
+/// The bridge used to flatten both into `此后端不支持像素读回`, which is a lie
+/// for a backend that *does* support readback but ran out of staging memory.
+/// That lie also hid the stateful degradation from callers: the app needed a
+/// restart even though the next capture could have worked.
+///
+/// Hosts override [`BridgeHost::screenshot_ex`] to report [`Self::Failed`]; the
+/// default implementation preserves the legacy `None == unsupported` contract
+/// for hosts that have not been ported yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShotError {
+    /// The backend genuinely has no pixel-readback path (e.g. release builds).
+    Unsupported,
+    /// A readback was attempted but failed. Carries the host's own reason.
+    Failed(String),
+}
+
+impl ShotError {
+    /// Convenience constructor for a readback failure with a diagnostic string.
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self::Failed(reason.into())
+    }
 }
 
 /// 单帧 CPU 生成阶段耗时；单位为微秒，不包含 GPU 完成等待。
@@ -547,6 +631,12 @@ impl PerformanceProfiler {
         if self.started_at.is_none() {
             return Err("尚未启动性能采样".into());
         }
+        #[cfg(debug_assertions)]
+        if TRACE_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+            // `trace_stop` 是显式停止：不等 deadline，直接吐出截至此刻的采样帧。
+            self.running = false;
+            return Ok(self.report_trace());
+        }
         if self.is_running() {
             let remaining_ms = self
                 .deadline
@@ -561,6 +651,75 @@ impl PerformanceProfiler {
             &self.samples,
         ))
     }
+
+    /// 把已录下的逐帧 [`FrameTiming`] 转成 Chrome Trace Event JSON。
+    ///
+    /// 每个重画帧按 `frame` 计数器打一组 `X`（complete）事件：
+    /// core 的 diff / style / scan / layout / paint 在帧内**顺序**排开，
+    /// 宿主的 `render_submit` 与整帧 `total` 以帧起点为 `ts` 叠加（允许重叠，
+    /// Perfetto 里表现为嵌套段）。可直接拖进 `about:tracing` / Perfetto UI。
+    ///
+    /// 数据全部来自 `ProfileSample`（宿主每帧喂进来的那一份），**不新增 GPU 查询**。
+    #[cfg(debug_assertions)]
+    pub fn report_trace(&self) -> String {
+        let mut out = String::from("{\"traceEvents\":[");
+        let mut first = true;
+        for (frame, sample) in self.samples.iter().enumerate() {
+            let base_us = sample.elapsed_ms.saturating_mul(1000);
+            let mut cursor = base_us;
+            if let Some(s) = sample.timing.stages {
+                for (name, dur) in [
+                    ("core.diff", u64::from(s.diff_us)),
+                    ("core.style", u64::from(s.style_us)),
+                    ("core.scan", u64::from(s.scan_us)),
+                    ("core.layout", u64::from(s.layout_us)),
+                    ("core.paint", u64::from(s.paint_us)),
+                ] {
+                    push_trace_event(&mut out, &mut first, name, "core", cursor, dur, frame);
+                    cursor = cursor.saturating_add(dur);
+                }
+            }
+            push_trace_event(
+                &mut out,
+                &mut first,
+                "host.render_submit",
+                "host",
+                base_us,
+                sample.timing.render_submit_us,
+                frame,
+            );
+            push_trace_event(
+                &mut out,
+                &mut first,
+                "frame.total",
+                "frame",
+                base_us,
+                sample.timing.total_us,
+                frame,
+            );
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+#[cfg(debug_assertions)]
+fn push_trace_event(
+    out: &mut String,
+    first: &mut bool,
+    name: &str,
+    cat: &str,
+    ts: u64,
+    dur: u64,
+    frame: usize,
+) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push_str(&format!(
+        "{{\"cat\":\"{cat}\",\"name\":\"{name}\",\"ph\":\"X\",\"ts\":{ts},\"dur\":{dur},\"pid\":1,\"tid\":1,\"args\":{{\"frame\":{frame}}}}}"
+    ));
 }
 
 impl Default for PerformanceProfiler {
@@ -775,6 +934,29 @@ pub trait BridgeHost {
         Err("此后端未提供帧性能分析".into())
     }
 
+    /// 开启 Chrome Trace Event 采样（debug-only）。
+    ///
+    /// 默认实现复用后端的 `profile_start` —— 宿主不需要认识 trace 格式：
+    /// `FrameTiming` 照旧每帧喂进 `PerformanceProfiler`，开关由 [`TRACE_REQUESTED`]
+    /// 传递，`profile_report()` 在 `report()` 里改吐 trace JSON。
+    #[cfg(debug_assertions)]
+    fn trace_start(&mut self, duration_seconds: u64) -> Result<(), String> {
+        TRACE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = self.profile_start(duration_seconds);
+        if result.is_err() {
+            TRACE_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// 停止 trace 采样并取回 JSON（debug-only）。
+    #[cfg(debug_assertions)]
+    fn trace_stop(&mut self) -> Result<String, String> {
+        let result = self.profile_report();
+        TRACE_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        result
+    }
+
     /// 注入一个逻辑键的完整按下/抬起。
     fn inject_key(&mut self, key: &str);
 
@@ -841,6 +1023,17 @@ pub trait BridgeHost {
     /// `opts.repaint` = 强制整帧重画；默认（`false`）沿用本帧脏区，
     /// 于是残影（脏区外保留的上一帧像素）**看得见**。见 [`ShotOptions`]。
     fn screenshot(&mut self, opts: ShotOptions) -> Option<Vec<u8>>;
+
+    /// Typed counterpart of [`Self::screenshot`].
+    ///
+    /// Backends that *do* have a readback path should override this so a
+    /// transient failure (busy staging buffer, allocation failure, device
+    /// hiccup) is reported as [`ShotError::Failed`] instead of being mistaken
+    /// for "unsupported". The default keeps the historical `None ⇒
+    /// Unsupported` meaning for hosts that only implement `screenshot`.
+    fn screenshot_ex(&mut self, opts: ShotOptions) -> Result<Vec<u8>, ShotError> {
+        self.screenshot(opts).ok_or(ShotError::Unsupported)
+    }
 
     /// 桥客户端**消失之后**的一次性收尾。
     ///
@@ -2056,6 +2249,9 @@ pub fn props_dump_of(node: &zephyra_core::node::Node) -> String {
 /// resources
 /// profile_start 30
 /// profile_report
+/// trace_start 30
+/// trace_stop
+/// gpu_info
 /// shot
 /// ```
 pub fn parse_command(line: &str) -> Result<Command, String> {
@@ -2090,6 +2286,8 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             Ok(Command::Stats { json })
         }
         "resources" => Ok(Command::Resources),
+        #[cfg(debug_assertions)]
+        "gpu_info" if rest.is_empty() => Ok(Command::GpuInfo),
         "profile_report" if rest.is_empty() => Ok(Command::ProfileReport),
         "profile_start" => {
             if rest.len() != 1 {
@@ -2103,12 +2301,31 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             }
             Ok(Command::ProfileStart { duration_seconds })
         }
+        #[cfg(debug_assertions)]
+        "trace_start" => {
+            if rest.len() != 1 {
+                return Err("trace_start 需要一个采集秒数，范围 1..=300".into());
+            }
+            let duration_seconds = rest[0]
+                .parse::<u64>()
+                .map_err(|_| "采集秒数必须是 1..=300 的整数")?;
+            if !(1..=300).contains(&duration_seconds) {
+                return Err("采集秒数必须在 1..=300 范围内".into());
+            }
+            Ok(Command::TraceStart { duration_seconds })
+        }
+        #[cfg(debug_assertions)]
+        "trace_stop" if rest.is_empty() => Ok(Command::TraceStop),
         "viewport" => Ok(Command::Viewport),
-        "wait_frames" => {            let Some(n) = rest.first() else {
+        "wait_frames" => {
+            let Some(n) = rest.first() else {
                 return Err("wait_frames 需要一个帧数，如 `wait_frames 2`".into());
             };
             if rest.len() > 1 {
-                return Err(format!("wait_frames 只接受一个帧数，收到 {} 个参数", rest.len()));
+                return Err(format!(
+                    "wait_frames 只接受一个帧数，收到 {} 个参数",
+                    rest.len()
+                ));
             }
             let frames: u32 = n
                 .parse()
@@ -2229,7 +2446,8 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             }
             Ok(Command::Touch { phase, id, x, y })
         }
-        "resize" => {            if rest.len() != 2 {
+        "resize" => {
+            if rest.len() != 2 {
                 return Err("resize 需要宽 高 两个数字参数，如 `resize 800 600`".into());
             }
             let parse = |i: usize, name: &str| {
@@ -2278,7 +2496,9 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         }
         "press_key" => {
             if rest.len() != 1 || rest[0].chars().any(char::is_control) {
-                return Err("press_key 需要一个逻辑键名，如 `press_key Enter` 或 `press_key a`".into());
+                return Err(
+                    "press_key 需要一个逻辑键名，如 `press_key Enter` 或 `press_key a`".into(),
+                );
             }
             Ok(Command::PressKey {
                 key: rest[0].to_string(),
@@ -2309,9 +2529,15 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
                 delta_y,
             })
         }
-        other => Err(format!(
-            "未知命令 `{other}`；可用：ping tree layout props stats resources profile_start profile_report viewport hover click click_key hover_key click_path hover_path wait_frames find hit resize touch type_text pointer_down pointer_up press_key scroll shot"
-        )),
+        other => {
+            #[cfg(debug_assertions)]
+            let trace = "trace_start trace_stop gpu_info ";
+            #[cfg(not(debug_assertions))]
+            let trace = "";
+            Err(format!(
+                "未知命令 `{other}`；可用：ping tree layout props stats resources profile_start profile_report {trace}viewport hover click click_key hover_key click_path hover_path wait_frames find hit resize touch type_text pointer_down pointer_up press_key scroll shot"
+            ))
+        }
     }
 }
 
@@ -2395,6 +2621,8 @@ fn execute(cmd: &Command, host: &mut dyn BridgeHost) -> Response {
             Ok(resources) => Response::Text(resources.lines().map(str::to_string).collect()),
             Err(error) => Response::Err(error),
         },
+        #[cfg(debug_assertions)]
+        Command::GpuInfo => Response::Text(vec![gpu_info_json(&host.stats())]),
         Command::Viewport => {
             let (w, h) = host.viewport();
             Response::Text(vec![format!("{w} {h}")])
@@ -2481,6 +2709,18 @@ fn execute(cmd: &Command, host: &mut dyn BridgeHost) -> Response {
             Ok(report) => Response::Text(report.lines().map(str::to_string).collect()),
             Err(error) => Response::Err(error),
         },
+        #[cfg(debug_assertions)]
+        Command::TraceStart { duration_seconds } => match host.trace_start(*duration_seconds) {
+            Ok(()) => Response::Text(vec![format!(
+                "chrome trace started for {duration_seconds}s (trace_stop to emit JSON)"
+            )]),
+            Err(error) => Response::Err(error),
+        },
+        #[cfg(debug_assertions)]
+        Command::TraceStop => match host.trace_stop() {
+            Ok(json) => Response::Text(json.lines().map(str::to_string).collect()),
+            Err(error) => Response::Err(error),
+        },
         Command::PressKey { key } => {
             host.inject_key(key);
             Response::Text(vec![format!("pressed {key}")])
@@ -2494,12 +2734,19 @@ fn execute(cmd: &Command, host: &mut dyn BridgeHost) -> Response {
             host.inject_scroll(*x, *y, *delta_x, *delta_y);
             Response::Text(vec!["scrolled".into()])
         }
-        Command::Shot { repaint } => match host.screenshot(ShotOptions { repaint: *repaint }) {
-            Some(data) => Response::Binary {
+        Command::Shot { repaint } => match host.screenshot_ex(ShotOptions { repaint: *repaint }) {
+            Ok(data) => Response::Binary {
                 note: "bmp 24bpp".into(),
                 data,
             },
-            None => Response::Err("此后端不支持像素读回".into()),
+            // A backend with no readback path at all keeps the historic message.
+            Err(ShotError::Unsupported) => Response::Err("此后端不支持像素读回".into()),
+            // A readback that was attempted but failed must never be reported as
+            // "unsupported": that lie made a recoverable, stateful failure look
+            // like a missing capability and pushed callers to restart the app.
+            Err(ShotError::Failed(reason)) => {
+                Response::Err(format!("像素读回失败（可重试）: {reason}"))
+            }
         },
         Command::WaitFrames { .. } => {
             // 正常路径下走不到这里：`wait_frames` 在桥的 poll 里被**延迟应答**
@@ -2711,3 +2958,81 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/unit/bridge_tree_dump_tests.rs"]
 mod tree_dump_tests;
+
+#[cfg(test)]
+#[cfg(debug_assertions)]
+mod trace_and_gpu_info_tests {
+    use super::*;
+
+    #[test]
+    fn trace_commands_parse() {
+        assert_eq!(
+            parse_command("trace_start 30"),
+            Ok(Command::TraceStart {
+                duration_seconds: 30
+            })
+        );
+        assert_eq!(parse_command("trace_stop"), Ok(Command::TraceStop));
+        assert_eq!(parse_command("gpu_info"), Ok(Command::GpuInfo));
+        assert!(parse_command("trace_start 0").is_err());
+        assert!(parse_command("trace_start 301").is_err());
+        assert!(parse_command("trace_stop extra").is_err());
+        assert!(parse_command("gpu_info extra").is_err());
+    }
+
+    #[test]
+    fn report_trace_emits_chrome_complete_events_per_stage_and_frame() {
+        let mut profiler = PerformanceProfiler::new();
+        profiler.start(30).unwrap();
+        profiler.record(FrameTiming {
+            update_us: 90,
+            render_submit_us: 12,
+            total_us: 100,
+            stages: Some(zephyra_core::frame::StageTimings {
+                diff_us: 10,
+                style_us: 20,
+                scan_us: 5,
+                layout_us: 30,
+                paint_us: 15,
+                total_us: 100,
+            }),
+        });
+        let json = profiler.report_trace();
+        assert!(json.starts_with("{\"traceEvents\":["), "{json}");
+        for name in [
+            "core.diff",
+            "core.style",
+            "core.scan",
+            "core.layout",
+            "core.paint",
+            "host.render_submit",
+            "frame.total",
+        ] {
+            assert!(json.contains(&format!("\"name\":\"{name}\"")), "{json}");
+        }
+        assert!(json.contains("\"ph\":\"X\""), "{json}");
+        assert!(json.contains("\"dur\":30"), "{json}"); // core.layout
+        assert!(json.contains("\"args\":{\"frame\":0}"), "{json}");
+        assert!(json.ends_with("]}"), "{json}");
+    }
+
+    #[test]
+    fn gpu_info_reports_env_overrides_and_pass_counts() {
+        let stats = FrameStats {
+            refraction_passes: 3,
+            backdrop_blur_passes: 4,
+            offscreen_passes: 7,
+            lens_passes: 1,
+            ..FrameStats::default()
+        };
+        let json = gpu_info_json(&stats);
+        assert!(json.contains("\"refraction_passes\":3"), "{json}");
+        assert!(json.contains("\"backdrop_blur_passes\":4"), "{json}");
+        assert!(json.contains("\"offscreen_passes\":7"), "{json}");
+        assert!(json.contains("\"lens_passes\":1"), "{json}");
+        assert!(json.contains("\"backend\":null"), "{json}");
+        assert!(json.contains("\"atlas_revision\":null"), "{json}");
+        // 必须是合法 JSON 对象形状。
+        assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
+    }
+}

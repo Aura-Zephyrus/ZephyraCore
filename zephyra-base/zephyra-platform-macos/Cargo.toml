@@ -1,0 +1,27 @@
+[package]
+name = "zephyra-platform-macos"
+description = "macOS implementation of the zephyra-platform capability trait (system theme, language, OS version)"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+publish = false
+
+# 与 `zephyra-platform-win` / `zephyra-platform-linux` 同构：应用只依赖
+# `zephyra-platform` 的 trait，平台实现各占一个 crate，谁也不认识谁。
+#
+# 进 workspace `members` 但**不进** default-members —— 与另外两个实现同一理由：
+# 实现里要做的是「向操作系统问事实」，不该在无差别构建里必然执行。
+# 本 crate 只依赖 `std`（拉 `sw_vers` / `defaults` 是子进程），没有 unsafe、
+# 没有 FFI、没有设备依赖。子进程调用被 `cfg(target_os = "macos")` 框住，因此
+# 本 crate 在任意宿主上都编译得过 —— 解析函数则是跨平台的纯函数，可在 Windows
+# 上直接单测。
+[dependencies]
+zephyra-platform = { path = "../zephyra-platform" }
+
+[lib]
+path = "src/lib.rs"
+
+# 门禁与另外两个实现一致：文档链接不许断；本 crate 一行 unsafe 都不需要。
+[lints.rust]
+unsafe_code = "forbid"

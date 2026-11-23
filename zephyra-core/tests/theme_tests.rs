@@ -11,163 +11,82 @@ use zephyra_core::theme::{
     resolve_resource, resource_value, roles, Theme, ThemeContext, ThemeVariant,
 };
 
-// ============================== control_fill_role 真值表 ==============================
-
-/// 完整 8 行真值表：disabled > selected > hovered > rest。
-/// 期望值写成字面量字符串，任一条优先级被调换 / 条件被反转都会红。
-#[test]
-fn control_fill_role_full_priority_truth_table() {
-    // 元组顺序：(selected, disabled, hovered, 期望角色字面量)
-    let cases: [(bool, bool, bool, &str); 8] = [
-        (false, false, false, "control_fill"),
-        (false, false, true, "control_fill_hover"),
-        (true, false, false, "control_fill_pressed"),
-        (true, false, true, "control_fill_pressed"),
-        (false, true, false, "surface_alt"),
-        (false, true, true, "surface_alt"),
-        (true, true, false, "surface_alt"),
-        (true, true, true, "surface_alt"),
-    ];
-    for (selected, disabled, hovered, expected) in cases {
-        assert_eq!(
-            roles::control_fill_role(selected, disabled, hovered),
-            expected,
-            "selected={selected} disabled={disabled} hovered={hovered}"
-        );
-    }
-}
-
-#[test]
-fn control_fill_role_rest_is_plain_fill() {
-    // 全 false 必须落到基础填充；若 hovered 分支被反转成 !hovered，这里先红。
-    assert_eq!(
-        roles::control_fill_role(false, false, false),
-        "control_fill"
-    );
-}
-
-#[test]
-fn control_fill_role_hovered_beats_rest() {
-    assert_eq!(
-        roles::control_fill_role(false, false, true),
-        "control_fill_hover"
-    );
-}
-
-#[test]
-fn control_fill_role_selected_beats_hovered() {
-    // selected + hovered 同真时选中优先；对调两个 if 的顺序会立刻被这条捕获。
-    assert_eq!(
-        roles::control_fill_role(true, false, true),
-        "control_fill_pressed"
-    );
-}
-
-#[test]
-fn control_fill_role_disabled_beats_selected_and_hovered() {
-    // disabled 必须压过其余全部；把 disabled 检查挪到 selected / hovered 之后会红。
-    assert_eq!(roles::control_fill_role(true, true, true), "surface_alt");
-    assert_eq!(roles::control_fill_role(true, true, false), "surface_alt");
-    assert_eq!(roles::control_fill_role(false, true, true), "surface_alt");
-}
-
-#[test]
-fn control_fill_role_results_are_resolvable_in_both_themes() {
-    // 真值表产出的键必须真的是可解析资源键，而不是一个拼错的字符串。
-    for (selected, disabled, hovered, _) in [
-        (false, false, false, ""),
-        (false, false, true, ""),
-        (false, true, false, ""),
-        (true, false, false, ""),
-        (true, true, true, ""),
-    ] {
-        let key = roles::control_fill_role(selected, disabled, hovered);
-        assert!(
-            resource_value(&Theme::dark(), key).is_some(),
-            "深色主题无法解析 {key}"
-        );
-        assert!(
-            resource_value(&Theme::light(), key).is_some(),
-            "浅色主题无法解析 {key}"
-        );
-    }
-}
+// `control_fill_role` 的 6 条用例已随实现迁到
+// `zephyra-ui/tests`（`src/migrated/control_fill.rs` 的 `mod tests`）；
+// core 这里只剩令牌解析的测试，不再测控件状态选择。
 
 // ============================== 全部语义角色 × 两个 variant ==============================
 
 /// (角色键, 深色期望色, 浅色期望色)。色值全部照 `Theme::dark()` / `Theme::light()`
 /// 的契约写成字面量；不做"从 Theme 字段读出来再比"的恒真断言。
+// 权威定义在 theme.rs::Theme::dark() / Theme::light() 的 AETHER palette。
+// 颜色一律写**线性空间字面量**（宿主编码到 sRGB 后才上屏），逐条对应 palette
+// 字段与 Theme 构造时的派生角色；不做"从 Theme 字段读出来再比"的恒真断言。
 const ALL_ROLES: &[(&str, Color, Color)] = &[
     (
         roles::SURFACE,
-        Color::rgb(0.063, 0.071, 0.078),
-        // 权威定义在 theme.rs::light() 的 palette.neutral_0：颜色是线性空间，
-        // 宿主上屏编码到 sRGB，线性 0.888 ≈ sRGB #F2F2F7（Apple 分组背景）。
-        // 纯白或 0.949（上屏 #FCFCFD）都会让白 alpha 卡片与背景几乎同色。
-        Color::rgb(0.888, 0.888, 0.930),
+        Color::rgb(0.0037, 0.0086, 0.0152),
+        Color::rgb(0.7913, 0.8550, 0.8796),
     ),
     (
         roles::SURFACE_ALT,
-        Color::rgb(0.102, 0.110, 0.118),
-        Color::rgb(0.973, 0.976, 0.980),
+        Color::rgb(0.0075, 0.0176, 0.0296),
+        Color::rgb(0.9047, 0.9387, 0.9560),
     ),
     (
         roles::SURFACE_ALT_TRANSLUCENT,
-        Color::rgba(0.102, 0.110, 0.118, 0.85),
-        Color::rgba(0.973, 0.976, 0.980, 0.85),
+        Color::rgba(0.0075, 0.0176, 0.0296, 0.85),
+        Color::rgba(0.9047, 0.9387, 0.9560, 0.85),
     ),
     (
         roles::CONTENT,
-        Color::rgb(0.898, 0.898, 0.898),
-        Color::rgb(0.118, 0.133, 0.149),
+        Color::rgb(0.8070, 0.8796, 0.9047),
+        Color::rgb(0.0075, 0.0194, 0.0331),
     ),
     (
         roles::CONTENT_SECONDARY,
-        Color::rgb(0.541, 0.573, 0.604),
-        Color::rgb(0.400, 0.427, 0.455),
+        Color::rgb(0.3050, 0.4020, 0.4678),
+        Color::rgb(0.1022, 0.1620, 0.2159),
     ),
     (
         roles::CONTENT_DISABLED,
-        Color::rgb(0.400, 0.427, 0.455),
-        Color::rgb(0.541, 0.573, 0.604),
+        Color::rgb(0.1441, 0.2016, 0.2462),
+        Color::rgb(0.2961, 0.3663, 0.4179),
     ),
     (
         roles::STROKE,
-        Color::rgb(0.239, 0.255, 0.275),
-        // 权威定义在 light() 的 palette.neutral_300。
-        Color::rgb(0.820, 0.820, 0.839),
+        Color::rgb(0.0252, 0.0545, 0.0802),
+        Color::rgb(0.5457, 0.6445, 0.6939),
     ),
     (
         roles::CONTROL_FILL,
-        Color::rgb(0.137, 0.149, 0.161),
-        Color::rgb(0.973, 0.976, 0.980),
+        Color::rgb(0.0110, 0.0262, 0.0423),
+        Color::rgb(1.0, 1.0, 1.0),
     ),
     (
         roles::CONTROL_FILL_HOVER,
-        Color::rgb(0.184, 0.196, 0.212),
-        // 权威定义在 light() 的 palette.neutral_200。
-        Color::rgb(0.898, 0.898, 0.918),
+        Color::rgb(0.0194, 0.0437, 0.0666),
+        Color::rgb(0.7758, 0.8469, 0.8714),
     ),
     (
         roles::CONTROL_FILL_PRESSED,
-        Color::rgb(0.239, 0.255, 0.275),
-        // 权威定义在 light() 的 palette.neutral_300。
-        Color::rgb(0.820, 0.820, 0.839),
+        Color::rgb(0.0319, 0.0704, 0.1022),
+        Color::rgb(0.6240, 0.7231, 0.7682),
     ),
     (
         roles::ACCENT_FILL,
-        Color::rgb(0.231, 0.510, 0.965),
-        Color::rgb(0.157, 0.388, 0.921),
+        Color::rgb(0.0242, 0.4508, 0.5395),
+        Color::rgb(0.0033, 0.1683, 0.2159),
     ),
     (
         roles::ON_ACCENT_FILL,
-        Color::rgb(0.882, 0.941, 1.0),
+        Color::rgb(0.0037, 0.0086, 0.0152),
         Color::rgb(1.0, 1.0, 1.0),
     ),
     (
         roles::FOCUS_RING,
-        Color::rgb(0.231, 0.510, 0.965),
-        Color::rgb(0.157, 0.388, 0.921),
+        Color::rgb(0.0242, 0.4508, 0.5395),
+        Color::rgb(0.0033, 0.1683, 0.2159),
     ),
     (
         roles::FOCUS_INNER,
@@ -176,145 +95,93 @@ const ALL_ROLES: &[(&str, Color, Color)] = &[
     ),
     (
         roles::CARD,
-        Color::rgba(1.0, 1.0, 1.0, 0.0512),
-        Color::rgba(1.0, 1.0, 1.0, 0.7),
+        Color::rgba(1.0, 1.0, 1.0, 0.055),
+        Color::rgba(1.0, 1.0, 1.0, 0.82),
     ),
     (
         roles::CARD_SECONDARY,
-        Color::rgba(1.0, 1.0, 1.0, 0.0326),
-        Color::rgba(0.976, 0.976, 0.976, 0.5),
+        Color::rgba(1.0, 1.0, 1.0, 0.035),
+        Color::rgba(0.9047, 0.9387, 0.9560, 0.5),
     ),
     (
         roles::CARD_BORDER,
-        Color::rgba(0.0, 0.0, 0.0, 0.10),
-        Color::rgba(0.0, 0.0, 0.0, 0.12),
+        Color::rgba(0.6867, 0.8070, 0.8632, 0.12),
+        Color::rgba(0.0075, 0.0194, 0.0331, 0.10),
     ),
     (
         roles::CONTROL_SECONDARY,
-        Color::rgba(1.0, 1.0, 1.0, 0.0837),
-        Color::rgba(0.976, 0.976, 0.976, 0.5),
+        Color::rgba(0.6867, 0.8070, 0.8632, 0.10),
+        Color::rgba(0.9760, 0.9880, 0.9920, 0.70),
     ),
     (
         roles::CONTROL_TERTIARY,
-        Color::rgba(1.0, 1.0, 1.0, 0.0419),
-        Color::rgba(0.976, 0.976, 0.976, 0.3),
+        Color::rgba(0.6867, 0.8070, 0.8632, 0.05),
+        Color::rgba(0.9760, 0.9880, 0.9920, 0.42),
     ),
     (
         roles::CONTROL_STRONG,
-        Color::rgba(1.0, 1.0, 1.0, 0.5442),
-        Color::rgba(0.0, 0.0, 0.0, 0.4458),
+        Color::rgba(1.0, 1.0, 1.0, 0.52),
+        Color::rgba(0.0075, 0.0194, 0.0331, 0.42),
     ),
     (
         roles::SWITCH_ACCENT,
-        Color::rgb(
-            0x30 as f32 / 255.0,
-            0xd1 as f32 / 255.0,
-            0x58 as f32 / 255.0,
-        ),
-        Color::rgb(
-            0x34 as f32 / 255.0,
-            0xc7 as f32 / 255.0,
-            0x59 as f32 / 255.0,
-        ),
+        Color::rgb(0.0497, 0.6376, 0.2623),
+        Color::rgb(0.0273, 0.3419, 0.1470),
     ),
     (
         roles::SWITCH_TRACK,
-        Color::rgba(120.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0, 0.36),
-        Color::rgba(120.0 / 255.0, 120.0 / 255.0, 120.0 / 255.0, 0.2),
+        Color::rgba(0.1900, 0.2400, 0.2800, 0.38),
+        Color::rgba(0.0550, 0.0800, 0.0980, 0.24),
     ),
     (
         roles::CONTROL_BORDER,
-        Color::rgba(0.0, 0.0, 0.0, 0.09),
-        Color::rgba(0.0, 0.0, 0.0, 0.10),
+        Color::rgba(0.6867, 0.8070, 0.8632, 0.10),
+        Color::rgba(0.0075, 0.0194, 0.0331, 0.12),
     ),
     (
         roles::CONTROL_BORDER_STRONG,
-        Color::rgba(1.0, 1.0, 1.0, 0.6047),
-        Color::rgba(0.0, 0.0, 0.0, 0.6063),
+        Color::rgba(0.6867, 0.8070, 0.8632, 0.58),
+        Color::rgba(0.0075, 0.0194, 0.0331, 0.60),
     ),
     (
         roles::DIVIDER,
-        Color::rgba(1.0, 1.0, 1.0, 0.0837),
-        Color::rgba(0.0, 0.0, 0.0, 0.16),
+        Color::rgba(0.6867, 0.8070, 0.8632, 0.11),
+        Color::rgba(0.0075, 0.0194, 0.0331, 0.14),
     ),
     (
         roles::LAYER,
-        Color::rgba(0.227, 0.227, 0.227, 0.30),
-        Color::rgba(1.0, 1.0, 1.0, 0.5),
+        Color::rgba(0.0110, 0.0423, 0.0612, 0.42),
+        Color::rgba(1.0, 1.0, 1.0, 0.82),
     ),
     (
         roles::SUCCESS,
-        Color::rgb(
-            0x6c as f32 / 255.0,
-            0xcb as f32 / 255.0,
-            0x5f as f32 / 255.0,
-        ),
-        Color::rgb(
-            0x0f as f32 / 255.0,
-            0x7b as f32 / 255.0,
-            0x0f as f32 / 255.0,
-        ),
+        Color::rgb(0.0782, 0.5972, 0.2542),
+        Color::rgb(0.0273, 0.3419, 0.1470),
     ),
     (
         roles::CAUTION,
-        Color::rgb(0xfc as f32 / 255.0, 0xe1 as f32 / 255.0, 0.00_f32 / 255.0),
-        Color::rgb(
-            0x9d as f32 / 255.0,
-            0x5d as f32 / 255.0,
-            0x00 as f32 / 255.0,
-        ),
+        Color::rgb(0.9131, 0.5395, 0.0685),
+        Color::rgb(0.3050, 0.1170, 0.0044),
     ),
     (
         roles::CRITICAL,
-        Color::rgb(
-            0xff as f32 / 255.0,
-            0x99 as f32 / 255.0,
-            0xa4 as f32 / 255.0,
-        ),
-        Color::rgb(
-            0xc4 as f32 / 255.0,
-            0x2b as f32 / 255.0,
-            0x1c as f32 / 255.0,
-        ),
+        Color::rgb(1.0, 0.1981, 0.2346),
+        Color::rgb(0.6724, 0.0595, 0.0802),
     ),
     (
         roles::SUCCESS_BG,
-        Color::rgb(
-            0x39 as f32 / 255.0,
-            0x3d as f32 / 255.0,
-            0x1b as f32 / 255.0,
-        ),
-        Color::rgb(
-            0xdf as f32 / 255.0,
-            0xf6 as f32 / 255.0,
-            0xdd as f32 / 255.0,
-        ),
+        Color::rgb(0.0120, 0.0750, 0.0480),
+        Color::rgb(0.7758, 0.9131, 0.8388),
     ),
     (
         roles::CAUTION_BG,
-        Color::rgb(
-            0x43 as f32 / 255.0,
-            0x35 as f32 / 255.0,
-            0x19 as f32 / 255.0,
-        ),
-        Color::rgb(
-            0xff as f32 / 255.0,
-            0xf4 as f32 / 255.0,
-            0xce as f32 / 255.0,
-        ),
+        Color::rgb(0.1100, 0.0750, 0.0180),
+        Color::rgb(0.9647, 0.8714, 0.7011),
     ),
     (
         roles::CRITICAL_BG,
-        Color::rgb(
-            0x44 as f32 / 255.0,
-            0x27 as f32 / 255.0,
-            0x26 as f32 / 255.0,
-        ),
-        Color::rgb(
-            0xfd as f32 / 255.0,
-            0xe7 as f32 / 255.0,
-            0xe9 as f32 / 255.0,
-        ),
+        Color::rgb(0.1200, 0.0400, 0.0480),
+        Color::rgb(0.9647, 0.8148, 0.8228),
     ),
 ];
 
@@ -467,7 +334,7 @@ fn resolve_resource_returns_owned_color_for_a_valid_key() {
     assert!(matches!(resolved, Cow::Owned(_)), "解析结果必须是拥有者");
     assert_eq!(
         resolved.as_ref(),
-        &PropertyValue::color(Color::rgb(0.063, 0.071, 0.078))
+        &PropertyValue::color(Color::rgb(0.0037, 0.0086, 0.0152))
     );
 }
 
@@ -478,11 +345,11 @@ fn resolve_resource_re_resolves_the_same_key_for_each_theme() {
     let light = resolve_resource(&Theme::light(), &resource).unwrap();
     assert_eq!(
         dark.as_ref(),
-        &PropertyValue::color(Color::rgb(0.231, 0.510, 0.965))
+        &PropertyValue::color(Color::rgb(0.0242, 0.4508, 0.5395))
     );
     assert_eq!(
         light.as_ref(),
-        &PropertyValue::color(Color::rgb(0.157, 0.388, 0.921))
+        &PropertyValue::color(Color::rgb(0.0033, 0.1683, 0.2159))
     );
     assert_ne!(dark, light, "同一个资源键必须随主题重解析");
     // 解析不能写回原属性：键必须留着，否则第二次切主题失效。

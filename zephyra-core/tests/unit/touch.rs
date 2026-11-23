@@ -7,7 +7,7 @@
 //! - 静态手势（轻点 / 双击 / 长按）与「点击」并存而不同。
 
 use super::*;
-use crate::input::pointer::PointerSource;
+use crate::input::pointer::{PointerSource, DEFAULT_POINTER_PRESSURE, UNKNOWN_CONTACT_SIZE};
 use crate::test_support::{route, tree, two_buttons};
 
 /// 造一个触控指针事件。
@@ -19,6 +19,9 @@ fn touch(id: u64, x: f32, y: f32, phase: PointerPhase, t: u64) -> PointerEvent {
         phase,
         source: PointerSource::Touch,
         time_ms: t,
+        pressure: DEFAULT_POINTER_PRESSURE,
+        contact_width: UNKNOWN_CONTACT_SIZE,
+        contact_height: UNKNOWN_CONTACT_SIZE,
     }
 }
 
@@ -31,6 +34,9 @@ fn mouse(id: u64, x: f32, y: f32, phase: PointerPhase, t: u64) -> PointerEvent {
         phase,
         source: PointerSource::Mouse,
         time_ms: t,
+        pressure: DEFAULT_POINTER_PRESSURE,
+        contact_width: UNKNOWN_CONTACT_SIZE,
+        contact_height: UNKNOWN_CONTACT_SIZE,
     }
 }
 

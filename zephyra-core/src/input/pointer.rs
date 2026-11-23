@@ -1,9 +1,24 @@
 //! 指针事件词汇表与固定容量指针表。
 //!
 //! 设计约束（性能预算）：
-//! - [`PointerEvent`] 为 32 字节 `Copy` 值，按值传递零开销；
+//! - [`PointerEvent`] 为 **40 字节** `Copy` 值（x86_64 当前 Rust 布局，原为 32 字节，
+//!   新增 `pressure` / `contact_width` / `contact_height` 三个 `f32`；`repr(Rust)`
+//!   允许编译器重排字段，故实测增量小于 12 字节），按值传递零开销；
 //! - 指针表为固定 8 槽数组：无 `HashMap`、无堆分配、无哈希计算，缓存友好；
 //!   单次事件处理为 O(MAX_POINTERS) 线性扫描（≤8 次比较，分支可预测）。
+//!
+//! # 压力与接触几何（掌面拒绝）
+//!
+//! 触控 / 笔事件携带 `pressure`（0.0..=1.0）与接触区尺寸 `contact_width` /
+//! `contact_height`（客户区物理像素）。两者的来源**不对称**，调用方必须区分：
+//!
+//! - `pressure`：Windows 的 `WM_POINTER` 路径能从 `GetPointerTouchInfo` /
+//!   `GetPointerPenInfo` 拿到真实压力；winit 的 `Force::normalized()` 把它规整到
+//!   0.0..=1.0。OS 没给（旧 `WM_TOUCH` 路径、鼠标）时用 [`DEFAULT_POINTER_PRESSURE`]。
+//! - `contact_width` / `contact_height`：**winit 0.30 的 `Touch` 结构不暴露接触几何**
+//!   （Windows 的 `POINTER_TOUCH_INFO::rcContact` 被 winit 丢弃），因此宿主一律填
+//!   [`UNKNOWN_CONTACT_SIZE`]。掌面拒绝必须走「≥4 个接触点 + 跨度 < 300px」的
+//!   多点 id 回退启发式，**不能**依赖接触面积。
 //!
 //! # 与官方触控指南的对应
 //!
@@ -74,7 +89,19 @@ pub enum PointerPhase {
     Cancel,
 }
 
-/// 单个指针事件（`Copy`，按值传递零开销）。
+/// 鼠标、或 OS 没有报告压力时使用的默认压力（量程中点）。
+///
+/// 注意：这是**哨兵值**而非「用户真的用了半力」。调用方不应把它当成真实压力
+/// 去做笔宽映射（笔宽可用移动距离 / 速度替代）。
+pub const DEFAULT_POINTER_PRESSURE: f32 = 0.5;
+
+/// 接触几何未知时填的值（像素）。
+///
+/// winit 0.30 的 `Touch` 不带接触宽高，因此 Windows 宿主恒填此值。值为 0 表示
+/// 「OS 未提供」，掌面拒绝须改用多点 id 回退启发式。
+pub const UNKNOWN_CONTACT_SIZE: f32 = 0.0;
+
+/// 单个指针事件（`Copy`，按值传递零开销；x86_64 当前布局 40 字节）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointerEvent {
     /// 指针身份。同一根手指在按下→移动→抬起之间**不变**。
@@ -98,6 +125,19 @@ pub struct PointerEvent {
     /// 单调时钟的另一个理由：系统时间被改（对时、时区切换）不该让手势判据
     /// 突然失效。
     pub time_ms: u64,
+    /// 归一化压力，范围 0.0..=1.0。
+    ///
+    /// 触控 / 笔来自 OS 的真实压力；鼠标与 OS 未报告压力时为
+    /// [`DEFAULT_POINTER_PRESSURE`]。
+    pub pressure: f32,
+    /// 接触区宽度（客户区物理像素）。
+    ///
+    /// winit 0.30 不提供接触几何 ⇒ 恒为 [`UNKNOWN_CONTACT_SIZE`]。
+    pub contact_width: f32,
+    /// 接触区高度（客户区物理像素）。
+    ///
+    /// winit 0.30 不提供接触几何 ⇒ 恒为 [`UNKNOWN_CONTACT_SIZE`]。
+    pub contact_height: f32,
 }
 
 /// 同时跟踪的指针上限。触控设备实际 ≤10 点；手势消费 ≤2 点。

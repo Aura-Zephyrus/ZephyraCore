@@ -43,6 +43,23 @@
 
 pub use zephyra_vector::text::*;
 
+use std::sync::Arc;
+
+use crate::core::Point;
+
+/// `text-shadow: dx dy blur @token` 的载荷（P0 / G44）。
+///
+/// `TextShadow.color` 是 `Color`，装不下主题资源键；本类型把键原样带到
+/// 主题解析阶段，由 [`crate::node::Node::text_style`] 解析成真正的颜色。
+/// `#hex` / `transparent` 写法仍产出原来的 `TextShadow`，行为零变化。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextShadowToken {
+    pub offset: Point,
+    pub blur_sigma: f32,
+    /// `@` 后面的角色名（不含 `@`）。
+    pub color_token: Arc<str>,
+}
+
 /// `String` → `PropertyValue::Str` 的便捷转换。
 ///
 /// 文本几乎总是运行期构造的（来自应用状态），所以这个转换比手写

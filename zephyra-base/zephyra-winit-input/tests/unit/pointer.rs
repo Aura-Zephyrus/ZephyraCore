@@ -49,3 +49,45 @@ fn mouse_events_carry_the_mouse_source_and_id_zero() {
     assert_eq!(t.mouse_button(true, 1.0, 2.0).phase, PointerPhase::Down);
     assert_eq!(t.mouse_button(false, 1.0, 2.0).phase, PointerPhase::Up);
 }
+
+/// 压力 / 接触几何穿过 winit → core 的转换后必须原样可读（真实值不被抹平，
+/// 缺省值不被伪造）。这正是 ViewStage 笔宽 / 掌面拒绝所依赖的数据。
+#[test]
+fn touch_pressure_and_contact_round_trip_through_translation() {
+    let t = PointerTranslator::new();
+
+    // winit 0.30 在 Windows 的 WM_POINTER 路径上给的就是 Force::Normalized。
+    let force = Some(winit::event::Force::Normalized(0.25));
+    let ev = t.touch_with_details(
+        winit::event::TouchPhase::Started,
+        7,
+        10.0,
+        20.0,
+        PointerTranslator::pressure_from_force(force),
+        0.0,
+        0.0,
+    );
+    assert_eq!(ev.pressure, 0.25, "真实压力必须原样传进 core");
+    assert_eq!(ev.source, PointerSource::Touch);
+    // winit 0.30 不提供接触几何 ⇒ 恒为 0.0，掌面拒绝走多点 id 回退。
+    assert_eq!((ev.contact_width, ev.contact_height), (0.0, 0.0));
+
+    // Force::None（旧 WM_TOUCH / 注入路径）→ 文档化的默认压力，不伪造测量值。
+    let ev = t.touch(winit::event::TouchPhase::Started, 7, 10.0, 20.0);
+    assert_eq!(ev.pressure, DEFAULT_POINTER_PRESSURE);
+    assert_eq!(
+        PointerTranslator::pressure_from_force(None),
+        DEFAULT_POINTER_PRESSURE
+    );
+
+    // 越界压力被钳到 0.0..=1.0。
+    let ev = t.touch_with_details(winit::event::TouchPhase::Moved, 7, 0.0, 0.0, 2.0, 0.0, 0.0);
+    assert_eq!(ev.pressure, 1.0);
+    let ev = t.touch_with_details(winit::event::TouchPhase::Moved, 7, 0.0, 0.0, -1.0, 0.0, 0.0);
+    assert_eq!(ev.pressure, 0.0);
+
+    // 鼠标恒为 0.5 / 0.0。
+    let m = t.mouse_move(1.0, 2.0);
+    assert_eq!(m.pressure, DEFAULT_POINTER_PRESSURE);
+    assert_eq!((m.contact_width, m.contact_height), (0.0, 0.0));
+}

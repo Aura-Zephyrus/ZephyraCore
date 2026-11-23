@@ -1,0 +1,11 @@
+    Blocking waiting for file lock on build directory
+   Compiling zephyra-platform v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-base\zephyra-platform)
+   Compiling zephyra-platform-win v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-base\zephyra-platform-win)
+   Compiling zephyra-style v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-style)
+warning: zephyra-vulkan@0.1.0: SPIR-V 缂栬瘧瀹屾垚: 82904 bytes
+   Compiling wgpu-core v24.0.5
+   Compiling zephyra-svg-anim v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-svg-anim)
+   Compiling zephyra-platform-linux v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-base\zephyra-platform-linux)
+   Compiling zephyra-fx v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-fx)
+   Compiling zephyra-core v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-core)
+   Compiling zephyra-bezier v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-core\extra\zephyra-bezier)

@@ -97,6 +97,10 @@ pub mod icon;
 pub mod id;
 pub mod input;
 pub mod layout;
+/// Structured layout values (WP6 gaps G55–G66). The value types live in core so
+/// style/layout/paint getters can consume them; the stylesheet parser only
+/// produces them.
+pub mod layout_extra;
 pub mod node;
 pub mod paint;
 pub mod property;
@@ -106,6 +110,10 @@ pub mod style;
 pub mod styler;
 pub mod text;
 pub mod theme;
+pub mod tooltip;
+/// Structured transform values (WP2 gaps G14–G22). `Translate2D`/`Scale2D`
+/// expand into the existing split keys; the rest are syntax/data only.
+pub mod transform_values;
 pub mod visual;
 
 // 测试模块必须 gate 在 `cfg(test)` 下。不加的话它们会编进正式产物，而其中的
@@ -132,6 +140,9 @@ mod test_support;
 #[cfg(test)]
 #[path = "../tests/unit/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "../tests/unit/tooltip_tests.rs"]
+mod tooltip_tests;
 
 /// 框架版本。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

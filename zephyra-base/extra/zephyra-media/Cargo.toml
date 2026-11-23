@@ -3,7 +3,7 @@ name = "zephyra-media"
 version = "0.1.0"
 edition = "2021"
 description = "Media playback bridge: demux, decode threads, A/V sync and texture/audio output for ZephyraUI"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 publish = false
 
 # 不进 default-members：默认构建不该拉入 demux / 解码 / 音频依赖树。
@@ -59,7 +59,7 @@ zephyra-render-ext = { path = "../../zephyra-render-ext" }
 bytes = "1"
 
 # 解码库（独立仓；extra 层唯一一处单向 path 依赖，见根 Cargo.toml / AGENTS.md 的例外说明）
-zephyra-video = { git = "https://github.com/Aura-Zephyrus/zephyra-video.git", optional = true }
+zephyra-video = { git = "https://github.com/Aura-Zephyrus/zephyra-video.git", branch = "main", optional = true }
 
 # demux / AAC（按需开启）
 symphonia = { version = "0.5", optional = true, features = ["isomp4", "aac"] }

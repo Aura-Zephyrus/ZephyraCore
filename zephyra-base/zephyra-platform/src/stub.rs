@@ -1,16 +1,13 @@
-//! 空实现：**非 Windows 平台与"平台实现 crate 未启用"时生效**。
+//! 空实现：**没有专属实现的目标上的兜底**（以及测试里的可预测实现）。
 //!
-//! # 这是 Linux 适配的接入点
+//! Windows / Linux / macOS 分别有 `zephyra_platform_win` /
+//! `zephyra_platform_linux` / `zephyra_platform_macos`，[`crate::current`]
+//! 会按 `target_os` 分派到它们（Windows 由 win crate 自己的 `current()` 提供）。
+//! 只有其它目标才落到这里。本模块是**公开 API**，不随分派移除。
 //!
-//! Linux 上要做的是：
-//!
-//! - [`Stub::version`] 读 `uname` / `kernel.osrelease`（要不要给由调用方定）；
-//! - [`Stub::system_theme`] 查 `org.freedesktop.appearance color-scheme`
-//!   （portal 规范，见 `docs/developer/portability.md`）；
-//! - [`Stub::apply_window_chrome`] 按 compositor 能力设圆角（Wayland 通常交给
-//!   合成器，X11 用 `_GTK_FRAME_EXTENTS` 一类的私有约定）。
-//!
-//! 全部改动**只在这个文件里**，上层与 `zephyra-platform` 的类型不用动。
+//! Linux 早期确实以这里为接入点；如今真实实现独立成 crate，源码在 Linux 目标下
+//! 由 `#[path]` 编进 `zephyra-platform`（见 crate 根文档）。这里保留全 `false`
+//! 的诚实降级语义：能力位缺失不是错误。
 //!
 //! # 为什么这里返回 `false` 而不是 `todo!()`
 //!

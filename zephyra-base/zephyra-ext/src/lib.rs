@@ -12,6 +12,7 @@ pub mod hook_registry;
 pub mod platform;
 pub mod prelude;
 pub mod texture_builder;
+pub mod window_ext;
 
 pub use ext_context::{
     ExtContext, ExtContextHandle, ExtContextImpl, ExtError, TextureRegistration,
@@ -21,6 +22,11 @@ pub use handles::{ExternalTextureHandle, HookHandle};
 pub use hook_registry::HookRegistry;
 pub use texture_builder::{
     BuilderParts, CpuTextureDescOwned, ExternalTextureBuilder, SyncInput, TextureSourceInput,
+};
+pub use window_ext::{
+    has_window_ext, register_window_ext, register_window_ext_for_id, submit_window_frame_rgba,
+    submit_window_frame_rgba_for_id, unregister_window_ext, window_ext, window_ext_for_id,
+    with_window_ext,
 };
 
 #[cfg(test)]

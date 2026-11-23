@@ -33,9 +33,11 @@ rust-version.workspace = true
 # - 绑定纹理不再需要 bind group 缓存 —— D3D11 直接 `PSSetShaderResources`，
 #   纹理生命周期那种"缓存指向已销毁纹理"的整类 bug 随之消失。
 #
-# 代价：本 crate 的渲染器目前**只有 Windows/D3D11 一条路**。Linux 侧需要另一个
-# 后端（Vulkan 或软件光栅），尚未实现 —— 非 Windows 平台会 `compile_error!` 并说明
-# 原因，而不是静默退化成"能编译但不出画面"。
+# 代价：本 crate 的渲染器目前**只有 Windows/D3D11 一条路**。Linux/macOS 侧请用
+# `zephyra-vulkan`（Linux/Wayland 实测；macOS 仅有窗口、WSI 未接）。
+# ⚠ 诚实说明：`src/lib.rs` 是 `#![cfg(windows)]`，所以在非 Windows 目标上本 crate
+# **编译成一个空 crate**（不是 compile_error!，`cargo check` 会"绿"但没有 API）。
+# 早期注释写的是 compile_error!，与实际不符；以本段与 CROSS_PLATFORM_STATUS.md 为准。
 #
 # # 为什么这里解除 `forbid(unsafe_code)`
 #

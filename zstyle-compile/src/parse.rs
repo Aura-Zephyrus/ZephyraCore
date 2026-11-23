@@ -48,8 +48,10 @@ use zephyra_core::id::NodeTag;
 
 use crate::errors::{nearest, Error};
 use crate::props_map;
+use crate::selector_ext::{self, CompoundSelector, PseudoClass};
 use crate::value;
-use zephyra_style::ir::{Declaration, Selector, StyleRule, StyleSheet};
+use zephyra_style::ir::{Combinator, Declaration, Selector, StyleRule, StyleSheet};
+use zephyra_style::state::{StateFlags, StructuralState};
 
 /// 解析成功的产物 + 收集到的错误。
 ///
@@ -149,6 +151,17 @@ pub(crate) struct ZstyleParser<'a> {
     order: u32,
     rules: Vec<StyleRule>,
     pub(crate) errors: Vec<Error>,
+    /// P1: `parse_prelude` 富化后的规则信息，由 `parse_block` 消费。
+    pending_extended: Option<ExtendedRule>,
+}
+
+/// P1: 从扩展选择器 AST 折叠出来的规则附加信息。
+#[derive(Clone)]
+struct ExtendedRule {
+    require: StateFlags,
+    exclude: StateFlags,
+    structural: Vec<StructuralState>,
+    chain: Vec<(Combinator, Selector)>,
 }
 
 /// 测试专用的最小构造器：让同 crate 的单元测试能直接驱动 `value.rs` 里的
@@ -161,6 +174,7 @@ pub(crate) fn test_parser<'a>(file: &'a str, css: &'a str) -> ZstyleParser<'a> {
         order: 0,
         rules: Vec::new(),
         errors: Vec::new(),
+        pending_extended: None,
     }
 }
 
@@ -254,11 +268,23 @@ impl<'i> AtRuleParser<'i> for ZstyleParser<'_> {
             "font-face" => "font descriptor",
             _ => "at-rule",
         };
+        // P1: 用 selector_ext 的纯语法层验证 prelude（G52 的前置能力），但**仍然
+        // 拒绝**规则本身——条件应用需要运行时环境查询源，目前不存在。
+        // 位置复位后再报错，避免 prelude 的消耗改变错误定位。
+        let snapshot = input.state();
+        let prelude = selector_ext::parse_at_rule_prelude(name.as_ref(), input);
+        input.reset(&snapshot);
+        let mut hint = "only Type.class { prop: value; } is supported.".to_string();
+        if prelude.is_ok() {
+            hint.push_str(
+                " the prelude parses, but conditional application needs a runtime environment query.",
+            );
+        }
         self.err(
             line,
             format!("unsupported @{name} ({what})."),
             Vec::new(),
-            "only Type.class { prop: value; } is supported.",
+            &hint,
         );
         Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name)))
     }
@@ -274,6 +300,38 @@ impl<'i> QualifiedRuleParser<'i> for ZstyleParser<'_> {
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
         let line = input.current_source_location().line + 1;
+        let extended = prelude_needs_extension(input);
+        if extended {
+            let snapshot = input.state();
+            match selector_ext::parse_selector_ast(input) {
+                Ok(ast) => match fold_selector_ast(ast) {
+                    Ok((selector, ext)) => {
+                        self.pending_extended = Some(ext);
+                        return Ok(selector);
+                    }
+                    Err(message) => {
+                        self.err(
+                            line,
+                            message,
+                            Vec::new(),
+                            "use Type.class with trailing :state or combinators (> / space).",
+                        );
+                        return Err(input.new_error(BasicParseErrorKind::QualifiedRuleInvalid));
+                    }
+                },
+                Err(e) => {
+                    input.reset(&snapshot);
+                    self.err(
+                        line,
+                        format!("invalid selector: {}.", e.message),
+                        Vec::new(),
+                        "selectors look like `Type.class:pseudo` or `A > B`.",
+                    );
+                    return Err(input.new_error(BasicParseErrorKind::QualifiedRuleInvalid));
+                }
+            }
+        }
+        self.pending_extended = None;
         parse_selector(input, self, line)
     }
 
@@ -320,7 +378,15 @@ impl<'i> QualifiedRuleParser<'i> for ZstyleParser<'_> {
         for (line, what, leftover) in token_errs {
             self.note_token_error(line, &what, &leftover);
         }
-        let rule = StyleRule::new(prelude, decls, self.order);
+        let rule = match self.pending_extended.take() {
+            Some(ext) => StyleRule::new(prelude, decls, self.order).with_extended(
+                ext.require,
+                ext.exclude,
+                ext.structural,
+                ext.chain,
+            ),
+            None => StyleRule::new(prelude, decls, self.order),
+        };
         self.order += 1;
         Ok(Item::Rule(rule))
     }
@@ -393,6 +459,7 @@ pub fn parse(file_name: &str, css: &str) -> ParseResult {
         order: 0,
         rules: Vec::new(),
         errors: Vec::new(),
+        pending_extended: None,
     };
 
     let mut input_source = ParserInput::new(css);
@@ -551,6 +618,90 @@ fn parse_selector<'i>(
     }
 
     Ok(Selector { tag, names })
+}
+
+/// 只有出现 `:`、`>`、`,`、`+`、`~` 时才走扩展语法。普通 `Type.class`
+/// 仍走原来的解析器，从而保留 legacy 类型名的迁移诊断。
+fn prelude_needs_extension(input: &mut Parser<'_, '_>) -> bool {
+    let state = input.state();
+    let mut found = false;
+    loop {
+        match input.next_including_whitespace() {
+            Ok(Token::Colon)
+            | Ok(Token::Comma)
+            | Ok(Token::Delim('>'))
+            | Ok(Token::Delim('+'))
+            | Ok(Token::Delim('~')) => {
+                found = true;
+                break;
+            }
+            Ok(Token::CurlyBracketBlock) | Ok(Token::Semicolon) | Err(_) => break,
+            _ => {}
+        }
+    }
+    input.reset(&state);
+    found
+}
+
+/// 把扩展选择器 AST 折叠成 IR 的 `Selector` + 规则附加信息。
+///
+/// `:not(:state)` 折叠成排除位；`:is()` / `:where()` 与类选择器上的 `:not(.x)`
+/// 需要完整逻辑 AST，本轮只提供语法层支持（在 `selector_ext` 中），并在此
+/// 明确报错，绝不静默退化成错误匹配。
+fn fold_selector_ast(ast: selector_ext::SelectorAst) -> Result<(Selector, ExtendedRule), String> {
+    if ast.list.len() != 1 {
+        return Err("selector lists (comma) are not supported in rules yet.".into());
+    }
+    let mut complex = ast.list.into_iter().next().unwrap();
+    let head = fold_compound(&complex.head)?;
+    let mut chain = Vec::new();
+    for (combinator, compound) in complex.tail.drain(..) {
+        let (selector, _, _, _) = fold_compound(&compound)?;
+        chain.push((
+            match combinator {
+                selector_ext::Combinator::Descendant => Combinator::Descendant,
+                selector_ext::Combinator::Child => Combinator::Child,
+            },
+            selector,
+        ));
+    }
+    Ok((
+        head.0.clone(),
+        ExtendedRule {
+            require: head.1,
+            exclude: head.2,
+            structural: head.3,
+            chain,
+        },
+    ))
+}
+
+/// 一个复合选择器 → (基础 Selector, 必需状态, 排除状态, 结构化伪类)。
+fn fold_compound(
+    compound: &CompoundSelector,
+) -> Result<(Selector, StateFlags, StateFlags, Vec<StructuralState>), String> {
+    for pseudo in &compound.pseudo {
+        match pseudo {
+            PseudoClass::State(_) | PseudoClass::Structural(_) | PseudoClass::Not(_) => {}
+            PseudoClass::Is(_) | PseudoClass::Where(_) => {
+                return Err("`:is()` / `:where()` are syntax-only (not folded into IR) yet.".into())
+            }
+        }
+    }
+    let names: Vec<&'static str> = compound
+        .names
+        .iter()
+        .map(|name| Box::leak(name.clone().into_boxed_str()) as &'static str)
+        .collect();
+    Ok((
+        Selector {
+            tag: compound.tag,
+            names,
+        },
+        compound.required_states(),
+        compound.excluded_states(),
+        compound.structural_states(),
+    ))
 }
 
 #[cfg(test)]

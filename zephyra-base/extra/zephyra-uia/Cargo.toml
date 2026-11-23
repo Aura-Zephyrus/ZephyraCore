@@ -3,7 +3,7 @@ name = "zephyra-uia"
 version = "0.1.0"
 edition = "2021"
 description = "Windows UI Automation (UIA) raw provider over the zephyra retained node tree"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 rust-version = "1.87"
 publish = false
 

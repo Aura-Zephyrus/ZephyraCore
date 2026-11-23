@@ -347,6 +347,11 @@ impl<B: Backend> WindowSet<B> {
                         entry.host.set_theme(variant);
                     }
                 }
+                WindowCommand::SetMinimized(minimized) => {
+                    if let Some(entry) = self.windows.iter_mut().find(|e| e.key == key) {
+                        entry.host.set_minimized(minimized);
+                    }
+                }
                 WindowCommand::RequestRedraw => {
                     if let Some(entry) = self.windows.iter().find(|e| e.key == key) {
                         entry.host.request_redraw();
@@ -362,13 +367,26 @@ impl<B: Backend> WindowSet<B> {
         let mut aggregate = Aggregate::default();
         for entry in &mut self.windows {
             let tick: HostTick = entry.host.tick();
-            aggregate.busy |= tick.busy;
+            // 设备死亡与可见性无关：恢复路径在后台也必须继续按间隔重试。
             aggregate.device_dead |= tick.device_dead;
-            aggregate.wants_poll |= tick.wants_poll;
-            if let Some(wake) = tick.wake_at {
+            if tick.visible {
+                aggregate.busy |= tick.busy;
+                aggregate.wants_poll |= tick.wants_poll;
+                if let Some(wake) = tick.wake_at {
+                    aggregate.wake_at = Some(match aggregate.wake_at {
+                        Some(current) => current.min(wake),
+                        None => wake,
+                    });
+                }
+            } else {
+                // 隐藏窗口不进 `ControlFlow::Poll`（对应 Chromium 的
+                // `visible_` / `begin_frame_source_paused_` 门控）。但不能睡死：
+                // 留一个慢速重试，好让 `wants_frames`（动画时钟）与桥连接在窗口
+                // 重新可见时能被再次问到 —— 只是降到约 4 Hz。
+                let retry = Instant::now() + Duration::from_millis(250);
                 aggregate.wake_at = Some(match aggregate.wake_at {
-                    Some(current) => current.min(wake),
-                    None => wake,
+                    Some(current) => current.min(retry),
+                    None => retry,
                 });
             }
         }
@@ -463,5 +481,131 @@ impl<B: Backend> ApplicationHandler for WindowSet<B> {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+#[cfg(test)]
+mod minimize_command_tests {
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use winit::event::WindowEvent;
+
+    use zephyra_core::styler::Styler;
+
+    use super::*;
+
+    struct MinimizeHost {
+        key: WindowKey,
+        seen: Rc<RefCell<Vec<bool>>>,
+    }
+
+    impl WindowHost for MinimizeHost {
+        fn key(&self) -> WindowKey {
+            self.key
+        }
+
+        fn winit_id(&self) -> Option<WindowId> {
+            None
+        }
+
+        fn handle_event(&mut self, _event: WindowEvent) -> HostEventOutcome {
+            HostEventOutcome::Continue
+        }
+
+        fn tick(&mut self) -> HostTick {
+            HostTick::default()
+        }
+
+        fn set_theme(&mut self, _variant: ThemeVariant) {}
+
+        fn set_styler(&mut self, _styler: Box<dyn Styler>) {}
+
+        fn set_title(&mut self, _title: &str) {}
+
+        fn set_minimized(&mut self, minimized: bool) {
+            self.seen.borrow_mut().push(minimized);
+        }
+
+        fn request_redraw(&self) {}
+
+        fn request_close(&mut self) {}
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    struct TestBackend;
+
+    impl Backend for TestBackend {
+        type Window<V: View + 'static> = MinimizeHost;
+
+        fn create<V: View + 'static>(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _view: V,
+            _spec: &WindowSpec,
+            _handle: WindowHandle,
+        ) -> Result<Self::Window<V>, String> {
+            Err("test backend does not create windows".into())
+        }
+    }
+
+    #[test]
+    fn set_minimized_command_reaches_only_target_host() {
+        let mut set = WindowSet::new(TestBackend, ShutdownMode::OnLastWindowClosed);
+        let a = set.allocate_key_for_test();
+        let b = set.allocate_key_for_test();
+        let seen_a = Rc::new(RefCell::new(Vec::new()));
+        let seen_b = Rc::new(RefCell::new(Vec::new()));
+        let handle_a = set.push_host(
+            a,
+            Box::new(MinimizeHost {
+                key: a,
+                seen: seen_a.clone(),
+            }),
+            None,
+        );
+        let _handle_b = set.push_host(
+            b,
+            Box::new(MinimizeHost {
+                key: b,
+                seen: seen_b.clone(),
+            }),
+            None,
+        );
+
+        handle_a.set_minimized(true);
+        handle_a.set_minimized(false);
+        let mut exit = false;
+        set.drain_commands(&mut exit);
+
+        assert!(!exit);
+        assert_eq!(*seen_a.borrow(), vec![true, false]);
+        assert!(seen_b.borrow().is_empty(), "命令必须按 WindowKey 精确分发");
+    }
+
+    #[test]
+    fn set_minimized_command_is_ignored_for_closed_window() {
+        let mut set = WindowSet::new(TestBackend, ShutdownMode::OnLastWindowClosed);
+        let key = set.allocate_key_for_test();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let handle = set.push_host(
+            key,
+            Box::new(MinimizeHost {
+                key,
+                seen: seen.clone(),
+            }),
+            None,
+        );
+
+        set.close_window(key);
+        handle.set_minimized(true);
+        let mut exit = false;
+        set.drain_commands(&mut exit);
+
+        assert!(seen.borrow().is_empty());
     }
 }

@@ -215,3 +215,141 @@ fn transparent_env_override_forces_both_directions_and_ignores_other_values() {
     apply_transparent_override(&mut config, None);
     assert!(config.window.transparent);
 }
+// Pending tests to add after round 1 of zephyra-app-config mutation run.
+// Append to zephyra-base/zephyra-app-config/src/tests.rs
+
+/// `resolve_title`：显式标题优先，未设置时回落到调用方给的 fallback。
+/// 这同时钉住两个 mutant：返回 ""、返回 "xyzzy"。
+#[test]
+fn resolve_title_prefers_explicit_and_falls_back_to_literal() {
+    let explicit = WindowOpts {
+        title: Some("Inspector".into()),
+        ..Default::default()
+    };
+    assert_eq!(explicit.resolve_title("Main"), "Inspector");
+
+    let inherited = WindowOpts::default();
+    assert_eq!(inherited.resolve_title("Main"), "Main");
+    assert_eq!(inherited.resolve_title(""), "");
+}
+
+/// 布尔 resolve_* 的 false 路径：round 1 的 `with true` mutant 只能靠这些杀。
+#[test]
+fn resolve_bool_false_paths_are_preserved() {
+    let config = AppConfig::default();
+    let opts = WindowOpts {
+        resizable: Some(false),
+        always_on_top: Some(false),
+        tool_window: Some(false),
+        frameless: Some(false),
+        transparent: Some(false),
+        ..Default::default()
+    };
+    assert!(!opts.resolve_resizable(&config));
+    assert!(!opts.resolve_always_on_top(&config));
+    assert!(!opts.resolve_tool_window(&config));
+    assert!(!opts.resolve_frameless(&config));
+    assert!(!opts.resolve_transparent(&config));
+}
+
+/// `WindowOpts::main` 必须逐字段复制主窗口节：删掉 size 的 match arm 或把整个
+/// 函数替换成 Default 都会被这里抓住。
+#[test]
+fn main_opts_copies_every_main_window_field() {
+    let mut config = AppConfig::default();
+    config.window.title = Some("Main".into());
+    config.window.width = Some(1024);
+    config.window.height = Some(768);
+    config.window.transparent = true;
+    config.window.frameless = true;
+    config.window.resizable = Some(false);
+    config.window.always_on_top = Some(true);
+    config.window.tool_window = Some(true);
+
+    let main = WindowOpts::main(&config);
+    assert_eq!(main.name, None);
+    assert_eq!(main.title.as_deref(), Some("Main"));
+    assert_eq!(main.size, Some((1024, 768)));
+    assert_eq!(main.transparent, Some(true));
+    assert_eq!(main.frameless, Some(true));
+    assert_eq!(main.resizable, Some(false));
+    assert_eq!(main.always_on_top, Some(true));
+    assert_eq!(main.tool_window, Some(true));
+}
+
+/// `named` 的名字要保留（已有测试覆盖），但 size 只在宽高**都**有时才合成。
+#[test]
+fn named_profile_size_requires_both_width_and_height() {
+    let mut config = AppConfig::default();
+    config.window.width = Some(800);
+    config.window.height = Some(600);
+    let opts = WindowOpts::named(&config, "missing");
+    assert_eq!(opts.size, Some((800, 600)));
+
+    config.window.height = None;
+    let opts = WindowOpts::named(&config, "missing");
+    assert_eq!(opts.size, None);
+}
+
+/// `resolve_frameless` 的完整真值表：透明必须蕴含无边框，`||` 改 `&&` 时
+/// (transparent=true, frameless=false) 一行必然失败。
+#[test]
+fn resolve_frameless_full_truth_table() {
+    let config = AppConfig::default();
+    for (transparent, frameless, expected) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let opts = WindowOpts {
+            transparent: Some(transparent),
+            frameless: Some(frameless),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.resolve_frameless(&config),
+            expected,
+            "transparent={transparent} frameless={frameless}"
+        );
+    }
+}
+
+/// 主窗口节里写错的 JSON 必须报错，不能被静默当成默认值。
+#[test]
+fn invalid_json_in_explicit_root_never_becomes_default() {
+    let root = test_root("invalid-never-default");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(CONFIG_FILE), "{not json").unwrap();
+    let err = load_from_project_root(&root).unwrap_err();
+    assert!(err.contains(CONFIG_FILE), "错误信息必须带来源文件名：{err}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `error.kind() == NotFound` 守卫：只有"文件不存在"才回落默认；其他读失败必须报错。
+/// 把 ZephyraUI.json 建成目录即可稳定触发非 NotFound 的读取错误。
+#[test]
+fn unreadable_config_file_is_an_error_not_a_default() {
+    let root = test_root("unreadable");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir(root.join(CONFIG_FILE)).unwrap();
+    let err = load_from_project_root(&root).unwrap_err();
+    assert!(err.contains(CONFIG_FILE), "错误信息必须带来源：{err}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `load_from_current_dir` 应用运行期 env 覆盖；把它替换成 `Default::default()`
+/// 会让 ZEPHYRA_FRAMELESS=1 失效。用进程内互斥锁避免与其他测试争用全局 env。
+#[test]
+fn load_from_current_dir_applies_frameless_env_override() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap();
+    let previous = std::env::var_os("ZEPHYRA_FRAMELESS");
+    std::env::set_var("ZEPHYRA_FRAMELESS", "1");
+    let config = load_from_current_dir();
+    match previous {
+        Some(v) => std::env::set_var("ZEPHYRA_FRAMELESS", v),
+        None => std::env::remove_var("ZEPHYRA_FRAMELESS"),
+    }
+    assert!(config.window.frameless, "env 覆盖必须生效");
+}

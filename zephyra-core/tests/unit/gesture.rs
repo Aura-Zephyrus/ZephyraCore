@@ -4,7 +4,7 @@
 //! Tap / DoubleTap / Holding。
 
 use super::*;
-use crate::input::pointer::PointerSource;
+use crate::input::pointer::{PointerSource, DEFAULT_POINTER_PRESSURE, UNKNOWN_CONTACT_SIZE};
 
 /// 造一个指针事件。
 fn ev(id: u64, x: f32, y: f32, phase: PointerPhase, time_ms: u64) -> PointerEvent {
@@ -15,6 +15,9 @@ fn ev(id: u64, x: f32, y: f32, phase: PointerPhase, time_ms: u64) -> PointerEven
         phase,
         source: PointerSource::Touch,
         time_ms,
+        pressure: DEFAULT_POINTER_PRESSURE,
+        contact_width: UNKNOWN_CONTACT_SIZE,
+        contact_height: UNKNOWN_CONTACT_SIZE,
     }
 }
 

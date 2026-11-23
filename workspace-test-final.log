@@ -1,0 +1,2116 @@
+warning: zephyra-vulkan@0.1.0: SPIR-V 缂栬瘧瀹屾垚: 82904 bytes
+   Compiling zephyra-fx v0.1.0 (E:\zephyra-workspace\ZephyraCore\zephyra-fx)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 54.12s
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_app_config-ba7ab96a14dce862.exe)
+
+running 13 tests
+test tests::frameless_env_override_forces_both_directions_and_ignores_other_values ... ok
+test tests::transparent_implies_frameless ... ok
+test tests::unknown_named_profile_falls_back_to_main_window ... ok
+test tests::main_opts_match_default_resolution ... ok
+test tests::transparent_env_override_forces_both_directions_and_ignores_other_values ... ok
+test tests::uses_embedded_config_when_built_with_one ... ok
+test tests::window_opts_override_the_main_window_default ... ok
+test tests::missing_file_uses_default_window_settings ... ok
+test tests::named_profile_inherits_unspecified_fields ... ok
+test tests::reads_frameless_setting_from_project_root ... ok
+test tests::named_profile_overrides_main_window_fields ... ok
+test tests::malformed_json_is_reported ... ok
+test tests::reads_transparent_setting_from_project_root ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_bezier-c0764f6984562053.exe)
+
+running 5 tests
+test tests::ease_table_rejects_one_sample - should panic ... ok
+test tests::ease_table_linear_interpolation_midpoint ... ok
+test tests::ease_table_is_monotonic_for_direct ... ok
+test tests::ease_table_rejects_zero_duration - should panic ... ok
+test tests::ease_table_start_and_end_are_exact ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\bezier.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\bezier-4783715dbfdb4b97.exe)
+
+running 11 tests
+test all_presets_are_monotonic_increasing ... ok
+test cubic_x_axis_stays_monotonic ... ok
+test monotonicity_only_constrains_x ... ok
+test official_control_points_are_pinned ... ok
+test linear_is_straight_within_float_error ... ok
+test monotonicity_is_const_evaluable ... ok
+test progress_clamps_past_duration ... ok
+test degenerate_inputs_converge ... ok
+test endpoints_are_fixed_points ... ok
+test preset_shapes_match_their_css_meaning ... ok
+test overshoot_is_allowed_in_y ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_camera-be9ffacfe441282b.exe)
+
+running 91 tests
+test controls::tests::all_settings_fields_are_reflected_in_entries ... ok
+test controls::tests::control_range_clamps_enum_to_nearest_and_preserves_other_types ... ok
+test controls::tests::control_range_clamps_integer_and_float ... ok
+test device::tests::camera_error_display_is_actionable ... ok
+test device::tests::capabilities_dedup_is_order_independent ... ok
+test controls::tests::apply_report_tracks_per_control_outcomes ... ok
+test controls::tests::boolean_and_float_ranges_report_values ... ok
+test controls::tests::control_range_enum_picks_nearest_possible_value ... ok
+test controls::tests::integer_range_without_bounds_clamps_to_type_limits ... ok
+test device::tests::capabilities_expose_full_resolution_fps_matrix ... ok
+test device::tests::capabilities_group_and_sort_resolutions ... ok
+test device::tests::device_index_variants ... ok
+test device::tests::device_info_matching_by_name_and_id ... ok
+test device::tests::resolution_ordering_and_large_pixels_do_not_overflow ... ok
+test device::tests::min_fps_filter_can_force_higher_resolution ... ok
+test device::tests::nearest_resolution_picks_closest_pixel_count ... ok
+test device::tests::select_exact_format_is_strict ... ok
+test controls::tests::control_labels_are_stable ... ok
+test controls::tests::quality_settings_entries_include_only_set_fields ... ok
+test device::tests::select_format_falls_back_to_largest_resolution ... ok
+test device::tests::select_format_falls_back_to_mjpeg_when_nv12_is_slower ... ok
+test device::tests::select_from_candidates_honors_exact_fps ... ok
+test device::tests::device_changes_report_adds_and_removes ... ok
+test device::tests::select_from_candidates_tries_in_order_and_falls_back ... ok
+test pixels::bridge_tests::arc_planes_preserve_pixels_and_geometry ... ok
+test device::tests::select_from_preferences_tries_in_order ... ok
+test device::tests::selection_prefers_mjpeg_over_yuyv_at_equal_fps ... ok
+test device::tests::device_index_default_and_equality ... ok
+test pixels::bridge_tests::bytes_planes_exit_is_zero_copy ... ok
+test pixels::bridge_tests::into_arc_planes_matches_borrowed_conversion ... ok
+test device::tests::pixel_format_labels_are_stable ... ok
+test device::tests::resolution_geometry_and_display ... ok
+test controls::tests::control_flags_express_capabilities ... ok
+test device::tests::select_format_honors_min_fps_and_nv12_toggle ... ok
+test device::tests::select_format_prefers_exact_resolution_nv12 ... ok
+test device::tests::adaptive_selection_scales_with_utilization ... ok
+test device::tests::selection_with_empty_formats_returns_none ... ok
+test device::tests::strict_format_rejects_mjpeg_and_explains_selection ... ok
+test pixels::tests::converts_rgb_to_rgba_without_downsampling ... ok
+test pixels::bridge_tests::process_into_reuses_buffer_capacity ... ok
+test pixels::tests::nv12_to_rgba_bt601_limited_range_reference_colors ... ok
+test pixels::tests::split_accepts_larger_buffer_and_ignores_extra_bytes ... ok
+test pixels::tests::repeated_processing_is_idempotent_per_dimensions ... ok
+test pixels::tests::nv12_to_rgba_overwrites_existing_output_buffer ... ok
+test pixels::tests::split_rejects_odd_dimensions_and_zero_width ... ok
+test pixels::tests::downsample_indices_are_monotonic ... ok
+test pixels::tests::process_single_pixel_and_exact_threshold ... ok
+test pixels::tests::splits_nv12_planes_zero_copy ... ok
+test pixels::tests::to_rgba_indexing_is_row_major ... ok
+test pixels::tests::split_rejects_undersized_buffer_and_zero_dims ... ok
+test quality::tests::adaptive_selector_set_current_syncs_state ... ok
+test quality::tests::adaptive_selector_exploration_period_shortens_cooldown ... ok
+test quality::tests::adaptive_selector_smooths_load_and_respects_cooldown ... ok
+test quality::tests::capture_feedback_combines_by_intersection ... ok
+test quality::tests::drop_log_counts_and_keeps_recent ... ok
+test quality::tests::drop_reason_labels_are_unique_and_stable ... ok
+test quality::tests::frame_buffer_pool_respects_capacity ... ok
+test quality::tests::frame_buffer_pool_tracks_ownership_and_utilization ... ok
+test pixels::tests::downsampled_rows_are_independent ... ok
+test quality::tests::expanded_drop_reason_taxonomy_is_stable ... ok
+test quality::tests::frame_rate_estimator_requires_three_samples ... ok
+test quality::tests::ewma_converges_and_uses_hysteresis ... ok
+test quality::tests::frame_rate_estimator_rejects_unstable_window ... ok
+test quality::tests::frame_rate_estimator_rejects_zero_duration ... ok
+test quality::tests::ewma_ignores_non_monotonic_timestamps ... ok
+test quality::tests::frame_stats_delivered_and_dropped_counters ... ok
+test quality::tests::frame_stats_filters_implausible_intervals ... ok
+test quality::tests::frame_stats_percentile_clamps_to_sample_range ... ok
+test quality::tests::pacing_drops_frames_that_arrive_too_fast ... ok
+test quality::tests::pacing_respects_configured_target_changes ... ok
+test quality::tests::pacing_accepts_first_frame_and_duplicate_timestamp ... ok
+test quality::tests::pacing_accumulates_drift_and_resets_on_long_gap ... ok
+test quality::tests::token_bucket_enforces_average_rate ... ok
+test quality::tests::frame_stats_reports_percentiles_and_jitter ... ok
+test quality::tests::frame_timestamps_expose_stream_to_reference_delta ... ok
+test recovery::tests::action_for_error_classifies_camera_error ... ok
+test recovery::tests::backoff_suppresses_restart_storm ... ok
+test quality::tests::feedback_tracker_maintains_premapped_window ... ok
+test quality::tests::stream_health_reports_recovery_state ... ok
+test quality::tests::timestamp_tracker_monotonicizes_device_clock ... ok
+test pixels::tests::rebuilds_downsample_indices_when_dimensions_change ... ok
+test quality::tests::token_bucket_refills_only_when_time_advances ... ok
+test recovery::tests::drop_reason_maps_to_failure_kind ... ok
+test recovery::tests::first_frame_confirmation_gates_started_state ... ok
+test recovery::tests::classify_mf_error_messages ... ok
+test recovery::tests::d3d_loss_falls_back_after_bounded_gpu_restarts ... ok
+test recovery::tests::restart_budget_and_success_reset ... ok
+test recovery::tests::transient_errors_retry_within_budget ... ok
+test pixels::tests::reuses_downsample_indices_for_unchanged_dimensions ... ok
+test pixels::tests::downsamples_with_nearest_neighbor_indices ... ok
+test pixels::bridge_tests::process_borrowed_reuses_internal_buffer_and_matches_process ... ok
+
+test result: ok. 91 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests\public_api.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\public_api-d0caec15dc58639d.exe)
+
+running 7 tests
+test public_api_cpu_frame_processor_converts_rgb_to_rgba ... ok
+test public_api_candidates_fall_back_to_supported_resolution ... ok
+test public_api_device_info_and_quality_settings ... ok
+test public_api_format_selection_prefers_strict_nv12 ... ok
+test public_api_nv12_planes_split_is_zero_copy ... ok
+test public_api_quality_diagnostics_estimate_and_report_drops ... ok
+test public_api_recovery_classifies_and_bounds_retries ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_core-8d438ce5ad54c889.exe)
+
+running 481 tests
+test context::context_id_tests::element_key_id_has_no_name ... ok
+test context::context_id_tests::element_key_display_uses_hash_prefix_for_ids ... ok
+test context::context_id_tests::icon_set_reflects_whether_icons_were_installed ... ok
+test context::context_id_tests::light_context_uses_the_shared_light_theme ... ok
+test context::context_id_tests::with_all_installs_theme_engine_and_icon_set ... ok
+test frame_tests::damage_display_uses_short_forms ... ok
+test frame_tests::collapsed_node_repaints_and_falls_back_to_full_damage ... ok
+test frame_tests::colour_only_change_narrows_damage_over_dirty_nodes ... ok
+test frame_tests::damage_falls_back_to_full_when_a_dirty_node_is_scaled ... ok
+test frame_tests::change_after_unchanged_resumes ... ok
+test context::context_id_tests::from_u64_creates_an_id_key_and_from_str_creates_a_name_key ... ok
+test frame_tests::damage_expands_for_decorations ... ok
+test frame_tests::damage_falls_back_to_full_when_a_dirty_node_returns_to_identity_transform ... ok
+test frame_tests::damage_falls_back_to_full_when_a_dirty_node_is_translated ... ok
+test frame_tests::damage_is_full_only_for_full_variant ... ok
+test frame_tests::damage_falls_back_to_full_when_a_dirty_node_returns_to_unit_scale ... ok
+test frame_tests::damage_is_union_of_multiple_dirty_nodes ... ok
+test frame_tests::debug_paint_oracle_does_not_disturb_frames ... ok
+test frame_tests::first_frame_damage_is_full ... ok
+test frame_tests::invalidate_affects_next_frame_only ... ok
+test frame_tests::invalidate_forces_repaint ... ok
+test frame_tests::post_diff_hook_runs_every_frame_before_paint ... ok
+test frame_tests::second_pass_over_same_tree_is_unchanged ... ok
+test frame_tests::setting_post_diff_invalidates_steady_frame ... ok
+test frame_tests::stage_timings_sum_adds_five_stages_excluding_total ... ok
+test frame_tests::setting_styler_invalidates_steady_frame ... ok
+test frame_tests::stage_timings_sum_handles_large_values_without_overflow ... ok
+test frame_tests::stage_timings_sum_is_zero_for_default ... ok
+test frame_tests::steady_frame_timings_leave_layout_and_paint_at_zero ... ok
+test frame_tests::structural_change_falls_back_to_full_damage ... ok
+test frame_tests::styler_runs_every_frame_before_paint_and_is_idempotent ... ok
+test frame_tests::structural_change_repaints ... ok
+test frame_tests::ten_steady_frames_recompute_only_once ... ok
+test frame_tests::timings_before_first_frame_are_default ... ok
+test frame_tests::unchanged_produces_no_damage ... ok
+test frame_tests::viewport_change_falls_back_to_full_damage ... ok
+test hit::tests::a_container_is_on_the_path_but_is_not_the_target ... ok
+test frame_tests::viewport_change_repaints ... ok
+test hit::tests::a_higher_layer_wins_regardless_of_preorder ... ok
+test hit::tests::a_point_in_the_root_but_on_no_control_has_no_target ... ok
+test hit::tests::a_point_outside_the_root_leaves_the_buffer_empty ... ok
+test hit::tests::a_deep_tree_truncates_but_still_answers_correctly ... ok
+test hit::tests::a_path_of_exactly_max_depth_is_not_truncated ... ok
+test hit::tests::absolute_child_is_hittable_even_when_parent_collapsed ... ok
+test hit::tests::an_interactive_node_is_actually_reported_as_interactive ... ok
+test hit::tests::collapsed_nodes_are_not_hittable ... ok
+test hit::tests::deepest_and_hit_any_are_false_when_no_node_is_inside ... ok
+test hit::tests::content_clipped_by_the_scroll_viewport_is_not_hittable ... ok
+test hit::tests::deepest_is_the_last_inside_node_even_when_it_is_not_interactive ... ok
+test hit::tests::intersect_clamps_an_empty_overlap_to_zero_size ... ok
+test hit::tests::intersect_returns_the_nonempty_overlapping_region ... ok
+test hit::tests::later_preorder_wins_when_the_rank_is_equal ... ok
+test hit::tests::max_depth_caps_the_path_at_sixteen_nodes ... ok
+test hit::tests::scrolled_content_is_hittable_at_its_shifted_position ... ok
+test hit::tests::sibling_rects_never_overlap_under_the_current_layout ... ok
+test hit::tests::the_scroll_viewport_itself_does_not_move_with_the_content ... ok
+test input::activation::tests::clear_releases_the_latch ... ok
+test input::activation::tests::disabled_node_cannot_be_activated ... ok
+test input::activation::tests::enter_activates_like_space ... ok
+test input::activation::tests::focusing_a_non_activatable_node_does_not_latch ... ok
+test input::activation::tests::held_is_none_before_any_key ... ok
+test input::activation::tests::no_focus_does_not_latch ... ok
+test input::activation::tests::on_key_dispatches_press_and_release_edges ... ok
+test input::activation::tests::on_key_ignores_non_activation_keys ... ok
+test input::activation::tests::on_key_with_no_tree_does_not_latch ... ok
+test input::activation::tests::pressing_space_on_a_focused_activatable_node_latches_held ... ok
+test input::activation::tests::releasing_clears_held_and_reports_change ... ok
+test input::activation::tests::repeated_press_does_not_change_state ... ok
+test input::activation::tests::space_and_enter_are_activation_keys_others_are_not ... ok
+test input::click::tests::a_released_key_counts_even_if_another_is_pressed ... ok
+test input::click::tests::cancelled_frame_suppresses_click ... ok
+test input::click::tests::held_key_does_not_click_every_frame ... ok
+test input::click::tests::multi_pointer_first_release_is_a_click ... ok
+test input::click::tests::press_then_release_produces_one_click ... ok
+test input::click::tests::tracker_cancelled_frame_advances_state_without_clicking ... ok
+test input::click::tests::tracker_remembers_last_frame ... ok
+test input::focus::tests::clear_also_clears_focused_in_subtree ... ok
+test input::focus::tests::clear_also_hides_the_ring ... ok
+test input::focus::tests::clear_removes_focus_and_writes_false ... ok
+test input::focus::tests::clicking_the_same_focused_node_still_clears_the_ring_and_bumps_revision ... ok
+test input::focus::tests::collects_focusable_nodes_depth_first ... ok
+test input::focus::tests::manual_focus_clears_old_tab_focus ... ok
+test input::focus::tests::manual_focus_on_focusable_node ... ok
+test input::focus::tests::manual_focus_on_missing_key_clears ... ok
+test input::focus::tests::manual_focus_on_unfocusable_or_missing_clears ... ok
+test input::focus::tests::mouse_focus_does_not_show_the_ring ... ok
+test input::focus::tests::no_focus_means_ring_not_visible ... ok
+test input::focus::tests::non_focusable_nodes_excluded ... ok
+test input::focus::tests::revision_increments_on_focus_change ... ok
+test input::focus::tests::revision_stable_when_tab_finds_nothing ... ok
+test input::focus::tests::shift_tab_moves_backward ... ok
+test input::focus::tests::shift_tab_without_focus_focuses_last ... ok
+test input::focus::tests::single_node_tab_focuses_and_wraps_to_self ... ok
+test input::focus::tests::tab_after_clear_starts_over ... ok
+test input::focus::tests::tab_clears_previous_node ... ok
+test input::focus::tests::tab_focus_shows_the_ring ... ok
+test input::focus::tests::tab_moves_forward_in_document_order ... ok
+test input::focus::tests::tab_without_focus_focuses_first ... ok
+test input::focus::tests::tab_without_focusable_does_nothing ... ok
+test input::focus::tests::tab_wraps_from_last_to_first ... ok
+test input::focus::tests::tab_writes_exactly_one_focused ... ok
+test input::gesture::tests::a_cancelled_touch_produces_no_tap ... ok
+test input::gesture::tests::a_long_press_is_not_a_tap ... ok
+test input::gesture::tests::a_quick_press_and_release_is_a_tap ... ok
+test input::gesture::tests::a_second_finger_does_not_break_the_first_ones_tap ... ok
+test input::gesture::tests::cancel_breaks_the_double_tap_window ... ok
+test input::gesture::tests::holding_is_reported_by_the_clock_not_by_an_event ... ok
+test input::gesture::tests::jitter_within_the_slop_keeps_the_tap ... ok
+test input::gesture::tests::moving_beyond_the_slop_cancels_the_tap ... ok
+test input::gesture::tests::moving_cancels_the_hold ... ok
+test input::gesture::tests::taps_too_far_apart_are_two_single_taps ... ok
+test input::gesture::tests::taps_too_far_apart_in_space_are_two_single_taps ... ok
+test input::gesture::tests::two_quick_taps_are_a_double_tap ... ok
+test input::manipulation::tests::a_second_finger_keeps_the_manipulation_alive ... ok
+test input::manipulation::tests::a_single_finger_translates_without_scaling_or_rotating ... ok
+test input::manipulation::tests::an_idle_delta_reports_itself_as_idle ... ok
+test input::manipulation::tests::cancel_does_not_produce_inertia ... ok
+test input::manipulation::tests::lifting_the_last_finger_ends_the_manipulation_with_the_velocity ... ok
+test input::manipulation::tests::normalize_angle_half_open_pi_boundaries ... ok
+test input::manipulation::tests::rotation_is_normalized_so_it_never_jumps_by_more_than_pi ... ok
+test input::manipulation::tests::two_fingers_rotating_produce_a_rotation_delta ... ok
+test input::manipulation::tests::two_fingers_spreading_produce_a_scale_delta ... ok
+test input::manipulation::tests::velocity_is_translation_over_time ... ok
+test input::manipulation::tests::zero_dt_reuses_previous_velocity ... ok
+test input::momentum::tests::decays_and_settles ... ok
+test input::momentum::tests::frame_rate_independent_total_distance ... ok
+test input::momentum::tests::huge_dt_clamps_to_upper_bound_and_yields_literal_displacement ... ok
+test input::momentum::tests::inactive_tick_is_none ... ok
+test input::momentum::tests::one_base_frame_encodes_the_friction_formula_constants ... ok
+test input::momentum::tests::stop_is_immediate ... ok
+test input::momentum::tests::zero_dt_clamps_to_lower_bound_and_yields_literal_displacement ... ok
+test input::pinch::tests::finish_clears_active_session_but_preserves_geometry ... ok
+test input::pinch::tests::finish_is_a_noop_on_fresh_state_and_is_idempotent ... ok
+test input::pinch::tests::on_down_records_ids_and_anchor_geometry ... ok
+test input::pinch::tests::on_move_updates_incremental_reference_and_keeps_activation_midpoint ... ok
+test input::pinch::tests::on_up_regrabs_with_remaining_fingers_and_restarts_geometry ... ok
+test input::pinch::tests::start_pinch_records_distance_midpoint_and_defaults ... ok
+test input::pinch::tests::start_pinch_resets_all_transient_state ... ok
+test input::pinch::tests::start_pinch_with_coincident_points_has_zero_reference ... ok
+test input::pointer::tests::down_move_up_lifecycle ... ok
+test input::pointer::tests::duplicate_down_overwrites_in_place ... ok
+test input::pointer::tests::duplicate_down_when_full_overwrites_in_place ... ok
+test input::pointer::tests::ninth_distinct_down_is_ignored_when_table_is_full ... ok
+test input::pointer::tests::nth_is_slot_ordered_and_deterministic ... ok
+test input::pointer::tests::pointer_event_size_matches_documented_budget ... ok
+test input::recognizer::tests::incremental_ratio_with_batch_gate ... ok
+test input::recognizer::tests::pinch_fends_when_finger_disappears ... ok
+test input::recognizer::tests::pinch_starts_on_second_down_with_anchor ... ok
+test input::recognizer::tests::single_finger_never_pinches ... ok
+test input::recognizer::tests::unknown_pointer_up_is_ignored ... ok
+test input::recognizer::tests::up_ends_pinch_and_regrabs_with_remaining ... ok
+test input::recognizer::tests::within_tolerance_no_delta ... ok
+test input::recognizer::tests::zero_distance_pinch_stays_finite_with_unit_anchor_scale ... ok
+test input::router::router_tests::a_two_finger_pinch_is_reported_alongside_hover_changes ... ok
+test input::router::router_tests::dragging_from_a_onto_b_does_not_click_b ... ok
+test input::router::router_tests::dragging_off_before_release_does_not_click ... ok
+test input::router::router_tests::hover_is_frozen_while_dragging ... ok
+test input::router::router_tests::hovering_blank_space_clears_the_hover ... ok
+test input::router::router_tests::moving_between_buttons_keeps_the_same_revision_for_one_event ... ok
+test input::router::router_tests::moving_onto_a_button_changes_the_revision ... ok
+test input::router::router_tests::press_and_release_on_the_same_button_produce_a_click ... ok
+test input::router::router_tests::ninth_pointer_press_degrades_to_primary_only ... ok
+test input::router::router_tests::pressing_and_releasing_both_bump_the_revision ... ok
+test input::router::router_tests::pressing_on_blank_space_presses_nothing ... ok
+test input::router::router_tests::reset_clears_the_press_capture ... ok
+test input::router::router_tests::pushing_one_past_max_events_trips_the_debug_guard - should panic ... ok
+test input::router::router_tests::revision_bumps_only_on_real_state_changes ... ok
+test input::router::router_tests::routed_events_holds_exactly_max_events ... ok
+test input::router::router_tests::the_same_position_does_not_bump_the_revision ... ok
+test input::router::touch_tests::a_cancelled_touch_does_not_click ... ok
+test input::router::touch_tests::a_drag_produces_the_inertia_velocity ... ok
+test input::router::touch_tests::a_stationary_click_produces_no_manipulation_end ... ok
+test input::router::touch_tests::a_touch_tap_produces_both_click_and_tapped ... ok
+test input::router::touch_tests::cancel_releases_without_a_release_target ... ok
+test input::router::touch_tests::mouse_still_produces_hover ... ok
+test input::router::touch_tests::touch_never_produces_hover ... ok
+test input::router::touch_tests::two_fingers_are_tracked_independently ... ok
+test input::router::touch_tests::two_fingers_pressing_two_controls_each_get_their_release ... ok
+test input::router::touch_tests::two_fingers_produce_a_manipulation_delta ... ok
+test input::router::touch_tests::two_pressed_controls_are_both_reported ... ok
+test input::text::tests::as_str_names_all_in_reverse_table ... ok
+test input::text::tests::auto_repeat_distinguishable_from_manual_press ... ok
+test input::text::tests::clone_is_deep_copy_not_shared_buffer ... ok
+test input::text::tests::constructor_arg_order_is_ctrl_shift_alt_super ... ok
+test input::text::tests::display_matches_as_str ... ok
+test input::text::tests::every_named_key_roundtrips_from_canonical_name ... ok
+test input::text::tests::ime_cancel_has_no_payload ... ok
+test input::text::tests::ime_events_fit_same_table ... ok
+test input::text::tests::ime_start_carries_caret ... ok
+test input::text::tests::ime_text_holds_any_length_without_static ... ok
+test input::text::tests::ime_update_cursor_is_byte_index_pair ... ok
+test input::text::tests::ime_update_without_cursor ... ok
+test input::text::tests::key_and_char_are_orthogonal_channels ... ok
+test input::text::tests::keypad_enter_and_other_keypad_names_map_to_enter ... ok
+test input::text::tests::modifier_snapshot_reports_each_bit ... ok
+test input::text::tests::modifiers_sent_with_key_snapshot ... ok
+test input::text::tests::named_key_name_matches_as_str ... ok
+test input::text::tests::non_printable_chars_also_use_char_channel ... ok
+test input::text::tests::press_and_release_defaults_have_no_modifiers_or_repeat ... ok
+test input::text::tests::shortcut_identity_lives_in_name_not_enum ... ok
+test input::text::tests::space_roundtrips_in_both_name_table_directions ... ok
+test input::text::tests::unknown_names_fall_into_other_not_panic ... ok
+test input::viewport::tests::apply_pinch_clamps_scale ... ok
+test input::viewport::tests::apply_pinch_keeps_anchor_under_center ... ok
+test input::viewport::tests::pinch_anchor_guards_zero_scale ... ok
+test input::viewport::tests::screen_canvas_roundtrip ... ok
+test layout_classification_tests::every_real_property_key_has_a_pinned_layout_classification ... ok
+test layout_classification_tests::the_four_constructors_pin_four_distinct_positions ... ok
+test layout_classification_tests::the_pinned_list_covers_every_property_declared_in_props ... ok
+test layout_tests::a_container_without_flex_declarations_ignores_flex_grow ... ok
+test layout_tests::a_literal_value_ignores_the_theme_entirely ... ok
+test layout_tests::a_scroll_viewport_keeps_its_size_while_its_content_overflows ... ok
+test layout_tests::a_single_child_under_space_alignments_stays_at_the_main_start ... ok
+test layout_tests::a_sub_rect_reaches_the_command ... ok
+test layout_tests::a_zero_area_src_is_dropped ... ok
+test layout_tests::absolute_child_does_not_push_siblings ... ok
+test layout_tests::a_zero_width_sibling_still_occupies_its_spacing ... ok
+test layout_tests::absolute_without_offsets_falls_back_to_flow ... ok
+test layout_tests::align_self_overrides_the_container_align_items ... ok
+test layout_tests::an_explicit_full_rect_also_reads_as_uncropped ... ok
+test layout_tests::align_content_distributes_multi_line_boxes ... ok
+test layout_tests::an_image_without_src_uses_the_whole_texture ... ok
+test layout_tests::an_out_of_range_src_is_dropped_rather_than_forwarded ... ok
+test layout_tests::background_becomes_a_quad_at_the_node_rect ... ok
+test layout_tests::border_rides_along_with_the_fill_in_one_command ... ok
+test layout_tests::changing_a_paint_property_does_not_force_relayout ... ok
+test layout_tests::changing_spacing_forces_relayout ... ok
+test layout_tests::children_render_after_their_parents_background ... ok
+test layout_tests::collapsed_children_take_no_space_at_all ... ok
+test layout_tests::content_never_exceeds_the_constraint_maximum ... ok
+test layout_tests::corner_radius_is_taken_from_properties ... ok
+test layout_tests::cross_align_center_centers_on_the_cross_axis ... ok
+test layout_tests::cross_align_stretch_makes_children_fill_the_cross_axis ... ok
+test layout_tests::default_position_is_flow ... ok
+test layout_tests::explicit_size_beats_content_size ... ok
+test layout_tests::find_rect_by_key_returns_window_rect ... ok
+test layout_tests::flex_basis_replaces_the_measured_main_size ... ok
+test layout_tests::flex_direction_column_grows_children_down_the_main_axis ... ok
+test layout_tests::flex_grow_takes_the_remaining_main_space ... ok
+test layout_tests::flex_shrink_freezes_at_zero_then_redistributes_the_remaining_deficit ... ok
+test layout_tests::flex_shrink_uses_the_scaled_shrink_factor ... ok
+test layout_tests::flex_wrap_breaks_lines_against_the_container_own_width_not_the_parent_max ... ok
+test layout_tests::flex_wrap_breaks_the_line_and_the_next_line_returns_to_the_cross_start ... ok
+test layout_tests::horizontal_stack_places_children_left_to_right_with_spacing ... ok
+test layout_tests::image_becomes_an_image_command_centred_in_its_node ... ok
+test layout_tests::image_fills_the_node_when_no_size_is_given ... ok
+test layout_tests::layer_property_selects_the_compositing_layer ... ok
+test layout_tests::layout_is_stable_across_repeated_calls ... ok
+test layout_tests::main_align_space_between_pushes_the_ends_apart ... ok
+test layout_tests::manual_root_in_nested_container_uses_window_coords ... ok
+test layout_tests::manual_without_offsets_falls_back_to_reference_origin_d6 ... ok
+test layout_tests::manual_root_child_draws_at_window_coords ... ok
+test layout_tests::manual_y_only_falls_back_to_reference_origin_on_x ... ok
+test layout_tests::manual_x_only_falls_back_to_reference_origin_on_y ... ok
+test layout_tests::negative_explicit_sizes_fall_back_to_the_measured_content_size ... ok
+test layout_tests::nested_size_change_invalidates_ancestor_measure_cache ... ok
+test layout_tests::nested_containers_each_get_their_own_rect ... ok
+test layout_tests::order_reorders_arrangement_but_not_the_document ... ok
+test layout_tests::padding_insets_the_children ... ok
+test layout_tests::pick_axis_adds_padding_to_content_and_keeps_it_when_max_is_unbounded ... ok
+test layout_tests::pick_axis_clamps_explicit_and_content_sizes_to_the_upper_bound ... ok
+test layout_tests::pick_axis_clamps_to_the_lower_bound ... ok
+test layout_tests::resolving_a_resource_key_leaves_the_key_in_place ... ok
+test layout_tests::resource_keys_resolve_to_concrete_theme_values ... ok
+test layout_tests::root_manual_uses_anchor_point_coords ... ok
+test layout_tests::row_reverse_mirrors_main_offsets_without_reversing_the_item_order ... ok
+test layout_tests::scroll_constraints_handle_unbounded_parent_and_zero_viewport ... ok
+test layout_tests::scroll_constraints_horizontal_unbounds_width_and_caps_height_by_viewport ... ok
+test layout_tests::scroll_constraints_keep_smaller_cross_upper_bound ... ok
+test layout_tests::scroll_constraints_vertical_unbounds_height_and_caps_width_by_viewport ... ok
+test layout_tests::scroll_content_is_measured_unbounded_on_the_scroll_axis ... ok
+test layout_tests::spacing_resources_resolve_to_dip_values ... ok
+test layout_tests::src_does_not_affect_layout ... ok
+test layout_tests::switching_theme_changes_the_resolved_color ... ok
+test layout_tests::the_root_always_fills_the_bounds_it_is_given ... ok
+test layout_tests::transparent_nodes_produce_no_commands ... ok
+test layout_tests::unknown_resource_key_resolves_to_nothing_rather_than_black ... ok
+test layout_tests::vertical_stack_stacks_downward ... ok
+test layout_tests::wrap_reverse_mirrors_line_positions_but_keeps_items_within_a_line ... ok
+test node::dirty_descendants_tests::dirty_leaf_makes_ancestors_report_needs_layout_in_o1 ... ok
+test node::dirty_descendants_tests::multiple_dirty_descendants_accumulate ... ok
+test node::node_prop_tests::back_to_identity_transform_still_marks_moved ... ok
+test node::node_prop_tests::center_is_geometric_center ... ok
+test node::node_prop_tests::collect_keyed_rects_in_document_order_and_appends ... ok
+test node::node_prop_tests::find_by_name_and_id_and_missing_keys ... ok
+test node::node_prop_tests::find_prefers_root_then_document_order_on_duplicate_keys ... ok
+test node::node_prop_tests::find_rect_returns_arranged_rect_or_none ... ok
+test node::node_prop_tests::from_element_arc_preserves_source_identity ... ok
+test node::node_prop_tests::mark_moved_and_clear_dirty_toggle_flag ... ok
+test node::node_prop_tests::retain_local_props_does_not_mark_moved_for_transform ... ok
+test node::node_prop_tests::retain_local_props_keeps_only_requested_and_marks_dirty ... ok
+test node::node_prop_tests::retain_local_props_no_removal_is_silent ... ok
+test node::node_prop_tests::retain_local_props_removed_paint_keeps_cache ... ok
+test node::node_prop_tests::retain_styled_props_keeps_only_requested_and_marks_dirty ... ok
+test node::node_prop_tests::retain_styled_props_no_removal_is_silent ... ok
+test node::node_prop_tests::retain_styled_props_removed_transform_marks_moved ... ok
+test node::node_prop_tests::set_prop_local_write_marks_dirty_and_moved ... ok
+test node::node_prop_tests::set_styled_prop_layout_key_marks_layout_and_clears_measure_cache ... ok
+test node::node_prop_tests::set_styled_prop_paint_key_keeps_measure_cache ... ok
+test node::node_prop_tests::set_styled_prop_ref_mirrors_value_version ... ok
+test node::node_prop_tests::set_styled_prop_same_value_is_noop_and_different_value_marks_paint ... ok
+test node::node_prop_tests::set_styled_prop_transform_keys_mark_moved_only_on_change ... ok
+test node::node_prop_tests::shared_arc_child_is_skipped_by_diff ... ok
+test node::node_prop_tests::take_only_child_panics_when_empty - should panic ... ok
+test node::node_prop_tests::take_only_child_panics_when_multiple - should panic ... ok
+test node::node_prop_tests::take_only_child_returns_the_single_child ... ok
+test paint::fingerprint_tests::fingerprint_tracks_every_advanced_field ... ok
+test paint_tests::corner_radius_reaches_image_command ... ok
+test paint_tests::custom_command_helpers ... ok
+test paint_tests::custom_source_equality_follows_payload_identity ... ok
+test paint_tests::custom_source_is_carried_through_the_downgrade ... ok
+test paint_tests::fingerprint_tracks_nested_subfields_missed_by_the_inline_test ... ok
+test paint_tests::image_default_corner_radius_is_zero ... ok
+test paint_tests::image_wins_when_both_image_and_icon_are_set ... ok
+test paint_tests::no_custom_source_emits_no_custom_command ... ok
+test paint_tests::overflow_scroll_emits_a_clip_pair_around_the_viewport ... ok
+test paint_tests::overflow_visible_emits_no_clip ... ok
+test paint_tests::root_position_clears_ancestor_translate_but_keeps_own ... ok
+test paint_tests::scalar_takes_the_smaller_axis_for_corner_radius ... ok
+test paint_tests::scalar_takes_the_smaller_axis_for_stroke_and_image_size ... ok
+test paint_tests::scroll_offset_moves_children_but_not_the_container_box ... ok
+test paint_tests::unregistered_icon_name_degrades_safely ... ok
+test paint_tests::scrolled_children_are_painted_at_the_offset_position ... ok
+test property::store_tests::custom_eq_calls_the_carried_eq_function ... ok
+test property::store_tests::change_log_value_matches_table ... ok
+test paint_tests::zero_or_negative_view_box_degrades_to_no_command ... ok
+test property::store_tests::custom_eq_rejects_different_inner_types_even_with_same_eq_pointer ... ok
+test property::store_tests::custom_eq_requires_the_same_eq_function_pointer ... ok
+test paint_tests::path_vertex_count_is_always_a_multiple_of_three ... ok
+test property::store_tests::debug_output_pins_composite_variants ... ok
+test paint_tests::different_icons_do_not_share_cache_entries ... ok
+test paint_tests::icon_geometry_falls_inside_node_rect ... ok
+test paint_tests::icon_colour_comes_from_icon_color_and_is_not_inherited ... ok
+test property::store_tests::debug_output_pins_scalar_string_and_enum_variants ... ok
+test paint_tests::cache_hit_is_byte_identical_to_first_computation ... ok
+test property::store_tests::get_downcasts_every_variant_to_its_concrete_type ... ok
+test property::store_tests::get_returns_none_for_wrong_type_and_for_resource_keys ... ok
+test property::store_tests::last_value_wins_when_setting_same_property_twice ... ok
+test property::store_tests::local_and_styled_do_not_interfere ... ok
+test paint_tests::cache_must_not_confuse_icons_of_different_sizes ... ok
+test property::store_tests::name_affects_layout_accepts_only_exact_listed_names ... ok
+test paint_tests::icon_size_scales_with_node ... ok
+test paint_tests::cache_must_not_confuse_icons_at_different_positions ... ok
+test property::store_tests::name_affects_layout_rejects_lookalikes_and_old_prefix ... ok
+test property::store_tests::write_by_id_matches_write_by_key ... ok
+test style::style_value_tests::explicit_clip_rect_is_returned ... ok
+test style::style_value_tests::explicit_clip_rect_wins_over_overflow ... ok
+test style::style_value_tests::finite_swallows_non_finite_and_negative ... ok
+test style::style_value_tests::infinite_letter_spacing_falls_back_to_zero ... ok
+test style::style_value_tests::infinite_line_height_is_dropped ... ok
+test style::style_value_tests::nan_letter_spacing_falls_back_to_zero ... ok
+test style::style_value_tests::nan_line_height_is_dropped ... ok
+test style::style_value_tests::negative_letter_spacing_is_preserved ... ok
+test style::style_value_tests::negative_max_lines_clamps_to_zero ... ok
+test style::style_value_tests::overflow_hidden_clips_to_border_box ... ok
+test style::style_value_tests::palette_above_u16_clamps_to_65535 ... ok
+test style::style_value_tests::palette_negative_clamps_to_zero ... ok
+test style::style_value_tests::positive_max_lines_is_preserved ... ok
+test style::style_value_tests::sanitized_scale_rejects_invalid_values ... ok
+test style::style_value_tests::scale_getters_keep_valid_scale ... ok
+test style::style_value_tests::scale_getters_sanitize_zero_and_negative ... ok
+test style::style_value_tests::scroll_and_auto_overflow_also_clip ... ok
+test style::style_value_tests::text_size_below_one_is_clamped_to_one ... ok
+test style::style_value_tests::text_size_unset_uses_fourteen ... ok
+test style::style_value_tests::visible_overflow_without_clip_returns_none ... ok
+test style::style_value_tests::weight_above_1000_clamps_to_1000 ... ok
+test style::style_value_tests::weight_fraction_below_half_clamps_to_one ... ok
+test style::style_value_tests::weight_nan_falls_back_to_400 ... ok
+test style::style_value_tests::weight_rounds_instead_of_truncating ... ok
+test style::style_value_tests::weight_zero_clamps_to_one ... ok
+test style::style_value_tests::zero_height_clip_falls_back_to_overflow ... ok
+test style::style_value_tests::zero_width_clip_is_ignored ... ok
+test style_tests::a_key_and_a_style_with_the_same_word_coexist ... ok
+test style_tests::a_key_is_not_a_style_name ... ok
+test style_tests::dropping_a_style_name_actually_removes_it ... ok
+test style_tests::no_style_means_an_empty_list ... ok
+test style_tests::several_style_names_all_survive ... ok
+test style_tests::style_names_survive_the_trip_to_the_node ... ok
+test style_tests::switching_a_style_name_replaces_it ... ok
+test tests::adding_a_child_is_detected_as_layout_work ... ok
+test tests::align_box_stretches_only_when_asked ... ok
+test tests::alpha_composite_differs_from_lerp_over_translucent_backdrop ... ok
+test tests::building_a_node_marks_it_structurally_dirty ... ok
+test tests::child_elements_matches_shared_handles_by_identity_and_is_empty_for_leaves ... ok
+test tests::child_elements_yields_every_child_in_declaration_order ... ok
+test tests::clear_dirty_resets_every_node ... ok
+test tests::clear_preserves_capacity_for_steady_state_reuse ... ok
+test tests::composite_over_opaque_backdrop_is_exactly_lerp ... ok
+test tests::constraints_tighten_never_relaxes ... ok
+test tests::custom_property_values_compare_by_value ... ok
+test tests::diff_with_direct_call_replaces_whole_node_on_tag_change ... ok
+test tests::diff_with_direct_call_reports_inserted_child_and_layout ... ok
+test tests::diff_with_direct_call_reports_steady_state_noop ... ok
+test tests::diff_with_reuses_one_scratch_across_several_trees ... ok
+test tests::dirty_levels_merge_by_severity ... ok
+test tests::display_list_sort_is_stable_for_equal_keys ... ok
+test tests::display_list_sorts_by_layer_then_z_then_order ... ok
+test tests::effect_contract::advanced_properties_reach_text_style ... ok
+test tests::effect_contract::blend_mode_property_reaches_command ... ok
+test tests::effect_contract::command_without_filter_carries_empty_chain ... ok
+test tests::effect_contract::blurred_vector_icon_yields_offscreen_requirement ... ok
+test tests::effect_contract::default_blend_mode_is_not_reported ... ok
+test tests::effect_contract::filter_property_has_readable_debug_output ... ok
+test tests::effect_contract::filter_is_not_inherited_along_parent_chain ... ok
+test tests::effect_contract::filter_property_reaches_command ... ok
+test tests::effect_contract::layout_size_constants_are_self_consistent ... ok
+test tests::effect_contract::material_and_filter_coexist ... ok
+test tests::effect_contract::material_property_reaches_command ... ok
+test tests::effect_contract::offscreen_requirement_matches_geometry_outset ... ok
+test tests::effect_contract::property_equality_separates_distinct_filters ... ok
+test tests::effect_contract::text_command_also_carries_filter ... ok
+test tests::effect_contract::vertex_bounds_when_first_vertex_is_interior ... ok
+test tests::element_kind_node_tag_returns_the_declared_node_tag ... ok
+test tests::effect_contract::unfiltered_vector_icon_yields_no_offscreen ... ok
+test tests::ellipsize_leaves_short_text_alone ... ok
+test tests::ellipsize_truncates_and_marks ... ok
+test tests::every_advertised_role_resolves_in_both_variants ... ok
+test tests::faint_source_lets_backdrop_dominate ... ok
+test tests::inheritable_property_falls_back_to_inherited_then_default ... ok
+test tests::inset_never_produces_negative_size ... ok
+test tests::intersect_keeps_overlap ... ok
+test tests::intersect_returns_none_when_disjoint ... ok
+test tests::intersect_touching_edges_is_empty_not_none ... ok
+test tests::layers_are_reported_deduplicated_and_ordered ... ok
+test paint_tests::every_builtin_icon_yields_non_empty_path ... ok
+test tests::layout_affecting_properties_are_classified ... ok
+test tests::light_and_dark_differ_visibly ... ok
+test tests::non_inheritable_property_ignores_inherited_value ... ok
+test tests::only_popup_layer_needs_offscreen ... ok
+test tests::over_opaque_src_replaces_dst ... ok
+test tests::over_transparent_src_is_identity ... ok
+test tests::property_definitions_are_const_constructible ... ok
+test tests::property_value_equality_is_variant_sensitive ... ok
+test tests::rect_contains_uses_half_open_intervals ... ok
+test tests::removing_a_child_is_detected ... ok
+test tests::render_draws_nothing_when_no_node_has_a_background ... ok
+test tests::render_produces_a_sorted_stable_display_list ... ok
+test tests::render_reuses_the_supplied_list_buffer ... ok
+test tests::spacing_scale_is_monotonic ... ok
+test tests::steady_state_diff_is_a_noop ... ok
+test tests::structural_overlays_stay_visible_over_surface_in_both_themes ... ok
+test tests::tag_change_replaces_the_node_entirely ... ok
+test tests::text_measure_is_predictable_with_null_engine ... ok
+test tests::text_pipeline::a_long_line_wraps_within_max_width ... ok
+test tests::text_pipeline::a_text_node_produces_a_text_command ... ok
+test tests::text_pipeline::changing_only_text_color_marks_paint_dirty_not_layout ... ok
+test tests::text_pipeline::changing_text_content_reshapes_on_the_next_render ... ok
+test tests::text_pipeline::empty_text_produces_nothing ... ok
+test tests::text_pipeline::steady_state_text_is_a_noop ... ok
+test tests::text_pipeline::text_color_comes_from_the_property ... ok
+test tests::text_pipeline::text_grows_the_container_it_lives_in ... ok
+test tests::text_pipeline::text_measured_size_drives_layout ... ok
+test tests::text_pipeline::text_style_line_height_is_respected ... ok
+test tests::text_pipeline::the_default_text_style_is_usable ... ok
+test tests::text_pipeline::without_an_engine_text_nodes_are_inert ... ok
+test tests::text_style_scale_multiplies_size ... ok
+test tests::text_value_accepts_both_borrowed_and_owned_cow ... ok
+test tests::text_value_keeps_empty_string_as_str_variant ... ok
+test tests::text_value_preserves_owned_string_and_unicode_content ... ok
+test tests::text_value_wraps_borrowed_str_in_the_str_variant ... ok
+test tests::text_wraps_within_max_width ... ok
+test tests::texture_ref_is_opaque_to_the_core ... ok
+test tests::theme_toggle_round_trips ... ok
+test tests::unbounded_reports_unbounded_axes ... ok
+test tests::unknown_role_returns_none_instead_of_silently_defaulting ... ok
+test tests::value_precedence_is_local_then_styled_then_default ... ok
+test visual::tests::damage_bounds_composes_filter_and_decoration_outsets ... ok
+test visual::tests::damage_bounds_equals_visual_rect_without_outsets ... ok
+test visual::tests::damage_bounds_expands_for_decoration ... ok
+test visual::tests::damage_bounds_expands_for_filter ... ok
+test visual::tests::enter_accumulates_parent_translate_for_non_root_node ... ok
+test visual::tests::enter_root_position_discards_ancestor_translate_but_keeps_own ... ok
+test visual::tests::enter_subtracts_scroll_offset_from_child_translate_only ... ok
+test visual::tests::root_position_clears_ancestor_translate_for_visual_bounds ... ok
+test visual::tests::sanitize_maps_non_finite_to_zero_and_keeps_finite ... ok
+test visual::tests::sanitized_scale_falls_back_to_one_for_invalid_values ... ok
+test visual::tests::text_visual_bounds_cache_hit_returns_cached_quads_without_reshaping ... ok
+test visual::tests::text_visual_bounds_falls_back_to_shaping_when_cache_is_cleared ... ok
+test visual::tests::text_visual_bounds_returns_none_without_text ... ok
+test visual::tests::union_rects_handles_degenerate_single_and_multiple_rects ... ok
+test visual::tests::visual_state_root_is_identity ... ok
+
+test result: ok. 481 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests\atlas_eviction_paint_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\atlas_eviction_paint_tests-0d4e786c37f7d8c5.exe)
+
+running 5 tests
+test render_without_text_exits_after_one_pass ... ok
+test render_with_text_and_stable_revision_runs_once ... ok
+test render_converges_after_one_rerun_with_post_call_revision_cache ... ok
+test render_panics_when_revision_never_converges - should panic ... ok
+test all_text_quads_share_final_revision_after_eviction ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests\auto_scroll_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\auto_scroll_tests-511827511c303554.exe)
+
+running 5 tests
+test explicit_height_scroll_container_is_unchanged ... ok
+test scroll_offset_translates_scrolled_content ... ok
+test small_non_viewport_container_does_not_become_scrollable ... ok
+test visible_and_hidden_overflow_never_scroll ... ok
+test viewport_sized_auto_scroll_container_measures_to_window_height ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\i18n_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\i18n_tests-5c4bf1f8584408c6.exe)
+
+running 17 tests
+test default_locale_also_uses_language_section_fallback ... ok
+test missing_translation_falls_back_to_default_language ... ok
+test negotiate_tie_break_prefers_earlier_available_locale ... ok
+test tag_is_parsed_and_normalized_per_bcp47 ... ok
+test tag_parse_accepts_four_letter_script_and_two_or_three_letter_region ... ok
+test message_lookup_falls_back_to_language_only ... ok
+test negotiation_follows_preference_order_not_globally_nearest ... ok
+test fallback_distance_follows_official_order ... ok
+test owned_and_borrowed_lists_have_same_shape ... ok
+test tag_parse_rejects_duplicate_and_illegal_subtags ... ok
+test tag_validation_boundaries_and_title_case ... ok
+test a_region_only_system_tag_matches_a_script_only_available_tag ... ok
+test messages_remove_len_for_and_is_empty ... ok
+test missing_keys_are_enumerable ... ok
+test preference_list_is_ordered_and_deduplicated ... ok
+test weighted_preferences_keep_weight_and_order ... ok
+test tag_display_matches_normalized_string ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\layout_cache_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\layout_cache_tests-9f6d6e8eac0e0a39.exe)
+
+running 7 tests
+test cross_axis_is_still_a_finite_constraint ... ok
+test size_is_finite_under_unbounded_constraints ... ok
+test same_viewport_does_not_remeasure_across_relayout ... ok
+test height_only_change_does_not_remeasure_subtree ... ok
+test steady_state_does_not_remeasure ... ok
+test viewport_change_that_alters_constraints_remeasures ... ok
+test width_change_remeasures_subtree ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\paint_transform_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\paint_transform_tests-f9d1654797e1c28a.exe)
+
+running 30 tests
+test container_opacity_applies_to_background ... ok
+test container_opacity_applies_to_text ... ok
+test ancestor_opacity_affects_descendant_draw ... ok
+test container_scale_does_not_scale_text_glyphs ... ok
+test fully_transparent_emits_no_draw_commands ... ok
+test container_opacity_applies_to_stroke ... ok
+test glyph_quads_are_not_recomputed_on_translation ... ok
+test glyphs_translate_with_container ... ok
+test invalid_scale_falls_back_to_identity ... ok
+test non_uniform_scale_takes_the_min_axis_for_scalars ... ok
+test offset_does_not_change_layout_rect ... ok
+test offset_change_repaints ... ok
+test offset_does_not_write_back_to_layout_box ... ok
+test offset_property_does_not_affect_steady_state_decision ... ok
+test opacity_multiplies_along_parent_chain ... ok
+test root_position_clears_ancestor_translate_for_hit_testing_d11 ... ok
+test popup_layer_propagates_to_subtree_for_hit_d18 ... ok
+test scale_affects_hit_testing_target_d2 ... ok
+test scale_affects_hit_testing_visual ... ok
+test scale_change_repaints ... ok
+test scale_does_not_write_back_to_layout_box ... ok
+test translate_affects_hit_testing_visual ... ok
+test scale_does_not_propagate_to_children ... ok
+test scale_grows_drawn_rect_around_the_center ... ok
+test translation_accumulates_along_parent_chain ... ok
+test translate_y_affects_hit_testing_target_d2 ... ok
+test transparent_fill_with_filter_still_emits_a_quad ... ok
+test scale_scales_icon_vertices_around_the_center ... ok
+test translation_moves_position_but_not_uv ... ok
+test zero_translation_does_not_reallocate_vertices ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\responsive_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\responsive_tests-5d93754a0e5a9035.exe)
+
+running 7 tests
+test breakpoint_uses_effective_not_physical_pixels ... ok
+test breakpoints_follow_three_official_boundaries ... ok
+test official_numbers_match_documentation ... ok
+test minimum_column_count_is_monotonic ... ok
+test touch_target_converts_scale_to_layout_units ... ok
+test scale_degenerate_falls_back_to_1_0 ... ok
+test column_count_grows_with_width_and_is_at_least_one ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\theme_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\theme_tests-e67a003690116988.exe)
+
+running 13 tests
+test builtin_variants_match_named_constructors ... ok
+test resolve_resource_resolves_spacing_keys_too ... ok
+test resolve_resource_unknown_key_returns_none_instead_of_black ... ok
+test resolve_resource_re_resolves_the_same_key_for_each_theme ... ok
+test every_role_resolves_to_exact_token_in_both_variants ... ok
+test resolve_resource_returns_owned_color_for_a_valid_key ... ok
+test resolve_resource_non_resource_value_returns_none ... ok
+test resource_value_resolves_all_spacing_keys_to_exact_dips ... ok
+test resource_value_resolves_every_role_to_its_exact_color ... ok
+test resource_value_unknown_key_returns_none ... ok
+test theme_context_toggle_swaps_variant_and_role_colors ... ok
+test theme_variant_toggled_flips_and_is_an_involution ... ok
+test unknown_role_still_returns_none ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_dcomp-f7a3479080f216da.exe)
+
+running 3 tests
+test swapchain::tests::zero_sized_request_is_passed_through_unchanged ... ok
+test tests::swapchain_desc_fields_match_the_verified_p0_conclusion ... ok
+test tests::default_swapchain_desc_is_double_buffered_bgra8 ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\smoke.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\smoke-dad6640894d5e988.exe)
+
+running 4 tests
+test explicit_none_device_also_builds_a_tree ... ok
+test device_creation_falls_back_to_null_device ... ok
+test full_chain_smoke ... ok
+test premultiplied_chain_survives_an_alpha_window ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_ext-9cbedca678aab145.exe)
+
+running 31 tests
+test ext_tests::builder_cpu_owned_parts ... ok
+test ext_tests::adapter_identity_and_builder_handle_desc_mapping ... ok
+test ext_tests::draw_hook_and_hook_context_ext ... ok
+test ext_tests::explicit_unregister_and_context_dropped ... ok
+test ext_tests::context_dropped_errors ... ok
+test ext_tests::hook_registry_generic_and_window_scoped ... ok
+test ext_tests::d3d12_style_hook_registration_can_fail ... ok
+test ext_tests::register_texture_and_raii_unregister ... ok
+test ext_tests::hook_handle_raii_unregisters ... ok
+test ext_tests::hook_panic_isolation_pattern_is_catchable ... ok
+test fallback::tests::backend_score_defaults ... ok
+test ext_tests::builder_try_into_handle_desc_maps_sources ... ok
+test ext_tests::ext_error_display_variants ... ok
+test ext_tests::window_scoped_hook_allowed_when_global_d3d12_strategy ... ok
+test ext_tests::capabilities_and_frame_id ... ok
+test ext_tests::frame_source_consistency_for_all_formats ... ok
+test fallback::tests::fallback_contract_types ... ok
+test ext_tests::submit_frame_same_key_replaces_content ... ok
+test ext_tests::same_key_replaces_texture ... ok
+test handles::tests::hook_handle_kind_and_window_getters ... ok
+test handles::tests::external_texture_handle_update_valid_expired_and_context_dropped ... ok
+test ext_tests::submit_frame_rejects_already_expired_frame ... ok
+test texture_builder::tests::builder_parts_cpu_owned_only_for_cpu_source ... ok
+test texture_builder::tests::builder_parts_sync_fence_only_returns_fence ... ok
+test handles::tests::external_texture_handle_key_and_dead_context_update ... ok
+test fallback::tests::fallback_policy_variants ... ok
+test texture_builder::tests::builder_setters_each_change_only_their_field ... ok
+test texture_builder::tests::into_frame_desc_cpu_owned_pins_planes_pitch_format_and_ignores_sync ... ok
+test texture_builder::tests::into_frame_desc_table_drives_all_source_variants ... ok
+test texture_builder::tests::try_into_handle_desc_preserves_key_size_format_and_sync ... ok
+test texture_builder::tests::try_into_handle_desc_rejects_auto_and_cpu ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_ext_wgpu-7f4754d2eff81517.exe)
+
+running 2 tests
+test tests::adapter_identity_from_info_maps_fields ... ok
+test tests::backend_mapping_compiles ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_fx-f8849062957ea27b.exe)
+
+running 56 tests
+test bridge::tests::a_skipped_frame_keeps_the_last_drawn_quads ... ok
+test bridge::tests::find_locates_elements_by_visible_text ... ok
+test bridge::tests::click_by_path_lands_on_the_node_center ... ok
+test bridge::tests::click_by_key_lands_on_the_element_center ... ok
+test bridge::tests::dispatches_key_scroll_and_text_layout ... ok
+test bridge::tests::dispatches_pointer_button_edges_independently ... ok
+test bridge::tests::inline_text_escapes_control_characters ... ok
+test bridge::tests::hit_test_finds_the_most_specific_element ... ok
+test bridge::tests::key_click_without_a_tree_reports_an_error ... ok
+test bridge::tests::parses_key_and_path_commands ... ok
+test bridge::tests::parses_known_commands ... ok
+test bridge::tests::path_is_zero_based ... ok
+test bridge::tests::pending_work_is_false_for_an_idle_connected_client ... ok
+test bridge::tests::half_line_waits_for_the_rest ... ok
+test bridge::tests::disconnect_notifies_host_once_and_then_stays_quiet ... ok
+test bridge::tests::client_disconnect_is_recovered_from ... ok
+test bridge::tests::performance_profiler_is_opt_in_bounded_and_formats_frame_detail ... ok
+test bridge::tests::profile_report_explains_an_idle_app ... ok
+test bridge::tests::rejects_bad_commands_with_a_reason ... ok
+test bridge::tests::rejects_malformed_key_and_path_commands ... ok
+test bridge::tests::profile_report_carries_fps_and_per_stage_percentiles ... ok
+test bridge::tests::shot_repaint_flag_reaches_the_host ... ok
+test bridge::tests::resize_takes_physical_pixels ... ok
+test bridge::tests::bridge_state_distinguishes_outbound_phases ... ok
+test bridge::tests::tree_carries_the_visible_text ... ok
+test bridge::tests::stats_json_and_text_agree_on_the_same_numbers ... ok
+test bridge::tests::touch_command_parses_the_phase_and_the_finger_id ... ok
+test bridge::tests::type_text_reaches_the_host ... ok
+test bridge::tests::full_slot_outbound_backs_off_instead_of_spamming_threads ... ok
+test bridge::tests::performance_profiler_stops_at_the_frame_limit ... ok
+test bridge::tests::type_text_takes_the_rest_of_the_line ... ok
+test bridge::tests::two_clients_can_both_send_commands ... ok
+test bridge::tests::unknown_key_or_path_reports_and_injects_nothing ... ok
+test bridge::tests::with_empty_config_stays_disabled ... ok
+test bridge::trace_and_gpu_info_tests::gpu_info_reports_env_overrides_and_pass_counts ... ok
+test bridge::trace_and_gpu_info_tests::report_trace_emits_chrome_complete_events_per_stage_and_frame ... ok
+test bridge::trace_and_gpu_info_tests::trace_commands_parse ... ok
+test dev_reload::tests::reloadable_replaces_value_and_clones_share_it ... ok
+test dev_reload::tests::styler_handle_swaps_the_installed_styler ... ok
+test bridge::tree_dump_tests::tree_dump_keeps_nested_rectangles_in_absolute_coordinates ... ok
+test input_state_tests::rect_of_finds_snapshotted_key_and_returns_none_for_unknown ... ok
+test input_state_tests::view_default_wake_hooks_are_noops ... ok
+test window_drag_tests::hit_drag_region_child_button_is_exempt ... ok
+test window_drag_tests::hit_drag_region_marks_titlebar ... ok
+test window_drag_tests::resize_edge_detects_all_eight_directions ... ok
+test bridge::tests::large_screenshot_is_drained_across_nonblocking_polls ... ok
+test bridge::tests::full_round_trip_over_tcp ... ok
+test bridge::tests::set_window_id_is_reported_in_hello ... ok
+test bridge::tests::with_config_declares_outbound_and_app_identity ... ok
+test bridge::tests::connects_out_to_mcp_and_serves_the_same_protocol ... ok
+test bridge::tests::wait_frames_answers_only_after_the_app_rendered_enough ... ok
+test bridge::tests::wait_frames_reports_that_the_app_settled_instead_of_hanging ... ok
+test dev_reload::tests::watcher_reports_deleted_files ... ok
+test dev_reload::tests::dev_reloader_invokes_callback_only_on_change ... ok
+test dev_reload::tests::watcher_reports_modified_and_added_files ... ok
+test bridge::tests::listen_mode_binds_window_offset_and_answers_identify ... ok
+
+test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.01s
+
+     Running tests\bridge_integration.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\bridge_integration-651b46d5ad75aa3c.exe)
+
+running 2 tests
+test empty_explicit_config_leaves_bridge_off ... ok
+test explicit_config_survives_mcp_restart_with_one_disconnect_hook ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests\lcd_range_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\lcd_range_tests-29e3497d942e6016.exe)
+
+running 4 tests
+test detects_lcd_in_the_whole_range ... ok
+test empty_and_out_of_range_are_false ... ok
+test non_lcd_text_does_not_trigger ... ok
+test respects_range_boundaries ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\pure_logic_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\pure_logic_tests-398e21fa56214009.exe)
+
+running 8 tests
+test atlas_upload_default_matches_new ... ok
+test atlas_upload_changed_returns_revision_only_when_it_differs ... ok
+test atlas_upload_mark_overwrites_previous_revision ... ok
+test atlas_upload_mark_then_reset_forces_reupload ... ok
+test stage_times_sum_ignores_total_us_field ... ok
+test atlas_upload_new_forces_first_upload_for_every_real_revision ... ok
+test stage_times_sum_adds_only_view_cache_expand ... ok
+test stage_times_sum_default_is_zero ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_media-79b9453fd7f48268.exe)
+
+running 4 tests
+test clock::tests::delta_sign ... ok
+test clock::tests::new_clock_starts_at_zero ... ok
+test clock::tests::seek_moves_position ... ok
+test clock::tests::pause_freezes_position ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_platform-887115f1be607b60.exe)
+
+running 6 tests
+test tests::corner_values_map_one_to_one_onto_doc_enum ... ok
+test tests::current_platform_defaults_are_self_consistent ... ok
+test tests::null_handle_is_invalid ... ok
+test tests::null_window_handle_enables_nothing ... ok
+test tests::handle_debug_output_has_no_addresses ... ok
+test tests::undocumented_corner_value_falls_back_instead_of_erroring ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_platform_linux-9e9294d4d48b5cf8.exe)
+
+running 18 tests
+test tests::a_non_numeric_version_is_unknown_not_zero ... ok
+test tests::an_empty_gtk_theme_is_unknown ... ok
+test tests::gtk_theme_dark_suffix_is_dark ... ok
+test tests::gtk_theme_without_dark_suffix_is_light ... ok
+test tests::os_release_version_id_is_parsed ... ok
+test tests::os_release_version_id_with_patch_is_parsed ... ok
+test tests::a_bare_number_is_a_full_version ... ok
+test tests::gsettings_default_is_light_not_unknown ... ok
+test tests::gsettings_prefer_dark_is_dark ... ok
+test tests::locale_tags_are_normalized_to_bcp47_shape ... ok
+test tests::os_release_ignores_the_human_reading_version_line ... ok
+test tests::the_live_probe_never_panics_and_answers_honestly ... ok
+test tests::an_unknown_gsettings_value_does_not_pin_the_theme ... ok
+test tests::apply_window_chrome_reports_every_item_as_not_applied ... ok
+test tests::injected_facts_are_returned_verbatim ... ok
+test tests::kernel_release_suffix_is_not_part_of_the_version ... ok
+test tests::os_release_without_version_id_is_unknown ... ok
+test tests::posix_locale_spellings_mean_unset ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_platform_win-62a38ea34bde4e9c.exe)
+
+running 23 tests
+test locale::tests::flags_are_pinned ... ok
+test telemetry::tests::resource_text_preserves_gpu_unavailable_reason ... ok
+test locale::tests::multiple_strings_parsed_by_double_null ... ok
+test locale::tests::trailing_buffer_bytes_produce_no_empty_entry ... ok
+test locale::tests::system_locale_readable_on_real_machine ... ok
+test locale::tests::trailing_segment_kept_when_double_null_missing ... ok
+test telemetry::tests::resource_text_reports_values_and_warming_status ... ok
+test tests::capability_bits_match_documented_thresholds ... ok
+test tests::build_number_and_version_agree ... ok
+test tests::capability_query_is_side_effect_free_and_stable ... ok
+test tests::null_handle_calls_no_dwm_and_enables_nothing ... ok
+test version::tests::repeated_reads_are_stable ... ok
+test tests::system_theme_query_matches_registry_or_is_unreadable ... ok
+test version::tests::version_looks_like_real_windows ... ok
+test tests::version_is_readable_and_major_at_least_ten ... ok
+test version::tests::build_cache_matches_direct_read ... ok
+test live_resize::tests::hooks_are_per_window ... ok
+test live_resize::tests::wm_size_calls_render_callback_synchronously ... ok
+test live_resize::tests::no_crash_when_no_callback_installed ... ok
+test live_resize::tests::other_messages_forward_to_original_procedure ... ok
+test live_resize::tests::reentry_during_callback_is_skipped ... ok
+test live_resize::tests::reentry_flag_is_per_window ... ok
+test telemetry::tests::samples_current_process_memory_on_this_machine ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.70s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_render_ext-bc533f38fe31cc15.exe)
+
+running 48 tests
+test capability::tests::capabilities_all_none ... ok
+test capability::tests::capabilities_builder ... ok
+test capability::tests::capability_provider_contract ... ok
+test error::tests::display_messages ... ok
+test capability::tests::capability_display ... ok
+test error::tests::retryable_only_device_lost ... ok
+test capability::tests::capability_display_covers_every_variant ... ok
+test external_texture::tests::bytes_from_owner_arc_preserves_pointer ... ok
+test external_texture::tests::cpu_planes_bytes_pointer_identity_is_zero_copy ... ok
+test capability::tests::capabilities_lists_reflect_each_flag ... ok
+test error::tests::hresult_mapping_pins_exact_messages ... ok
+test external_texture::tests::diagnostics_counts_and_take ... ok
+test error::tests::hresult_mapping ... ok
+test external_texture::tests::cpu_only_1080p_nv12_center_pixel_non_black ... ok
+test capability::tests::capabilities_with_toggles_every_flag ... ok
+test external_texture::tests::cpu_planes_plane_count_table_drives_every_format ... ok
+test external_texture::tests::cpu_planes_rgba_zero_copy_from_vec ... ok
+test external_texture::tests::registered_texture_carries_lifetime ... ok
+test external_texture::tests::frame_desc_bytes_clone_is_zero_copy ... ok
+test lifecycle::tests::lifecycle_context_debug ... ok
+test external_texture::tests::legacy_view_converts_to_owned ... ok
+test external_texture::tests::raw_handle_null ... ok
+test registration::tests::hook_context_default_matrix_camera_input_xr ... ok
+test registration::tests::hook_context_default_matrix_core ... ok
+test registration::tests::hook_context_default_matrix_pipeline_bindings ... ok
+test registration::tests::hook_context_full_coverage ... ok
+test sync::tests::fence_handle_kinds ... ok
+test sync::tests::sync_error_display_and_variants ... ok
+test registration::tests::render_source_resource_key_selects_imported_payload ... ok
+test registration::tests::type_surface_smoke ... ok
+test types::tests::adapter_identity_vendor_device_fallback ... ok
+test types::tests::adapter_identity_matches_luid_uuid ... ok
+test types::tests::formats_and_colorspaces_are_copy ... ok
+test types::tests::frame_id_ord_and_default ... ok
+test external_texture::tests::cpu_planes_i420_three_planes ... ok
+test external_texture::tests::cpu_planes_nv12_two_planes ... ok
+test external_texture::tests::frame_desc_cpu_and_native ... ok
+test registration::tests::draw_hook_hrtb ... ok
+test external_texture::tests::frame_lifetime_expires_on_next_frame ... ok
+test registration::tests::render_source_borrow ... ok
+test sync::tests::sync_input_fence_arc ... ok
+test types::tests::raw_handle_null_and_eq ... ok
+test types::tests::rect_new ... ok
+test lifecycle::tests::render_lifecycle_defaults_are_noop ... ok
+test sync::tests::sync_input_default_and_debug ... ok
+test registration::tests::render_extension_contract_mock ... ok
+test types::tests::source_backends ... ok
+test types::tests::source_backend_has_wgpu ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_style-7f92b489f35f29d9.exe)
+
+running 38 tests
+test anim::tests::at_guards_non_finite_input_and_clamps_the_linear_curve ... ok
+test anim::tests::step_with_clamps_to_literal_tiers ... ok
+test apply::tests::match_decls_skips_non_matching_rules_and_keeps_the_matching_one ... ok
+test apply::tests::cached_styler_hits_the_cache_and_follows_class_changes ... ok
+test apply::tests::match_decls_upserts_repeated_keys_and_keeps_distinct_ones ... ok
+test ir::tests::specificity_counts_only_names_and_empty_rule_is_detected ... ok
+test ir::tests::selector_matches_covers_every_branch ... ok
+test tests::a_node_without_a_style_never_matches_a_named_selector ... ok
+test tests::a_dropped_style_does_not_stick_around ... ok
+test tests::apply_reaches_children ... ok
+test tests::apply_does_not_wake_an_unchanged_node ... ok
+test tests::apply_is_idempotent ... ok
+test tests::apply_writes_to_the_styled_layer ... ok
+test tests::changing_a_paint_only_value_does_not_force_relayout ... ok
+test anim::tests::progress_folds_invalid_duration_elapsed_and_normal_time ... ok
+test anim::tests::curve_is_the_single_source_of_control_points ... ok
+test tests::elements_with_different_styles_do_not_share_styles ... ok
+test tests::empty_names_means_any ... ok
+test ir::tests::from_rules_drops_empty_rules_and_sorts_by_specificity_then_order ... ok
+test tests::an_event_key_is_not_a_style_name ... ok
+test tests::applying_after_diff_sees_restyled_nodes ... ok
+test tests::empty_names_matches_nodes_that_do_have_names ... ok
+test ir::tests::merge_renumbers_other_rules_and_resorts ... ok
+test tests::changing_a_layout_value_forces_relayout ... ok
+test tests::empty_rules_do_not_block_later_rules ... ok
+test tests::more_specific_rule_wins ... ok
+test tests::multiple_names_require_all_of_them ... ok
+test tests::named_selector_matches_on_key ... ok
+test tests::a_state_class_that_disappears_takes_its_values_with_it ... ok
+test tests::local_still_overrides_the_stylesheet ... ok
+test tests::last_wins_when_specificity_ties ... ok
+test tests::specificity_counts_names_not_types ... ok
+test tests::specificity_beats_order ... ok
+test tests::rect_defaults_are_not_disturbed_by_styling ... ok
+test tests::style_and_key_are_independent_namespaces ... ok
+test tests::specificity_wins_even_when_it_comes_first ... ok
+test tests::tag_selector_matches_only_that_type ... ok
+test tests::when_both_match_the_more_specific_one_wins ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\anim_tests.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\anim_tests-f5cb25ba5a3156e6.exe)
+
+running 7 tests
+test apple_menu_curve_is_smooth_and_continuous ... ok
+test official_curve_shapes_match_their_source ... ok
+test tiers_clamp_and_zero_progress_emits_no_class ... ok
+test invalid_duration_and_negative_elapsed_converge ... ok
+test local_step_density_keeps_default_untouched ... ok
+test duration_constants_match_official_table ... ok
+test easing_closes_at_both_ends_and_total_duration ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_svg_anim-269fa5acb22e6baf.exe)
+
+running 59 tests
+test eval::tests::phase_duration_boundary_freezes_or_removes ... ok
+test eval::tests::mul_composes_affine_matrices ... ok
+test eval::tests::arc_length_at_uniform_nonuniform_and_degenerate ... ok
+test eval::tests::morph_handles_same_kind_empty_and_mismatched_shapes ... ok
+test eval::tests::directed_covers_all_four_modes ... ok
+test eval::tests::eased_discrete_spline_and_missing_spline ... ok
+test eval::tests::parse_hex_rgba_accepts_three_six_eight_digits ... ok
+test eval::tests::effective_timing_overrides_begin_end_and_wallclock ... ok
+test eval::tests::lerp_segment_covers_every_variant ... ok
+test eval::tests::phase_backwards_holds_first_value_during_delay ... ok
+test eval::tests::phase_before_begin_returns_none ... ok
+test eval::tests::phase_end_after_multiple_repeats_keeps_fraction ... ok
+test eval::tests::phase_at_zero_and_inside_first_iteration ... ok
+test eval::tests::phase_min_holds_terminal_value_until_elapsed ... ok
+test eval::tests::phase_repeat_count_and_indefinite_wrap ... ok
+test eval::tests::sample_color_interpolation_by_discrete_and_accumulate ... ok
+test eval::tests::sample_f32_accumulate_and_backwards ... ok
+test eval::tests::phase_max_caps_at_actual_progress ... ok
+test eval::tests::phase_end_remove_returns_none ... ok
+test eval::tests::phase_with_indefinite_duration_has_no_static_sample ... ok
+test eval::tests::resample_empty_single_and_multi_point ... ok
+test eval::tests::sample_motion_angle_empty_path_and_before_begin ... ok
+test eval::tests::sample_motion_linear_paced_and_key_points ... ok
+test eval::tests::sample_path_rejects_by_and_empty_and_interpolates_same_kind ... ok
+test eval::tests::sample_segments_covers_all_variants ... ok
+test smil::tests::parse_animation_rejects_unknown_and_incomplete_elements ... ok
+test smil::tests::parse_animation_builds_every_variant ... ok
+test smil::tests::attr_requires_exact_name ... ok
+test smil::tests::next_tag_respects_boundaries_and_quotes ... ok
+test eval::tests::phase_end_before_begin_clamps_to_zero ... ok
+test eval::tests::phase_repeat_duration_and_bounded ... ok
+test eval::tests::sample_f32_linear_by_discrete_and_empty ... ok
+test smil::tests::parse_color_values_from_to_and_invalid ... ok
+test smil::tests::parse_f32_list_and_splines_filter_bad_tokens ... ok
+test smil::tests::parse_f32_values_covers_values_from_to_by_and_to_only ... ok
+test eval::tests::phase_end_freezes_at_actual_progress ... ok
+test smil::tests::parse_color_values_named_hex_rgb_and_rgba ... ok
+test smil::tests::parse_time_rejects_invalid_values ... ok
+test smil::tests::parse_timing_defaults_for_missing_optional_attributes ... ok
+test smil::tests::parse_time_handles_units_and_clock_values ... ok
+test smil::tests::parse_path_values_covers_values_from_to_and_to_only ... ok
+test eval::tests::phase_repeat_zero_never_applies ... ok
+test smil::tests::parse_timing_repeat_combinations ... ok
+test tests::duration_adds_positive_offset_begin_to_single_run ... ok
+test eval::tests::sample_f32x3_interpolation_by_and_discrete ... ok
+test tests::duration_ignores_negative_and_non_offset_begins ... ok
+test tests::duration_of_empty_svg_is_at_least_one ... ok
+test smil::tests::attr_reads_double_single_and_unquoted_values ... ok
+test types::tests::timing_default_is_remove_and_unbounded ... ok
+test types::tests::error_display_strings_are_stable ... ok
+test eval::tests::segment_at_equal_split_and_key_times ... ok
+test smil::tests::parse_begin_malformed_syncbase_falls_back_to_offset ... ok
+test smil::tests::parse_begin_covers_offset_event_syncbase_wallclock_and_key ... ok
+test smil::tests::parse_f32x3_values_expands_component_counts ... ok
+test smil::tests::parse_hex_rgba_accepts_three_six_eight_digits ... ok
+test smil::tests::parse_timing_reads_full_attribute_set ... ok
+test types::tests::animation_timing_returns_the_shared_timing_for_every_variant ... ok
+test smil::tests::parse_timing_rejects_missing_or_zero_duration ... ok
+test tests::duration_uses_repeat_strategy ... ok
+
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\engine.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\engine-55b0c3c00e15f09a.exe)
+
+running 47 tests
+test animate_color_element_is_supported ... ok
+test animate_motion_auto_rotate_and_paced ... ok
+test auto_reverse_adds_180_degrees ... ok
+test access_key_event_triggers ... ok
+test capability_alternate_reverses_every_other_iteration ... ok
+test clock_value_formats_parse ... ok
+test additive_transform_stacks_translations ... ok
+test capability_backwards_applies_first_value_during_delay ... ok
+test event_begin_fires_only_after_trigger ... ok
+test fill_remove_returns_to_base_after_end ... ok
+test color_morphs_through_keyframes ... ok
+test fixed_angle_rotation_applies ... ok
+test geometry_attribute_animates ... ok
+test min_holds_active_until_min_elapsed ... ok
+test motion_origin_offsets_path ... ok
+test key_times_remap_progress ... ok
+test max_caps_active_duration ... ok
+test opacity_animates_linear_and_freezes ... ok
+test negative_begin_starts_mid_animation ... ok
+test paced_color_interpolates_uniformly ... ok
+test paced_values_use_value_distance ... ok
+test accumulate_sum_keeps_growing_across_repeats ... ok
+test additive_sum_stacks_on_base ... ok
+test begin_element_triggers_indefinite_animation ... ok
+test end_attribute_stops_animation_early ... ok
+test key_points_remap_motion_progress ... ok
+test named_and_rgb_colors_parse ... ok
+test parses_smil_animation_elements ... ok
+test path_morph_interpolates_vertices ... ok
+test indefinite_repeat_wraps_instead_of_stopping ... ok
+test by_on_fill_uses_base ... ok
+test mpath_child_element_resolves_path ... ok
+test discrete_calc_mode_holds_each_value ... ok
+test repeat_dur_duration_stops_at_total ... ok
+test repeat_count_and_dur_take_earliest ... ok
+test repeat_zero_never_animates_even_with_freeze ... ok
+test restart_never_ignores_second_trigger ... ok
+test set_transform_applies_discrete_matrix ... ok
+test set_element_applies_only_during_its_window ... ok
+test stroke_color_animates ... ok
+test spline_calc_mode_uses_key_splines ... ok
+test skew_x_transform_applies_tan ... ok
+test syncbase_id_is_respected ... ok
+test tick_advances_time_monotonically ... ok
+test transform_and_motion_accumulate ... ok
+test values_list_is_parsed ... ok
+test wallclock_begin_uses_injected_clock ... ok
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_uia-4d2ea768b9eb1e31.exe)
+
+running 34 tests
+test bridge::tests::focus_only_moves_focus ... ok
+test bridge::tests::toggle_latches_then_releases ... ok
+test model::tests::snapshot_finds_by_key ... ok
+test provider::tests::elements_without_the_pattern_refuse_it ... ok
+test model::tests::toggle_state_values_match_uia ... ok
+test provider::tests::fragment_navigation_walks_the_tree ... ok
+test bridge::tests::a_missing_element_is_dropped ... ok
+test provider::tests::get_focus_reports_the_focused_element ... ok
+test provider::tests::hit_testing_prefers_the_deepest_element ... ok
+test provider::tests::the_fragment_root_has_no_parent ... ok
+test provider::tests::the_fragment_root_is_available ... ok
+test rules::tests::a_plain_node_is_not_exposed ... ok
+test rules::tests::accessible_name_comes_from_the_label_child ... ok
+test rules::tests::exposed_elements_hang_off_their_parent ... ok
+test rules::tests::role_comes_from_class_names ... ok
+test rules::tests::the_switch_and_radio_families_get_their_roles ... ok
+test rules::tests::toggle_reads_the_elements_own_classes ... ok
+test provider::tests::runtime_id_is_stable_across_snapshots ... ok
+test provider::tests::set_focus_queues_a_focus_action ... ok
+test bridge::tests::a_second_action_waits_for_the_release ... ok
+test bridge::tests::disabled_elements_are_not_activated ... ok
+test provider::tests::an_element_that_left_the_tree_reports_failure ... ok
+test provider::tests::bounding_rectangle_comes_from_the_snapshot ... ok
+test provider::tests::properties_answer_from_the_snapshot ... ok
+test provider::tests::provider_reads_the_latest_snapshot_not_the_one_it_was_born_with ... ok
+test provider::tests::toggle_pattern_reports_state_and_queues_an_action ... ok
+test provider::tests::unknown_properties_are_reported_as_not_implemented ... ok
+test tests::publish_then_read ... ok
+test tests::actions_are_taken_once ... ok
+test subclass::tests::a_native_checkbox_gives_its_toggle_pattern_to_a_uia_client ... ok
+test subclass::tests::a_uia_client_can_read_our_tree_from_the_window_handle ... ok
+test subclass::tests::other_messages_forward_to_the_original_procedure ... ok
+test subclass::tests::uninstall_stops_answering_wm_getobject ... ok
+test subclass::tests::wm_getobject_hands_out_the_root_provider ... ok
+
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.53s
+
+     Running tests\uia_end_to_end.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\uia_end_to_end-b63777b85a8726ff.exe)
+
+running 2 tests
+test a_toggle_from_a_uia_client_reaches_the_app_as_a_click ... ok
+test a_toggle_on_a_disabled_checkbox_never_reaches_the_app ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_vulkan-72adba3aab47011e.exe)
+
+running 21 tests
+test backend_contract::vulkan_backend_satisfies_window_set_contract ... ok
+test backend_contract::ext_context_tests::nt_handle_import_reports_external_memory_requirement ... ok
+test backend_contract::ext_context_tests::cpu_texture_registration_stores_pending_and_unregisters ... ok
+test backend_contract::ext_context_tests::cpu_texture_replacement_returns_replaced_registration ... ok
+test renderer::nv12_tests::nv12_plane_aspect_maps_y_and_uv_to_distinct_planes ... ok
+test backend_contract::ext_context_tests::hook_registration_and_window_scoping ... ok
+test renderer::nv12_tests::nv12_format_selects_nv12_family_rgba_formats_stay_original ... ok
+test renderer::nv12_tests::nv12_upload_plan_honors_padded_row_pitches ... ok
+test renderer::nv12_tests::nv12_image_and_plane_view_formats_are_core_and_consistent ... ok
+test backend_contract::shared_device_handle_is_send_and_sync ... ok
+test renderer::nv12_tests::choose_pipeline_covers_all_fixed_and_ps_variant_slots ... ok
+test renderer::nv12_tests::choose_pipeline_routes_same_blend_to_family_specific_pipeline ... ok
+test backend_contract::ext_context_tests::vk_image_metadata_registration_stores_handles ... ok
+test renderer::nv12_tests::nv12_upload_plan_rejects_invalid_geometry ... ok
+test renderer::nv12_tests::nv12_upload_plan_uses_full_luma_and_half_chroma_extent ... ok
+test renderer::tests::bezel_is_not_clamped_by_the_corner_radius ... ok
+test renderer::tests::refraction_mask_is_a_one_pixel_band ... ok
+test renderer::tests::dispersion_offsets_red_and_blue_in_opposite_directions ... ok
+test renderer::tests::displacement_is_the_bounded_wedge_form ... ok
+test renderer::tests::fs_refraction_entry_exists ... ok
+test renderer::tests::fs_backdrop_blur_exists_and_samples_the_backdrop ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\ext_contract_stubs.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\ext_contract_stubs-55fe5ebc59fb76dd.exe)
+
+running 5 tests
+test cross_backend_texture_import ... ignored, requires Vulkan ICD
+test device_lost_recovery ... ignored, requires Vulkan ICD; VK_ERROR_DEVICE_LOST scenario
+test register_external_texture_vk_image ... ignored, requires Linux/Windows Vulkan ICD
+test render_hook_vk_command_buffer ... ignored, requires Vulkan ICD
+test vk_image_zero_copy_import ... ignored, requires Vulkan ICD + external memory
+
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_window-dff421e4aee07422.exe)
+
+running 25 tests
+test spec::tests::resolve_edge_values_are_not_clamped_or_dropped ... ok
+test spec::tests::resolve_named_layers_profile_over_window_section ... ok
+test tests::close_cascades_to_owned_windows ... ok
+test tests::close_command_closes_only_its_window ... ok
+test spec::tests::resolve_main_takes_every_field_from_the_window_section ... ok
+test spec::tests::resolve_ignores_owner_because_it_is_a_runtime_relationship ... ok
+test spec::tests::window_key_as_u64_returns_the_raw_value ... ok
+test spec::tests::resolve_default_spec_matches_main_window_options ... ok
+test spec::tests::resolve_spec_fields_override_profile_and_config ... ok
+test tests::closing_one_window_keeps_siblings ... ok
+test spec::tests::resolve_unknown_name_keeps_main_defaults_and_the_name ... ok
+test spec::tests::window_key_unspecified_is_u64_max_and_never_auto_allocated ... ok
+test tests::commands_are_queued_and_drained ... ok
+test tests::exit_command_is_reported_not_executed_inline ... ok
+test tests::handle_becomes_invalid_after_close ... ok
+test tests::owner_chain_closes_recursively ... ok
+test tests::keys_are_never_reused ... ok
+test tests::main_spec_uses_window_section_only ... ok
+test tests::set_theme_all_reaches_every_window ... ok
+test waker_tests::app_waker_is_send_sync_clone ... ok
+test waker_tests::clones_share_the_same_queue ... ok
+test waker_tests::post_drains_in_fifo_order_and_counts_wakes ... ok
+test waker_tests::post_after_close_is_silently_dropped ... ok
+test tests::teardown_runs_exactly_once_per_window ... ok
+test tests::window_spec_layers_over_config ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_winit-44b894dac225ac44.exe)
+
+running 36 tests
+test renderer::tests::d3d11_alpha_factor_pins_color_to_alpha_duals ... ok
+test renderer::tests::d3d11_factor_maps_all_ten_coeffs_to_literal_blends ... ok
+test renderer::tests::damage_scissor_oversized_rect_is_not_clamped ... ok
+test renderer::tests::damage_scissor_pins_fractional_dip ... ok
+test renderer::tests::content_translate_reflects_neg_origin_plus_offset ... ok
+test renderer::tests::d3d11_alpha_factor_maps_all_ten_coeffs_to_literal_blends ... ok
+test renderer::tests::content_translate_pins_exact_offsets ... ok
+test renderer::tests::damage_scissor_clamps_negative_left_top_but_keeps_extent ... ok
+test renderer::tests::damage_scissor_degenerate_rect_falls_back_to_full ... ok
+test renderer::tests::damage_scissor_pins_integer_rect ... ok
+test renderer::tests::damage_scissor_full_is_whole_target ... ok
+test renderer::tests::damage_scissor_fully_negative_rect_falls_back_to_full ... ok
+test renderer::tests::hook_ctx_is_downcastable ... ok
+test shader::tests::a_non_dxbc_blob_is_rejected ... ok
+test shader::tests::both_bytecode_blobs_are_dxbc ... ok
+test renderer::tests::mode_by_index_pins_known_entries ... ok
+test shader::tests::the_vertex_bytecode_carries_an_input_signature ... ok
+test renderer::tests::mode_by_index_one_past_last_panics - should panic ... ok
+test shader::tests::the_shader_signature_matches_our_vertex_layout ... ok
+test renderer::tests::mode_by_index_absurd_index_panics - should panic ... ok
+test surface::tests::the_failures_stay_distinguishable ... ok
+test shader::tests::every_signature_name_is_fully_read ... ok
+test shader::tests::shader_semantic_index_ranges_do_not_overlap ... ok
+test surface::tests::dcomp_is_off_unless_the_env_var_says_otherwise ... ok
+test surface::tests::the_backbuffer_format_matches_the_swapchain_default ... ok
+test renderer::tests::mode_by_index_is_identity_for_all_valid_indices ... ok
+test shader::tests::the_kind_values_land_in_disjoint_shader_branches ... ok
+test surface::tests::the_step_is_always_reported ... ok
+test tests::clear_color_is_idempotent_for_an_already_transparent_surface ... ok
+test tests::opaque_window_keeps_the_theme_surface_verbatim ... ok
+test shader::tests::the_vertex_layout_fits_inside_one_vertex ... ok
+test tests::transparent_window_clears_with_zero_alpha ... ok
+test texture::tests::update_unregistered_name_returns_false ... ok
+test texture::tests::register_and_query ... ok
+test texture::tests::update_insufficient_pixels_returns_false ... ok
+test texture::tests::insufficient_pixels_must_error_not_build_junk_texture ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.75s
+
+     Running tests\backend_parity.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\backend_parity-ddefb1dc5a6029b8.exe)
+
+running 2 tests
+test the_known_divergence_list_is_not_stale ... ok
+test every_blend_mode_looks_the_same_on_both_backends ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.48s
+
+     Running tests\command_validation.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\command_validation-2cae8584c48ed32a.exe)
+
+running 11 tests
+     Running tests\d3d11_draw.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\d3d11_draw-48d454ca75416a60.exe)
+test a_full_glass_page_produce_no_debug_errors ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test blur_and_shadow_offscreen_chain_produce_no_debug_errors ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test composite_uses_the_commands_own_blend_mode ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test plain_quads_produce_no_debug_errors ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test refraction_produce_no_debug_errors ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test separable_blend_dst_copy_produce_no_debug_errors ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test stress_a_deep_filter_chain_ping_pongs_cleanly ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test stress_alternating_pages_keep_the_rt_pair_honest ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test stress_filtered_ps_variant_blends_stay_counted ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test stress_many_filtered_commands_stay_clean ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test the_gate_detects_an_illegal_copy_resource ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?
+test result: ok. 0 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 34 tests
+test clear_color_is_premultiplied ... ok
+test composite_blends_over_the_destination ... ok
+test adjacent_runs_with_different_blends_all_apply_in_order ... ok
+test clear_blend_zeroes_the_target ... ok
+test drop_shadow_alpha_is_blurred_too ... ok
+test blur_produces_a_transition_band_on_gpu ... ok
+test drop_shadow_is_actually_offset ... ok
+test composite_lands_only_on_the_offscreen_bounds ... ok
+test bare_d3d11_draws_a_full_screen_triangle ... ok
+test custom_render_source_hook_draws_into_bounds ... ok
+test every_blend_mode_has_an_implementation_path ... ok
+test blur_passes_do_not_accumulate_brightness ... ok
+test drop_shadow_tints_offsets_and_keeps_the_original_on_top ... ok
+test dst_sampling_flips_the_y_axis ... ok
+test in_frame_scissor_only_affects_damage ... ok
+test horizontal_blur_leaves_vertical_edges_hard ... ok
+test a_longer_filter_chain_blurs_more_than_a_single_blur ... ok
+test modulate_alpha_uses_the_alpha_analogue_not_the_color_factor ... ok
+test modulate_blend_is_applied_on_gpu ... ok
+test image_corner_radius_cuts_the_corners ... ok
+test offscreen_pass_reports_zero_unimplemented_filters ... ok
+test partial_damage_survives_an_offscreen_pass ... ok
+test per_run_ps_switching_uses_the_updated_destination ... ok
+test rectangle_reaches_pixels ... ok
+test path_geometry_is_rendered ... ok
+test ps_composite_runs_use_src_not_src_over_for_translucent_draws ... ok
+test offscreen_result_is_ordered_above_lower_primitives ... ok
+test plus_blend_is_applied_on_gpu ... ok
+test translucent_quad_composites_in_premultiplied_space ... ok
+test square_corner_image_edges_are_not_darkened ... ok
+test ext_frame_image_reaches_pixels_cross_contract ... ok
+test unregistered_custom_source_is_skipped_and_counted ... ok
+test src_and_dst_blends_are_distinct ... ok
+test separable_and_nonseparable_blends_are_applied_on_gpu ... ok
+
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.85s
+
+     Running tests\debug_layer.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\debug_layer-e93068d2d752f69b.exe)
+
+running 1 test
+test debug_layer_explains_dynamic_resource_rejection ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running tests\ext_contract_stubs.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\ext_contract_stubs-7b25fedf79d4ca9d.exe)
+
+running 5 tests
+test cross_backend_texture_import ... ignored, requires Windows + D3D11 GPU
+test device_lost_recovery ... ignored, requires Windows + D3D11 GPU; device removal scenario
+test external_texture_cpu_fallback ... ignored, requires Windows + D3D11 GPU
+test register_external_texture_nt_handle ... ignored, requires Windows + D3D11 GPU
+test render_hook_d3d11_context ... ignored, requires Windows + D3D11 GPU
+
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\minimal_pipeline.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\minimal_pipeline-ef6f3d843d5b8533.exe)
+
+running 1 test
+test minimal_pipeline_fills_the_viewport ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+
+     Running tests\per_adapter.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\per_adapter-0b23f0cbe22bded9.exe)
+
+running 1 test
+test per_adapter_probe_viewport ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests\probe_basic.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\probe_basic-ade865c43fc04134.exe)
+
+running 2 tests
+test per_adapter_probe_d3d11_baseline_capability ... ok
+test probe_d3d11_baseline_on_this_machine ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests\update_probe.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\update_probe-466c6c1faee049c2.exe)
+
+running 2 tests
+test update_subresource_single_probe ... ignored, 鏈祴璇曟寜璁捐浼氬湪鏌愪簺妗ｄ綅涓婂穿杩涚▼锛堣妯″潡鏂囨。锛夆€斺€?缁撹宸茶褰曞湪鏂囦欢閲岋紝榛樿娴嬭瘯涓嶈琚畠甯︾潃涓€璧锋寕鎺?test update_subresource_sweep_sizes ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.84s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_winit_d3d12-816183d3d3f46def.exe)
+
+running 50 tests
+test renderer::tests::blend_desc_for_supported_modes_returns_desc_with_literal_factors ... ok
+test renderer::tests::blend_desc_for_unsupported_modes_returns_none ... ok
+test renderer::tests::d3d12_alpha_factor_maps_color_coeffs_to_alpha_duals ... ok
+test renderer::tests::d3d12_factor_maps_every_coeff_to_its_color_blend ... ok
+test renderer::tests::damage_scissor_oversized_rect_keeps_pixel_endpoints ... ok
+test renderer::tests::damage_scissor_rect_clamps_negative_origin_to_zero ... ok
+test renderer::tests::command_blend_mode_returns_none_for_clip_commands ... ok
+test renderer::tests::core_rect_to_ext_preserves_all_four_fields ... ok
+test renderer::tests::damage_scissor_degenerate_rect_falls_back_to_full ... ok
+test renderer::tests::damage_scissor_full_covers_entire_target ... ok
+test renderer::tests::hook_ctx_is_downcastable ... ok
+test renderer::tests::mode_by_index_order_and_bounds ... ok
+test renderer::tests::nv12_footprint_plan_maps_both_subresources ... ok
+test renderer::tests::render_target_texture_must_allow_render_target ... ok
+test renderer::tests::nv12_ps_dispatch_is_exact ... ok
+test renderer::tests::pipeline_state_node_mask_is_zero_for_single_gpu ... ok
+test renderer::tests::buffer_layout_must_be_row_major_not_unknown ... ok
+test renderer::tests::damage_clear_rects_full_returns_none_twice ... ok
+test renderer::tests::damage_clear_rects_rect_returns_matching_rects ... ok
+test renderer::tests::damage_scissor_rect_floors_origin_and_ceils_end ... ok
+test renderer::tests::resolve_destination_must_be_resolve_dest_not_render_target ... ok
+test renderer::tests::nv12_layout_computes_luma_and_chroma_planes ... ok
+test renderer::tests::command_blend_mode_reads_blend_from_every_draw_variant ... ok
+test renderer::tests::nv12_footprint_plan_validates_pitches ... ok
+test renderer::tests::dst_copy_must_be_a_single_sample_render_target ... ok
+test renderer::tests::nv12_layout_rejects_odd_or_zero_dimensions ... ok
+test renderer::tests::upload_end_offset_is_monotonic_in_head ... ok
+test renderer::tests::upload_end_offset_rejects_absurd_head ... ok
+test shader::tests::input_element_layout_matches_table ... ok
+test renderer::tests::upload_span_length_is_conserved ... ok
+test renderer::tests::upload_start_offset_is_aligned ... ok
+test shader::tests::kind_values_land_in_disjoint_shader_branches ... ok
+test shader::tests::layout_fits_inside_one_vertex ... ok
+test shader::tests::vertex_field_offsets_match_the_layout ... ok
+test shader::tests::vertex_has_no_padding_between_fields ... ok
+test shader::tests::semantic_index_ranges_do_not_overlap ... ok
+test shader::tests::semantic_name_pointer_lies_in_own_memory ... ok
+test swapchain::tests::grown_capacity_zero_and_small_values ... ok
+test swapchain::tests::msaa_target_builds_and_reports_sample_count ... ignored, 闇€瑕佺湡 GPU 涓?DComp銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test swapchain::tests::rtv_heap_is_sized_by_buffer_count ... ok
+test swapchain::tests::msaa_sample_count_is_four ... ok
+test shader::tests::blend_mode_index_maps_to_same_variant_in_both_tables ... ok
+test renderer::tests::upload_end_offset_is_exact_on_realistic_inputs ... ok
+test renderer::tests::upload_end_offset_accounts_for_256_byte_alignment ... ok
+test shader::tests::position_does_not_use_the_reserved_position_semantic ... ok
+test swapchain::tests::grown_capacity_applies_quarter_headroom_then_eight_alignment ... ok
+test swapchain::tests::grown_capacity_without_headroom_only_rounds_to_eight ... ok
+test shader::tests::all_nv12_bytecode_blobs_are_dxbc ... ok
+test shader::tests::nv12_variants_align_with_rgba_for_first_fifteen ... ok
+test shader::tests::all_bytecode_blobs_are_dxbc ... ok
+
+test result: ok. 49 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.00s
+
+     Running tests\command_validation.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\command_validation-8a0ca79ffae14061.exe)
+
+running 16 tests
+test a_decorated_glass_still_runs_the_refraction_pass ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test a_full_glass_page_records_no_illegal_commands ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test blur_and_shadow_offscreen_chain_records_no_illegal_commands ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test composite_uses_the_commands_own_blend_mode ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test plain_quads_record_no_illegal_commands ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test refraction_copy_path_records_no_illegal_commands ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test refraction_resolve_path_records_no_illegal_commands ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test refraction_skips_instead_of_freezing_when_the_source_is_larger ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test refraction_skips_instead_of_freezing_when_the_source_is_smaller ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test separable_blend_dst_copy_records_no_illegal_commands ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test stress_a_deep_filter_chain_records_no_illegal_commands ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test stress_alternating_pages_keep_resources_honest ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test stress_filtered_ps_variant_blends_stay_counted ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test stress_many_filtered_commands_record_no_illegal_commands ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test the_gate_detects_an_illegal_resolve ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?test the_info_queue_is_a_process_wide_singleton ... ignored, 瑕佺湡 GPU + 璋冭瘯灞傘€傝窇娉曡鏂囦欢澶?
+test result: ok. 0 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\d3d12_draw.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\d3d12_draw-e8a1a633354c4d33.exe)
+
+running 21 tests
+test clear_color_is_premultiplied_d3d12 ... ok
+test custom_render_source_hook_draws_into_bounds_on_d3d12 ... ok
+test drop_shadow_works_on_d3d12 ... ok
+test refraction_dispersion_changes_the_sample_positions_on_d3d12 ... ignored, 闇€瑕佺湡 GPU锛堝悓涓婏級
+test refraction_resamples_the_backdrop_on_d3d12 ... ignored, 闇€瑕佺湡 GPU锛堟湰濂椾欢鍏朵綑 16 鏉″悓鏍锋爣 ignore锛涘師鍥犺妯″潡鏂囨。锛?test horizontal_blur_leaves_vertical_edges_hard_on_d3d12 ... ok
+test blur_produces_a_transition_band_on_d3d12 ... ok
+test composite_blends_over_the_destination_on_d3d12 ... ok
+test translucent_quad_composites_in_premultiplied_space_d3d12 ... ok
+test zero_dispersion_samples_red_and_blue_at_the_same_place ... ignored, 闇€瑕佺湡 GPU锛堝悓涓婏級
+test composite_lands_only_on_the_bounds_on_d3d12 ... ok
+test offscreen_result_is_ordered_above_lower_primitives_on_d3d12 ... ok
+test unregistered_custom_source_is_skipped_and_counted_on_d3d12 ... ok
+test the_second_frame_is_identical_to_the_first_when_a_filter_is_used ... ok
+test offscreen_pass_reports_zero_unimplemented_on_d3d12 ... ok
+test d3d12_quad_reaches_pixels ... ok
+test separable_blends_are_applied_on_d3d12 ... ok
+test per_run_dst_refresh_on_d3d12 ... ok
+test blend_modes_switch_pso_on_d3d12 ... ok
+test a_reused_offscreen_pair_is_cleared_before_the_content_pass ... ok
+test a_longer_chain_blurs_more_on_d3d12 ... ok
+
+test result: ok. 18 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 4.46s
+
+     Running tests\debug_probe.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\debug_probe-81409748bac3b5b3.exe)
+
+running 1 test
+test debug_layer_attached_and_has_messages ... ignored, 璇婃柇鐢細瑕佺湡璁惧 + 璋冭瘯灞傘€傝窇娉曡鏂囦欢鏈熬
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\device_lost_gate.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\device_lost_gate-bee9b7fb574e3015.exe)
+
+running 6 tests
+test recovery_is_rate_limited_to_one_attempt_per_second ... ok
+test resize_failure_skips_draw ... ok
+test dead_device_never_draws_but_is_still_eligible_for_recovery ... ok
+test truth_table_is_complete ... ok
+test never_draws_when_device_is_dead ... ok
+test draws_normally_when_size_unchanged_or_resize_succeeded ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests\ext_contract_stubs.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\ext_contract_stubs-60d09c74c333efa2.exe)
+
+running 7 tests
+test cpu_fallback_throughput_baseline ... ignored, requires Windows + D3D12 GPU; throughput baseline
+test cross_backend_texture_import ... ignored, requires Windows + D3D12 GPU
+test device_lost_recovery ... ignored, requires Windows + D3D12 GPU; device removal scenario
+test hook_panic_isolation_runtime ... ignored, requires Windows + D3D12 GPU; runtime hook panic isolation in render path
+test multi_window_hook_isolation ... ignored, requires Windows + D3D12 GPU
+test multi_window_hook_registration ... ignored, requires Windows + D3D12 GPU + multi-window host
+test register_external_texture_nt_handle ... ignored, requires Windows + D3D12 GPU
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\glyph_draw.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\glyph_draw-ee4b7f1eb4356e21.exe)
+
+running 3 tests
+test cjk_eviction_uploads_atlas_bytes_bit_for_bit ... ignored, 闇€瑕佺湡 GPU銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test glyphs_on_gpu_match_cpu_reference_image ... ignored, 闇€瑕佺湡 GPU銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test glyph_quads_are_countable_in_the_vertex_stream ... ok
+
+test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.59s
+
+     Running tests\minimal.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\minimal-b2b8b02ae69a7d36.exe)
+
+running 2 tests
+test d3d12_minimal_resources_build ... ignored, **宸查€氳繃**锛?/4 閫傞厤鍣級銆備繚鐣?--ignore 鏄洜涓哄畠鐜板湪鍙槸涓洖褰掑摠鍏碉紝涓嶆槸闃诲椤?test adapter_and_device_health ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 6.08s
+
+     Running tests\nv12_probe.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\nv12_probe-273baa2806cf797f.exe)
+
+running 2 tests
+test nv12_texture_and_implicit_srv_probe ... ignored, requires Windows + D3D12 GPU; NV12 SRV capability probe
+test rgba_only_control_probe ... ignored, requires Windows + D3D12 GPU; environment control probe
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\pso_bisect.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\pso_bisect-21f55ff8e45b3d19.exe)
+
+running 1 test
+test d3d12_pso_descriptor_bisect_by_field ... ignored, 璇婃柇鐢細浜屽垎 PSO 鎻忚堪绗︺€傜粨璁哄凡璁板綍鍦?src/lib.rs 鈥斺€?鏈満鏈€灏?PSO 涔熷け璐?
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\raw_abi.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\raw_abi-6ff4e0ef537ce734.exe)
+
+running 1 test
+test bare_signature_agrees_with_binding_layer ... ignored, **宸查€氳繃**銆傛湰娴嬭瘯璁板綍鐨勬槸銆屽凡鎺掗櫎 windows-rs ABI 缂洪櫡銆嶈繖涓粨璁?鈥斺€?鑰岀湡姝ｇ殑鏍瑰洜锛堢紦鍐?Layout 鍐欐垚 UNKNOWN锛変袱鏉¤矾寰勭姱鐨勬槸鍚屼竴涓敊锛屾墍浠ュ綋鏃跺畠鎺掗櫎涓嶄簡鎻忚堪绗﹀亣璁?
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\swapchain_draw.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\swapchain_draw-32a446d3af5ce936.exe)
+
+running 10 tests
+test both_back_buffers_are_drawable ... ignored, 闇€瑕佺湡 GPU 涓?DComp銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test old_swapchain_must_survive_until_host_rebinds ... ignored, 闇€瑕?GPU 涓?DComp 鐜板満锛涙湰鏈鸿捣涓嶆潵锛?-ignored --nocapture 璺戯級
+test probe2_resize_buffers_matrix ... ignored, 璇婃柇鐢ㄣ€傛墜鍔ㄨ窇锛?-ignored --nocapture
+test probe_resize_buffers_which_step_blocks ... ignored, 璇婃柇鐢ㄣ€傛墜鍔ㄨ窇锛?-ignored --nocapture
+test rebuilds_with_headroom_when_capacity_insufficient ... ignored, 闇€瑕佺湡 GPU 涓?DComp銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test resize_buffers_fails_after_draw_and_rebuilds ... ignored, 闇€瑕佺湡 GPU 涓?DComp銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test resize_still_draws ... ignored, 闇€瑕佺湡 GPU 涓?DComp銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test swapchain_presents_real_pixels ... ignored, 闇€瑕佺湡 GPU 涓?DComp銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test window_resize_does_not_rebuild_swapchain ... ignored, 闇€瑕佺湡 GPU 涓?DComp銆傛墜鍔ㄨ窇锛?-ignored --nocapture
+test zero_sized_resize_is_ignored_not_an_error ... ok
+
+test result: ok. 1 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 6.69s
+
+     Running tests\sweep.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\sweep-7df61487c3d019ff.exe)
+
+running 2 tests
+test d3d12_resource_creation_field_sweep ... ignored, 璇婃柇鐢細鏈満 D3D12 鐨勭湡瀹炶竟鐣屻€傜湅瀹岀粨鏋滃悗鍐冲畾鏄惁鍘绘帀 --ignored
+test placeholder_keeps_file_compiled ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests\transparent_clear_gate.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\transparent_clear_gate-533b8520849ea130.exe)
+
+running 4 tests
+test clear_color_is_idempotent_for_an_already_transparent_surface ... ok
+test opaque_window_keeps_the_theme_surface_verbatim ... ok
+test transparent_mode_forces_zero_not_a_kept_partial_alpha ... ok
+test transparent_window_clears_with_zero_alpha ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zephyra_winit_input-b9eb1027d0c9808e.exe)
+
+running 44 tests
+test pointer::tests::touch_pressure_and_contact_round_trip_through_translation ... ok
+test tests::arrow_keys_semantic_and_name_agree ... ok
+test tests::ctrl_alt_super_press_inserts_no_char ... ok
+test tests::dead_and_unknown_keys_do_not_panic ... ok
+test pointer::tests::mouse_events_carry_the_mouse_source_and_id_zero ... ok
+test tests::char_key_semantic_is_other_name_is_char ... ok
+test tests::auto_repeat_flag_passes_through ... ok
+test tests::edges_always_precede_chars ... ok
+test tests::empty_string_inserts_no_char ... ok
+test tests::edit_key_count_matches_name_table ... ok
+test tests::every_core_semantic_key_has_winit_source ... ok
+test tests::function_key_produces_only_edge ... ok
+test tests::ime_commit_enters_document ... ok
+test tests::inject_edit_key_inserts_no_text ... ok
+test tests::inject_edit_key_semantic_correct ... ok
+test tests::ime_preedit_carries_byte_cursor_pair ... ok
+test tests::inject_control_char_inserts_no_text ... ok
+test tests::inject_single_char_inserts_text ... ok
+test tests::inject_unknown_function_key_keeps_identity ... ok
+test tests::inject_wide_char_inserts_text ... ok
+test tests::injected_text_events_are_pure_characters ... ok
+test pointer::tests::touch_phases_map_to_the_core_vocabulary ... ok
+test tests::composition_full_sequence_order ... ok
+test tests::edit_keys_map_to_semantic_keys ... ok
+test tests::empty_preedit_is_not_swallowed ... ok
+test tests::ime_enabled_carries_host_caret ... ok
+test tests::inject_multi_char_name_inserts_no_text ... ok
+test tests::control_chars_skip_char_channel ... ok
+test tests::ime_disabled_cancels_not_commits ... ok
+test tests::modifier_snapshot_in_every_edge ... ok
+test tests::modifiers_reported_one_by_one ... ok
+test tests::inject_has_no_modifiers ... ok
+test tests::no_modifiers_by_default ... ok
+test tests::no_text_means_no_char ... ok
+test tests::modifier_state_overwrites_not_accumulates ... ok
+test pointer::tests::the_clock_is_monotonic_and_never_goes_backwards ... ok
+test tests::shift_does_not_block_char ... ok
+test tests::space_maps_to_a_semantic_key_with_a_stable_name ... ok
+test tests::multi_char_string_dropped_not_truncated ... ok
+test tests::release_inserts_no_char ... ok
+test tests::release_produces_only_edge ... ok
+test tests::non_edit_keys_fall_into_other_keeping_name ... ok
+test tests::wide_chars_and_emoji_pass ... ok
+test tests::normal_press_inserts_one_char ... ok
+
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zstyle_compile-c94ae76dcf9e3a13.exe)
+
+running 73 tests
+test errors::tests::edit_distance_of_identical_strings_is_zero ... ok
+test check::tests::duplicate_declarations_compares_key_identity_not_names ... ok
+test errors::tests::edit_distance_counts_swaps_as_two ... ok
+test check::tests::has_errors_counts_only_error_level_diagnostics ... ok
+test errors::tests::edit_distance_orders_candidates_correctly ... ok
+test fmt_tests::already_formatted_stays_byte_identical ... ok
+test check::tests::check_text_reports_clean_text_errors_and_warnings ... ok
+test fmt_tests::line_comments_are_not_comments ... ok
+test fmt_tests::is_formatted_flags_unformatted_input ... ok
+test fmt_tests::blank_lines_are_collapsed_but_not_inserted ... ok
+test check::tests::check_text_sorts_diagnostics_by_source_position ... ok
+test fmt_tests::single_line_rule_expands ... ok
+test fmt_tests::unrecognized_shapes_return_none ... ok
+test fmt_tests::comments_are_copied_verbatim_and_reindented ... ok
+test props_map::tests::all_css_names_covers_every_mapping_and_agrees_with_lookup ... ok
+test props_map::tests::lookup_is_exact_and_rejects_unknown_or_misspelled_names ... ok
+test parse::tests::tag_by_name_recognizes_only_the_closed_four_lowercase_names ... ok
+test parse::tests::legacy_tag_migration_maps_exactly_four_uppercase_names ... ok
+test check::tests::duplicate_declarations_flags_only_repeats_within_one_block ... ok
+test check::tests::duplicate_declarations_reports_each_extra_declaration ... ok
+test errors::tests::error_renders_with_file_line_and_caret ... ok
+test tests::a_bad_hex_colour_is_rejected ... ok
+test tests::a_bare_type_selector_parses ... ok
+test fmt_tests::formatting_does_not_change_the_ir ... ok
+test fmt_tests::value_text_is_preserved_verbatim ... ok
+test props_map::tests::lookup_maps_kebab_case_names_to_the_exact_static_keys ... ok
+test errors::tests::nearest_is_stable_for_ties ... ok
+test parse::tests::all_tag_names_lists_exactly_the_table_and_is_reversible ... ok
+test style_gate_tests::the_gate_actually_catches_drift ... ok
+test fmt_tests::crlf_and_trailing_newlines_normalize ... ok
+test tests::a_class_selector_parses ... ok
+test tests::a_dangling_deliberate_declaration_is_reported ... ok
+test tests::a_typo_in_the_type_name_does_not_silently_pass ... ok
+test tests::advanced_text_properties_parse_into_typed_values ... ok
+test tests::a_nested_rule_is_rejected ... ok
+test tests::a_token_value_becomes_a_resource ... ok
+test tests::a_named_colour_is_rejected_on_purpose ... ok
+test tests::an_at_rule_error_names_the_rule_and_says_why ... ok
+test tests::an_empty_rule_is_dropped_and_does_not_error ... ok
+test tests::a_line_comment_is_not_a_comment ... ok
+test tests::an_unknown_type_name_is_reported_with_candidates ... ok
+test tests::anchor_parses_all_nine_points ... ok
+test tests::comments_and_whitespace_are_ignored ... ok
+test tests::an_enum_value_for_the_wrong_property_is_rejected ... ok
+test tests::at_rules_are_rejected_not_ignored ... ok
+test tests::an_unknown_property_is_reported_with_candidates ... ok
+test tests::flexbox_properties_parse_and_map_to_the_core_keys ... ok
+test tests::errors_carry_the_full_spec ... ok
+test tests::enum_values_parse_per_property ... ok
+test tests::material_params_parses_a_number_list ... ok
+test tests::overflow_parses_the_four_keywords_and_rejects_others ... ok
+test tests::decoration_parses_the_three_keywords_and_rejects_others ... ok
+test tests::layer_parses_background_content_overlay_popup ... ok
+test tests::hex_colours_parse_at_all_widths ... ok
+test tests::several_rules_keep_source_order ... ok
+test tests::scroll_offset_parses_as_a_number ... ok
+test tests::several_errors_are_all_reported_at_once ... ok
+test tests::text_ellipsis_accepts_quoted_string_and_rejects_bare_bool ... ok
+test tests::parsed_declarations_carry_the_right_key ... ok
+test tests::position_parses_flow_parent_root_and_rejects_legacy_keywords_with_migration ... ok
+test tests::type_plus_classes_parses ... ok
+test value::tests::enum_value_is_key_scoped_and_ascii_case_insensitive ... ok
+test value::tests::filter_by_name_parses_refraction_defaults_and_explicit_arguments ... ok
+test value::tests::filter_by_name_rejects_unknown_names ... ok
+test value::tests::filter_by_name_parses_blur_with_one_or_two_numbers ... ok
+test value::tests::filter_by_name_parses_drop_shadow_offset_blur_and_color ... ok
+test value::tests::enum_value_maps_all_layout_keyword_tables ... ok
+test value::tests::enum_value_maps_material_and_position_keywords ... ok
+test value::tests::parse_corner_shape_maps_every_keyword ... ok
+test value::tests::parse_corner_shape_parses_superellipse_and_reports_bad_input ... ok
+test value::tests::parse_hex_color_expands_three_digit_forms ... ok
+test value::tests::parse_hex_color_parses_six_and_eight_digit_forms ... ok
+test value::tests::parse_hex_color_rejects_unsupported_widths_and_non_hex ... ok
+
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zypui-6205167c4ae3c30b.exe)
+
+running 51 tests
+test runtime::tests::dep_mask_can_cache_only_depends_on_uncacheable ... ok
+test decode::tests::reader_expect_accepts_magic_and_rejects_mismatch ... ok
+test decode::tests::reader_bytes_reads_slice_and_rejects_overrun_and_overflow ... ok
+test runtime::tests::dep_mask_merge_empty_is_identity_and_copies_into_empty ... ok
+test runtime::tests::mask_expr_literals_and_refs_set_exact_flags ... ok
+test runtime::tests::mask_expr_nested_operators_recurse_and_dedup ... ok
+test decode::tests::reader_u8_reads_exact_bytes_and_advances ... ok
+test decode::tests::reader_u32_is_little_endian ... ok
+test runtime::tests::mask_class_masks_only_condition_expression ... ok
+test runtime::tests::mask_expr_bindings_and_calls_set_exact_flags ... ok
+test runtime::tests::mix_site_is_deterministic_and_sensitive_to_each_input ... ok
+test runtime::tests::mask_nodes_aggregates_across_nodes ... ok
+test runtime::tests::mix_site_pins_exact_hashes ... ok
+test decode::tests::reader_items_bounds_against_remaining_bytes ... ok
+test decode::tests::reader_str_decodes_utf8_and_rejects_bad_input ... ok
+test runtime::tests::dep_mask_merge_is_union_with_binding_dedup ... ok
+test runtime::tests::val_to_cache_key_pins_exact_keys ... ok
+test runtime::tests::element_fingerprint_pins_shape ... ok
+test runtime::tests::mask_node_element_if_for_collect_all_deps ... ok
+test runtime::tests::mask_node_use_uncacheable_cases ... ok
+test tests::comparisons_are_type_strict_and_total ... ok
+test tests::component_instance_shares_its_key_with_the_whole_template ... ok
+test tests::interner_starts_empty_and_grows_on_distinct_strings ... ok
+test tests::interner_handles_empty_string_once ... ok
+test tests::builds_elements_with_keys_classes_text ... ok
+test tests::builtins_read_host_input_state ... ok
+test tests::for_track_key_builds_in_order ... ok
+test tests::interner_duplicate_reuses_same_static_allocation ... ok
+test tests::missing_page_and_component_are_loud_errors ... ok
+test tests::animation_attrs_reach_the_core_properties ... ok
+test tests::background_only_accepts_a_raw_color_binding ... ok
+test tests::decode_rejects_garbage_loudly ... ok
+test tests::for_iterates_bindings_and_exposes_var_and_index ... ok
+test tests::literals_and_arithmetic ... ok
+test tests::missing_binding_is_falsy_not_panic ... ok
+test tests::overflow_and_scroll_offset_reach_the_core_properties ... ok
+test tests::render_source_kind_must_exist_in_host_registry ... ok
+test tests::render_source_kind_must_match_host_result ... ok
+test tests::string_concat_interns_to_static ... ok
+test tests::uv_accepts_literal_string_and_four_element_list ... ok
+test tests::slot_splices_caller_children_in_caller_scope ... ok
+test tests::runtime_resolve_matches_build_for_static_page ... ok
+test tests::render_source_kind_resolves_host_owned_payload ... ok
+test tests::runtime_oracle_check_matches_full_build ... ok
+test tests::val_type_name_pins_all_six_variants ... ok
+test tests::window_drag_attr_false_does_not_mark_the_node ... ok
+test tests::val_as_f32_only_returns_number_variant ... ok
+test tests::val_as_str_only_returns_string_variant ... ok
+test tests::window_drag_attr_reaches_the_core_property ... ok
+test tests::val_field_finds_named_record_field_only ... ok
+test tests::val_truthy_table_covers_every_variant ... ok
+
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running unittests src\lib.rs (C:\Users\GBZ\AppData\Local\Temp\opencode\core-target\debug\deps\zypui_compile-0d58b6fe75aaa31b.exe)
+
+running 87 tests
+test build::tests::count_slots_walks_every_branch_but_not_use_children ... ok
+test build::tests::is_ident_accepts_letter_or_underscore_initial ... ok
+test build::tests::split_interp_cuts_literal_and_expression_parts ... ok
+test build::tests::split_interp_unclosed_brace_pins_diagnostic ... ok
+test build::tests::parse_params_pins_reserved_and_builtin_diagnostics ... ok
+test build::tests::parse_params_splits_on_ascii_whitespace ... ok
+test encode::tests::encode_one_component_and_one_page_pins_full_layout ... ok
+test encode::tests::expr_bin_op_tags_are_pinned ... ok
+test build::tests::is_pascal_accepts_uppercase_initial_and_rejects_the_rest ... ok
+test build::tests::parse_params_keeps_valid_names_and_reports_all_errors ... ok
+test encode::tests::encode_empty_artifact_pins_magic_and_counts ... ok
+test encode::tests::classtok_and_optional_fields_pin_exact_bytes ... ok
+test encode::tests::expr_compound_forms_pin_exact_bytes ... ok
+test encode::tests::expr_literals_and_names_pin_exact_bytes ... ok
+test expr_parse::tests::leak_and_char_at_edge_cases ... ok
+test expr_parse::tests::parse_expr_errors_pin_exact_diagnostics ... ok
+test encode::tests::node_el_with_key_classes_attrs_and_children ... ok
+test encode::tests::node_if_for_use_and_slot_pin_exact_bytes ... ok
+test encode::tests::node_el_tag_codes_and_empty_shape_are_pinned ... ok
+test encode::tests::writer_primitives_pin_little_endian_layout ... ok
+test expr_parse::tests::parser_primary_constructs_each_form ... ok
+test expr_parse::tests::parser_postfix_records_field_chains ... ok
+test fmt::tests::mask_comments_keeps_byte_count_and_newlines ... ok
+test fmt::tests::normalize_eol_pairs_crlf_and_converts_lone_cr ... ok
+test expr_parse::tests::parse_expr_pins_precedence_and_unary ... ok
+test expr_parse::tests::parse_expr_pins_literals_references_and_bindings ... ok
+test expr_parse::tests::parser_string_lit_errors_are_pinned ... ok
+test expr_parse::tests::parser_ternary_full_single_arm_and_right_assoc ... ok
+test fmt::tests::split_attrs_degrades_gracefully_on_malformed_input ... ok
+test fmt::tests::split_attrs_keeps_quoted_values_intact ... ok
+test fmt::tests::violations_empty_for_clean_lines_and_masked_comments ... ok
+test fmt::tests::violations_pin_rule1_messages ... ok
+test fmt_tests::both_moves_compose_key_first_class_last ... ok
+test fmt_tests::broken_xml_returns_none ... ok
+test fmt_tests::a_gt_inside_a_value_is_not_the_tag_end ... ok
+test fmt_tests::already_formatted_stays_byte_identical ... ok
+test fmt_tests::format_is_idempotent ... ok
+test fmt_tests::fmt_fixes_exactly_what_the_gate_checks ... ok
+test fmt_tests::indentation_is_derived_from_nesting_depth ... ok
+test fmt_tests::is_formatted_flags_unformatted_input ... ok
+test fmt_tests::key_moves_to_the_first_position ... ok
+test fmt_tests::packed_if_element_unpacks_to_three_lines ... ok
+test fmt_tests::single_quoted_values_are_reordered_too ... ok
+test fmt_tests::spanning_start_tag_joins_into_one_line ... ok
+test fmt_tests::trailing_whitespace_and_tabs_are_cleaned ... ok
+test expr_parse::tests::parse_expr_pins_all_comparison_ops ... ok
+test expr_parse::tests::parse_expr_pins_calls_fields_parentheses_and_ternary ... ok
+test expr_parse::tests::parser_primary_errors_are_pinned ... ok
+test fmt::tests::reorder_attrs_moves_key_first_and_class_last ... ok
+test fmt::tests::violations_pin_rules_2_through_5 ... ok
+test fmt_tests::class_moves_to_the_last_position_without_touching_its_words ... ok
+test fmt_tests::multiline_comments_are_copied_verbatim ... ok
+test expr_parse::tests::parser_string_lit_decodes_every_escape ... ok
+test fmt::tests::violations_use_source_line_numbers ... ok
+test fmt_tests::crlf_is_normalized ... ok
+test style_gate_tests::fmt_fixes_exactly_what_the_gate_checks ... ok
+test tests::component_and_page_build ... ok
+test tests::component_names_must_be_pascal ... ok
+test tests::expression_precedence_and_literals ... ok
+test tests::field_access_and_mod_roundtrip_and_eval ... ok
+test fmt::tests::split_attrs_advances_past_every_attribute ... ok
+test tests::slot_rules ... ok
+test tests::bare_text_literal_in_bare_element_is_an_error ... ok
+test tests::unknown_component_and_param_are_errors ... ok
+test tests::encode_decode_round_trips_to_the_same_tree_and_same_pixels ... ok
+test tests::explicit_literal_expression_and_label_key_still_parse ... ok
+test tests::render_source_kind_attribute_is_compiled_as_a_host_reference ... ok
+test tests::reserved_and_builtin_param_names_are_errors ... ok
+test tests::bare_label_literal_in_component_use_is_an_error ... ok
+test style_gate_tests::layout_violations_are_actually_detected ... ok
+test tests::dev_text_path_and_release_binary_path_agree ... ok
+test tests::min_max_clamp_fill_width ... ok
+test tests::duplicate_names_are_errors ... ok
+test tests::xml_elements_attrs_self_closing_comments_entities ... ok
+test tests::xml_errors_carry_line_numbers ... ok
+test xml::tests::decode_entities_unknown_and_malformed_pass_through ... ok
+test xml::tests::diag_render_pins_both_levels ... ok
+test tests::range_and_nested_for_produce_indexed_keys ... ok
+test tests::use_with_children_but_no_slot_is_an_error ... ok
+test xml::tests::decode_entities_no_ampersand_fast_path ... ok
+test tests::width_outside_fill_key_is_an_error ... ok
+test xml::tests::decode_entities_numeric_entities_are_deliberately_unsupported ... ok
+test tests::unknown_element_and_attr_are_errors ... ok
+test tests::xml_text_outside_text_element_is_an_error ... ok
+test tests::unknown_identifier_in_expression_is_an_error ... ok
+test xml::tests::decode_entities_handles_all_five_named_entities ... ok
+test xml::tests::xel_attr_finds_first_match_and_handles_missing ... ok
+
+test result: ok. 87 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+   Doc-tests zephyra_app_config
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_bezier
+
+running 2 tests
+test zephyra-core\extra\zephyra-bezier\src\lib.rs - Bezier (line 40) ... ignored
+test zephyra-core\extra\zephyra-bezier\src\lib.rs - EaseTable (line 213) ... ignored
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_camera
+
+running 1 test
+test zephyra-base\extra\zephyra-camera\src\lib.rs - (line 25) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.04s
+
+   Doc-tests zephyra_core
+
+running 1 test
+test zephyra-core\src\element.rs - element::Element::styles (line 34) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_dcomp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_ext
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_ext_wgpu
+
+running 1 test
+test zephyra-base\zephyra-ext-wgpu\src\lib.rs - (line 17) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests zephyra_fx
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_media
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_platform
+
+running 1 test
+test zephyra-base\zephyra-platform\src\lib.rs - (line 18) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests zephyra_platform_linux
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_platform_win
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_render_ext
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_style
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_svg_anim
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_uia
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_vulkan
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zephyra_window
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests zephyra_winit
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests zephyra_winit_d3d12
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests zephyra_winit_input
+
+running 1 test
+test zephyra-base\zephyra-winit-input\src\lib.rs - (line 29) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests zstyle_compile
+
+running 1 test
+test zstyle-compile\src\parse.rs - parse (line 15) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+   Doc-tests zypui
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests zypui_compile
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

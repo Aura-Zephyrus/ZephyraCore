@@ -18,4 +18,15 @@ skip_calls_defaults = true
 # 等价变异裁决：确认无行为差异后，把其 `--list` 名称的正则写入 exclude_re
 # （schema: 字符串数组，正则匹配 `cargo mutants --list` 输出的名称），逐条写明理由。
 # 不允许宽泛正则批量豁免；流程见 zephyra-core/MUTATION_TESTING.md。
-# exclude_re = ["replace <exact mutant name from --list> with its anchored regex"]
+#
+# 1) `elapsed > 0.0` -> `>= 0.0`：唯一差异是 elapsed == 0.0。原实现走 else 分支
+#    取 raw = 0.0；变异后走 then 分支取 raw = 0.0 / dur = 0.0（dur > 0 已被守卫）。
+#    两条路径的 raw 完全相同，随后 easing.at(0.0) 也相同 ⇒ 无行为差异。
+# 2) `elapsed.is_finite() && elapsed > 0.0` -> `||`：唯一差异是 +inf（is_finite
+#    为假但 > 0 为真）。原实现 raw = 0.0；变异后 raw = inf / dur = inf，而
+#    `Easing::at` 对 !is_finite 直接返回 0.0 ⇒ 结果仍是 0.0。NaN / -inf / 负数
+#    两条判据同假，无差异。
+exclude_re = [
+  "replace > with >= in progress",
+  "replace && with \\|\\| in progress",
+]

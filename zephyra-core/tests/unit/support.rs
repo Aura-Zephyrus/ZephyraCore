@@ -17,7 +17,9 @@ use crate::context::Context;
 use crate::core::{Color, Rect};
 use crate::element::Element;
 use crate::id::NodeTag;
-use crate::input::pointer::{PointerEvent, PointerPhase, PointerSource};
+use crate::input::pointer::{
+    PointerEvent, PointerPhase, PointerSource, DEFAULT_POINTER_PRESSURE, UNKNOWN_CONTACT_SIZE,
+};
 use crate::input::router::{InputRouter, RoutedEvent, RoutedEvents};
 use crate::layout::{layout, Direction};
 use crate::node::Node;
@@ -71,6 +73,9 @@ pub(crate) fn ev(id: u64, x: f32, y: f32, phase: PointerPhase) -> PointerEvent {
         phase,
         source: PointerSource::Mouse,
         time_ms: id * 16,
+        pressure: DEFAULT_POINTER_PRESSURE,
+        contact_width: UNKNOWN_CONTACT_SIZE,
+        contact_height: UNKNOWN_CONTACT_SIZE,
     }
 }
 

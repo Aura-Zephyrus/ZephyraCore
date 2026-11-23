@@ -2121,6 +2121,78 @@ impl Renderer {
         Ok(())
     }
 
+    /// 把**当前图集纹理**的字节回读进 CPU 缓冲（只记录，不提交）。
+    ///
+    /// 这是 H1 的运行时判别器：把它与 CPU 侧 `GlyphAtlas::pixels()` 逐字节比对，
+    /// 就能区分「上传这一环坏了」与「上传是对的，但 UV / 着色器坏了」。
+    /// 调用方负责 `Gpu::submit` + `Gpu::wait_gpu`，再用
+    /// [`crate::surface::Offscreen::map`] 按行距解出紧密字节。
+    pub fn record_readback_atlas(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+    ) -> Result<crate::surface::Staging, SurfaceError> {
+        let side = self.atlas_size;
+        let tight = side as u64 * 4;
+        let byte_width = tight * side as u64;
+        let buffer = create_resource(
+            &self.device,
+            &heap_props(D3D12_HEAP_TYPE_READBACK),
+            &buffer_desc(byte_width),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        let staging = crate::surface::Staging {
+            buffer,
+            row_pitch: tight as u32,
+            byte_width,
+        };
+        unsafe {
+            gpu_barrier(
+                list,
+                &self.atlas,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            list.CopyTextureRegion(
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(staging.buffer.clone())),
+                    // 目标是缓冲 ⇒ PLACED_FOOTPRINT（行距由我们指定）。
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: side,
+                                Height: side,
+                                Depth: 1,
+                                RowPitch: tight as u32,
+                            },
+                        },
+                    },
+                },
+                0,
+                0,
+                0,
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(self.atlas.clone())),
+                    // 源是纹理 ⇒ SUBRESOURCE_INDEX。
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                },
+                None,
+            );
+            gpu_barrier(
+                list,
+                &self.atlas,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            );
+        }
+        Ok(staging)
+    }
+
     /// 上传一张图像纹理，返回它在 `srv_heap` 里的槽位。
     ///
     /// **只记录，不提交** —— 与 [`Self::record`] / [`Self::record_upload_atlas`] 同一个
@@ -2988,10 +3060,20 @@ impl Renderer {
         self.bind_state(list, env, env.size, env.damage)?;
         // LCD 字形在 shader 里读 `g_dst` 决定 alpha 取 min 还是 max
         // （Skia 的规则）。这里确保副本是**此刻**的目标内容；没开 LCD 时零开销。
+        //
+        // ⚠⚠ 必须把**槽位**接住并传给 `replay`。原先这里 `let _ =` 丢掉了返回值：
+        // 副本确实拷了，但固定混合段的 `t1` 从未改绑，一直指着帧首兜底绑的**图集**。
+        // `shade.hlsli:279` 用 `g_dst.Sample(...).a` 选 min/max，于是读到的是图集的
+        // alpha 而不是目标的 alpha —— 错的 LCD 混色，且不报任何错。CPU 光栅没有
+        // 这条读取（cpu_raster.rs 直接混覆盖率），所以只有 D3D12 出错。
         let lcd_text = zephyra_fx::range_has_lcd_text(display_list, range);
-        if lcd_text {
-            let _ = self.refresh_dst_copy(targets, device, list, env.rt, env.size, false, None);
-        }
+        let lcd_dst = if lcd_text {
+            // `allow_reuse = false`：副本必须是**字形画上去之前**的目标内容，
+            // 否则采到字形自己（彩边）。
+            self.refresh_dst_copy(targets, device, list, env.rt, env.size, false, None)
+        } else {
+            None
+        };
         if !scratch.vertices.is_empty() {
             self.replay(
                 targets,
@@ -3005,6 +3087,8 @@ impl Renderer {
                 // 普通段画的是主目标（MSAA 开时多重采样）。
                 false,
                 self.samples,
+                // LCD 字形要读的 `g_dst` 副本槽位（见 `draw_range` 里的注释）。
+                lcd_dst,
                 &mut report,
             )?;
         }
@@ -3112,6 +3196,11 @@ impl Renderer {
         // RT_A，用 `self.samples`（MSAA 开时是 4）建 PSO 就是「4× PSO 画进
         // 1× RTV」—— 调试层 614，严格的驱动在 `Close()` 就拒。
         samples: u32,
+        // LCD 字形固定混合段要读的 `g_dst` 副本槽位，由 `draw_range` 在字形画上去
+        // **之前**拷好（见那里的注释）。`None` = 本趟没有 LCD 字形 / 没拿到目标资源：
+        // 此时 `t1` 绑回图集兜底，与帧首的初始值一致，并且杜绝上一段用 PS 合成时
+        // 留下的 dst 副本泄漏到这一段（D3D12 的根描述符表是命令列表的持续状态）。
+        lcd_dst: Option<u32>,
         // 帧统计。PS 变体真的画上时要减 `unimplemented_blends` —— 那个计数
         // 按**命令**计（fx 侧），而这里按**段**走，所以减 `run.commands`。
         report: &mut RenderReport,
@@ -3140,7 +3229,15 @@ impl Renderer {
                 continue;
             }
             let mode = run.blend as usize;
-            let (ps_idx, pso_mode) = if into_fresh_rt {
+            // ⚠⚠ `t1`（`g_dst`）必须**每段**都绑一次，不能只在 PS 合成分支绑。
+            //
+            // D3D12 的根描述符表是命令列表里的持续状态：原先只有 PS 合成模式
+            // （`Some(k)`）改绑 `t1`，而固定混合的 LCD 字形段（`None`）从不改 ——
+            // 于是 `g_dst` 一直指着帧首兜底绑的**图集**。这段缺陷与 D3D11 的
+            // `lcd_dst` 修复（zephyra-winit/src/renderer.rs:1569）同源。
+            //
+            // `dst_slot` 就是本段该绑的 `t1`：`None` ⇒ 绑回图集兜底。
+            let (ps_idx, pso_mode, dst_slot) = if into_fresh_rt {
                 // 内容趟：元素画进**刚清成全 0** 的 RT_A，混合状态必须 `Src`。
                 //
                 // 按 `run.blend` 走的后果分两种，都错且都不报错：
@@ -3154,23 +3251,18 @@ impl Renderer {
                 // 两边由此对齐（2026-10-25 由 D3D11 侧压力场景揭出后同修）。
                 //
                 // 顺带省掉每条离屏命令一次 dst 拷贝 + 一对屏障。
-                (0usize, BlendMode::Src as usize)
+                (0usize, BlendMode::Src as usize, None)
             } else {
                 match shader::ps_for_blend_mode(mode) {
-                    // 系数可表达：PS 只算源色，混合交给固定功能方程。
-                    None => (0usize, mode),
+                    // 系数可表达：PS 只算源色，混合交给固定功能方程。`PSMain` 平时
+                    // 不读 `g_dst`，但 **LCD/MSDF 字形读**（shade.hlsli:279）。
+                    // 本段有 LCD 字形时绑 `draw_range` 预拷好的目标副本。
+                    None => (0usize, mode, lcd_dst),
                     // PS 合成模式：要读 `dst`，先取副本；取不到就退回默认。
                     Some(k) => match self
                         .refresh_dst_copy(targets, device, list, env.rt, env.size, false, None)
                     {
                         Some(dst_slot) => {
-                            // 副本绑到 `t1`（根签名第 1 个参数）。
-                            unsafe {
-                                list.SetGraphicsRootDescriptorTable(
-                                    1,
-                                    self.srv_heap.gpu(dst_slot)?,
-                                );
-                            }
                             // PS 已写出最终颜色 ⇒ 混合状态用 `Src`。
                             //
                             // ★ 减账：这条（些）命令的混合**被执行**了。fx 侧按命令
@@ -3179,9 +3271,9 @@ impl Renderer {
                             report.unimplemented_blends = report
                                 .unimplemented_blends
                                 .saturating_sub(run.commands as usize);
-                            (k, BlendMode::Src as usize)
+                            (k, BlendMode::Src as usize, Some(dst_slot))
                         }
-                        None => (0usize, default_blend as usize),
+                        None => (0usize, default_blend as usize, None),
                     },
                 }
             };
@@ -3231,6 +3323,12 @@ impl Renderer {
             unsafe {
                 list.SetPipelineState(&pso);
                 list.SetGraphicsRootDescriptorTable(0, self.srv_heap.gpu(slot)?);
+                // `t1` 每段都绑：PS 合成段 → 本段现取的副本；固定混合段 →
+                // `draw_range` 预拷的 LCD 副本；两者都没有 → 图集（`t0` 同款兜底）。
+                // 漏掉这里的兜底，上一段的 dst 副本会残留到本段，症状是「只有
+                // 混合模式之后那几行字颜色不对」，且与绘制顺序强相关。
+                let t1_slot = dst_slot.unwrap_or(self.atlas_srv_slot);
+                list.SetGraphicsRootDescriptorTable(1, self.srv_heap.gpu(t1_slot)?);
                 list.DrawIndexedInstanced(index_count, 1, index_start, 0, 0);
             }
             // ★ 目标的内容变了 ⇒ `g_dst` 副本作废。
@@ -3400,6 +3498,9 @@ impl Renderer {
             // 1× RTV」（调试层 614）。模糊趟那边一直是硬编码 1，内容趟这条
             // 路由由 command_validation harness 抓到（2026-10-24）。
             1,
+            // 离屏内容趟画的是刚清成全 0 的 RT_A，没有可复用目标副本；`into_fresh_rt`
+            // 分支也不读 `g_dst`，传 `None` 让 `t1` 绑回图集兜底。
+            None,
             &mut report,
         )?;
         targets.scratch = scratch;

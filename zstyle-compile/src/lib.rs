@@ -28,6 +28,11 @@ mod parse;
 mod props_map;
 mod value;
 
+// P5: 渐变/背景层的值类型（🔴 语法层）。会被 `value_ext_background` 与测试共用。
+pub(crate) mod gradient;
+// P1: 扩展选择器/AST 与 motion 词汇表。顶层 parse.rs 与测试共用。
+pub(crate) mod selector_ext;
+
 pub use check::{check, check_file, check_text, has_errors, Diag, FileReport, Level};
 // 不叫 `format` —— 那会跟 std 的 `format!` 宏撞名，`cargo doc` 直接
 // 「error: `format` is both a function and a macro」整个 crate 都文档不出来。
@@ -55,3 +60,8 @@ mod fmt_tests;
 #[cfg(test)]
 #[path = "tests/style_gate_tests.rs"]
 mod style_gate_tests;
+
+// P1: 扩展选择器纯语法测试（AST / 伪类 / 组合器 / at-rule prelude / motion）。
+#[cfg(test)]
+#[path = "state_selector_tests.rs"]
+mod state_selector_tests;

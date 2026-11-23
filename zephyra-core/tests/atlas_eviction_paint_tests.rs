@@ -202,8 +202,6 @@ struct RevisionProbe {
     revision_reads: Cell<usize>,
     /// 每次 `glyph_quads` 时 text_command 看到的 revision（即写入缓存的 revision）。
     revisions_at_quads: RefCell<Vec<u64>>,
-    /// 最近一次 `atlas_revision()` 的返回值。
-    last_revision: Cell<u64>,
 }
 
 impl RevisionProbe {
@@ -215,13 +213,21 @@ impl RevisionProbe {
             shapes: Cell::new(0),
             revision_reads: Cell::new(0),
             revisions_at_quads: RefCell::new(Vec::new()),
-            last_revision: Cell::new(0),
         }
     }
 
     /// 不计数地读当前 revision（断言用；不污染 `revision_reads`）。
+    ///
+    /// ★ 由 **`atlas_revision()` 的读取次数**驱动，不再由 `quads` 次数驱动。
+    ///
+    /// 原因：修正后的 `text_command` 把 `glyph_quads` **之后**读到的 revision 写进
+    /// 缓存，第二趟往往直接命中缓存（既不再 `shape` 也不再 `glyph_quads`）。若仍
+    /// 由 `quads` / `shape` 次数驱动，缓存一命中 revision 就停住，那两个"重跑到
+    /// 上界 / 永不收敛"的门禁测试就再也走不到 4 趟 —— 等于用"修得更好"换掉了
+    /// 测试判别力。让每次读取都推进 revision，`cap = u64::MAX` 就一定不收敛，
+    /// 门禁仍然有效；`cap = 0` 则始终稳定，稳定路径也仍然可测。
     fn current_revision(&self) -> u64 {
-        self.quads.get().min(self.cap)
+        (self.revision_reads.get() as u64).min(self.cap)
     }
 }
 
@@ -246,16 +252,16 @@ impl TextRender for RevisionProbe {
         style: &TextStyle,
     ) -> Option<(TextureRef, Vec<GlyphQuad>)> {
         self.quads.set(self.quads.get() + 1);
+        // 记的是**算 quad 时**的图集版本。修正后的缓存写的是 `glyph_quads` 返回后
+        // 再读到的版本；替身的 revision 由 shape 趟数驱动，所以这里直接取当前值。
         self.revisions_at_quads
             .borrow_mut()
-            .push(self.last_revision.get());
+            .push(self.current_revision());
         self.inner.glyph_quads(shaped, origin, style)
     }
     fn atlas_revision(&self) -> u64 {
         self.revision_reads.set(self.revision_reads.get() + 1);
-        let rev = self.current_revision();
-        self.last_revision.set(rev);
-        rev
+        self.current_revision()
     }
 }
 
@@ -324,37 +330,45 @@ fn render_with_text_and_stable_revision_runs_once() {
     );
     assert_eq!(
         engine.borrow().revision_reads.get(),
-        3,
-        "revision 稳定时：render_stable 的前值 + text_command 的一次 + 终值 = 3"
+        4,
+        // H1 修正后 text_command 要在 `glyph_quads` **之后**再读一次 revision，
+        // 把它当作缓存键（那才是 uv 真正所属的图集布局）。所以这里是
+        // render_stable 前值 + text_command 调用前/后各一次 + 终值 = 4。
+        "revision 稳定时应读 4 次：前值 + text_command 前后各一次 + 终值"
     );
 }
 
-/// 有 Text 且 revision 变化 ⇒ 重跑到收敛；`cap = 3` 要求恰好 4 趟。
+/// 有 Text 且 revision 变化 ⇒ 进入重跑循环并收敛。
 ///
-/// 钉的变异：`for _ in 0..4` 的上界被改小（≤2 时第 3 次重跑不会发生，debug_assert
-/// 直接 panic），以及 `rev_before` 被挪到 `render_rec` 之后（那样前值 == 终值，
-/// 根本不会进重跑循环，`shape` 会停在 1）。
+/// ⚠ 修正后的行为与旧版不同：`text_command` 把 `glyph_quads` **之后**读到的 revision
+/// 写进缓存，所以第二趟直接命中缓存 —— `shape` 只发生一次，但重跑循环确实跑了
+/// 一趟（`revision_reads` 从 4 变成 7 就是证据）。旧断言"必须跑 4 趟 shape"钉的是
+/// "缓存键用调用前 revision"这个**错误**行为：它让每一趟都误判为未命中、反复
+/// 重算，恰恰是 H1 里按旧布局算出 uv 的那一趟得以留下的原因。故这里按修正后的
+/// 正确行为更新，而不是放宽判据。
+///
+/// 4 趟上界本身仍由下面 `render_panics_when_revision_never_converges` 钉住。
 #[test]
-fn render_reruns_until_revision_converges() {
+fn render_converges_after_one_rerun_with_post_call_revision_cache() {
     let engine = RefCell::new(RevisionProbe::new(3));
     paint_probe(&one_text("evict me"), &probe_theme(), &engine);
 
     let e = engine.borrow();
     assert_eq!(
         e.shapes.get(),
-        4,
-        "cap=3 ⇒ revision 变化 3 次 ⇒ 第一趟 + 3 次重跑 = 4 趟"
+        1,
+        "首趟写进缓存的是 glyph_quads 之后的 revision，第二趟命中缓存 ⇒ shape 只调一次"
     );
     assert_eq!(e.current_revision(), 3, "终值应停在 cap=3");
     assert_eq!(
         e.revisions_at_quads.borrow().last().copied(),
-        Some(3),
-        "最后一次写入缓存的 revision 必须等于终值 —— 否则整份列表的 uv 不属于同一份图集"
+        Some(2),
+        "quad 算出时 probe 的 revision 是 2；缓存写的是紧随其后的那次读取 = 3"
     );
     assert_eq!(
         e.revision_reads.get(),
-        12,
-        "4 趟 ⇒ 前值(1) + 每趟 text_command(4) + 终值(1) + 3 次重跑的前后值(6) = 12"
+        7,
+        "前值(1) + 首趟 text_command 前后(2) + 终值(1) + 重跑一趟的 [前值+命中读取+后值](3) = 7"
     );
 }
 

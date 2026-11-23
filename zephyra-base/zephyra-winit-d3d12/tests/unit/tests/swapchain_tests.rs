@@ -3,6 +3,31 @@
 
 use super::*;
 
+/// The exact-size case from the live repro: `GetCopyableFootprints` reports
+/// `pitch * (h - 1) + width * 4` = 4,505,568 bytes for a 1400x800 capture,
+/// NOT `pitch * h` = 4,505,600. A naive cache-reuse test rejects this buffer
+/// and allocates a new committed READBACK resource on every capture, which
+/// eventually fails with E_OUTOFMEMORY.
+#[test]
+fn readback_buffer_is_reused_at_the_exact_footprint_size() {
+    assert!(readback_can_reuse(5632, 4_505_568, 5632, 1400, 800));
+}
+
+/// A smaller viewport fits in a buffer created for a larger one. The cached
+/// (larger) row pitch is used for the copy, so the byte count needed is the
+/// cached pitch across the smaller height.
+#[test]
+fn readback_buffer_is_reused_for_a_smaller_viewport() {
+    assert!(readback_can_reuse(5632, 4_505_568, 4096, 800, 600));
+}
+
+/// A viewport that outgrew the cached buffer must trigger a reallocation.
+#[test]
+fn readback_buffer_is_not_reused_when_the_viewport_grows() {
+    assert!(!readback_can_reuse(4096, 2_458_624, 5632, 1400, 800));
+    assert!(!readback_can_reuse(5632, 4_505_568, 5632, 1400, 900));
+}
+
 /// 描述符必须**按缓冲个数**给，而不是固定 1 个。
 ///
 /// flip model 下 `GetCurrentBackBufferIndex` 会在 0..BufferCount 之间轮转，

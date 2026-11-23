@@ -1147,6 +1147,7 @@ impl Offscreen {
 /// `D3D12_HEAP_TYPE_READBACK` / `_UPLOAD` 堆**只能**放缓冲，放纹理是非法组合
 /// （`CreateCommittedResource` 回 `E_INVALIDARG`）。像素从纹理搬进 CPU 可读内存的
 /// 正规做法是 `CopyTextureRegion`：源是纹理、目标是缓冲，目标侧带 `PlacedFootprint`。
+#[derive(Clone)]
 pub struct Staging {
     pub buffer: ID3D12Resource,
     /// 拷贝时**我们**要求的行距（字节）。

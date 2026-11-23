@@ -28,6 +28,11 @@ pub enum WindowCommand {
     Close,
     /// 设置标题。
     SetTitle(String),
+    /// 最小化 / 还原目标窗口（对应 `winit::window::Window::set_minimized`）。
+    ///
+    /// `true` = 最小化，`false` = 还原。主窗口与 `WindowSet::create_window`
+    /// 创建的具名窗口走同一条命令队列。
+    SetMinimized(bool),
     /// 切换主题。
     SetTheme(ThemeVariant),
     /// 请求重绘。
@@ -97,6 +102,17 @@ impl WindowHandle {
         self.push(WindowCommand::SetTitle(title.into()));
     }
 
+    /// 最小化（`true`）或还原（`false`）本窗口。
+    ///
+    /// 与 [`Self::close`] / [`Self::set_title`] 同形：只把命令投进队列，真正的
+    /// `Window::set_minimized` 调用发生在事件泵的 `WindowSet::drain_commands` 里。
+    /// 因此主线程 / 事件线程之外也能安全调用；句柄失效后命令静默丢弃。
+    ///
+    /// 主窗口与通过 [`crate::WindowSet::create_window`] 创建的具名窗口都支持。
+    pub fn set_minimized(&self, minimized: bool) {
+        self.push(WindowCommand::SetMinimized(minimized));
+    }
+
     /// 切换本窗口主题。
     pub fn set_theme(&self, variant: ThemeVariant) {
         self.push(WindowCommand::SetTheme(variant));
@@ -126,5 +142,51 @@ impl std::fmt::Debug for WindowHandle {
             .field("key", &self.key)
             .field("alive", &self.alive.get())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod minimize_handle_tests {
+    use super::*;
+
+    fn handle(queue: Queue, alive: Rc<Cell<bool>>) -> WindowHandle {
+        WindowHandle::new(
+            WindowKey(7),
+            queue,
+            alive,
+            None,
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    #[test]
+    fn set_minimized_enqueues_typed_command() {
+        let queue: Queue = Rc::new(RefCell::new(Vec::new()));
+        let alive = Rc::new(Cell::new(true));
+        let h = handle(queue.clone(), alive.clone());
+
+        h.set_minimized(true);
+        h.set_minimized(false);
+
+        let drained: Vec<_> = queue.borrow_mut().drain(..).collect();
+        assert_eq!(
+            drained,
+            vec![
+                (WindowKey(7), WindowCommand::SetMinimized(true)),
+                (WindowKey(7), WindowCommand::SetMinimized(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn set_minimized_is_dropped_after_handle_dies() {
+        let queue: Queue = Rc::new(RefCell::new(Vec::new()));
+        let alive = Rc::new(Cell::new(true));
+        let h = handle(queue.clone(), alive.clone());
+
+        alive.set(false);
+        h.set_minimized(true);
+
+        assert!(queue.borrow().is_empty());
     }
 }

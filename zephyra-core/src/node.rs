@@ -77,9 +77,10 @@ pub struct Node {
     moved: bool,
     /// 测量结果缓存（`Dirty >= Layout` 时失效）。
     ///
-    /// 缓存键包含 `(Constraints, viewport)`（D15/R2）：`root` 手动项的视口约束
-    /// 依赖 viewport，避免 resize 时约束未变但视口变了导致错用旧测量。
-    pub(crate) measure_cache: Option<(Constraints, crate::core::Size, MeasureResult)>,
+    /// 缓存键**只有 `Constraints`**：视口曾参与，但它不参与任何布局计算
+    /// （见 [`Node::cached_measure`] 与 `layout.rs` 的 `Stack::child_constraints`），
+    /// 留在键里只会让每一次高度变化都误伤整棵树的缓存。
+    pub(crate) measure_cache: Option<(Constraints, MeasureResult)>,
     /// 字形四边形缓存（局部坐标，原点在元素上）。
     ///
     /// # 为什么是 `RefCell`
@@ -112,6 +113,13 @@ pub struct Node {
     /// 当前脏标记。`pub(crate)`：只由 [`crate::diff`] 直接合并（见
     /// [`Node::merge_dirty`]）。
     pub(crate) dirty: Dirty,
+    /// 后代里有多少个节点标了 `Dirty::Layout` 及以上（**不含自己**）。
+    ///
+    /// 让 [`Node::subtree_needs_layout`] 从 O(子树大小) 降到 O(1)：`measure()`
+    /// 对每个节点都调一次这个谓词，原先因此在全树布局上退化成 O(N²)。
+    /// 由 [`recompute_layout_descendants`] 自底向上维护，`clear_dirty` 与
+    /// `FrameCache::frame` 在 diff/apply 之后各跑一次（每帧 O(N) 一次）。
+    pub(crate) dirty_layout_descendants: u32,
 }
 
 /// 挂在节点上的字形四边形缓存条目。
@@ -180,6 +188,7 @@ impl Node {
             glyph_quads: std::cell::RefCell::new(None),
             arranged_rect: Rect::default(),
             dirty: Dirty::Structure,
+            dirty_layout_descendants: 0,
         }
     }
 
@@ -202,6 +211,7 @@ impl Node {
             glyph_quads: std::cell::RefCell::new(None),
             arranged_rect: Rect::default(),
             dirty: Dirty::Structure,
+            dirty_layout_descendants: 0,
         }
     }
 
@@ -269,7 +279,7 @@ impl Node {
         self.dirty
     }
 
-    /// 本子树里有没有节点需要重排（含自己）。
+    /// 本子树里有没有节点需要重排（含自己）—— **O(1)**。
     ///
     /// # 为什么测量缓存需要它
     ///
@@ -277,12 +287,14 @@ impl Node {
     /// 子节点换尺寸时只有它自己的缓存被清，父级仍会命中旧值，`arrange` 于是拿
     /// 旧尺寸（或缺失时的 0）摆它。症状是样式驱动的尺寸变化把节点压成 0×0，
     /// 只有 resize 这类整树失效才会自愈。
+    ///
+    /// # 为什么是 O(1)
+    ///
+    /// 这里原先递归下探整棵子树。而 `measure()` 对每个节点都调一次这个谓词，
+    /// 于是全树布局是 O(N²)（117 个四边形 ⇒ 约 13k 次谓词调用）。现在只读
+    /// 自底向上维护好的 [`Self::dirty_layout_descendants`] 聚合计数。
     pub fn subtree_needs_layout(&self) -> bool {
-        self.dirty.needs_layout()
-            || self
-                .children
-                .iter()
-                .any(|child| child.subtree_needs_layout())
+        self.dirty.needs_layout() || self.dirty_layout_descendants > 0
     }
 
     /// 把该子树标脏（向下传播）。
@@ -533,7 +545,7 @@ impl Node {
     ///
     /// 排列趟用它复用刚测出的结果，而不是重跑一遍测量。
     pub(crate) fn cached_size(&self) -> Option<crate::core::Size> {
-        self.measure_cache.as_ref().map(|(_, _, r)| r.size)
+        self.measure_cache.as_ref().map(|(_, r)| r.size)
     }
 
     /// **子内容**的尺寸（DIP）。
@@ -543,35 +555,59 @@ impl Node {
     pub fn content_size(&self) -> crate::core::Size {
         self.measure_cache
             .as_ref()
-            .map(|(_, _, r)| r.content)
+            .map(|(_, r)| r.content)
             .unwrap_or_default()
     }
 
-    /// 命中缓存则返回尺寸（键：约束 + 视口，D15/R2）。
+    /// 命中缓存则返回尺寸（**只按约束做键**）。
+    ///
+    /// 视口曾经也是键的一部分，但它不参与任何布局计算：堆叠/弹性容器给子项的
+    /// 主轴约束是 `INFINITY`，所以「只改窗口高度」时子树约束一个字都没变。
+    /// 把视口放进键会让每次高度变化都误伤整棵树的缓存（每帧重新整形所有文字），
+    /// 这与 `layout.rs` 里 `Stack::child_constraints` 的设计意图相反。
+    /// `_viewport` 只为兼容既有调用方而保留，**不参与比较**。
     pub(crate) fn cached_measure(
         &self,
         constraints: Constraints,
-        viewport: crate::core::Size,
+        _viewport: crate::core::Size,
     ) -> Option<crate::core::Size> {
         self.measure_cache
             .as_ref()
-            .and_then(|(c, vp, r)| (*c == constraints && *vp == viewport).then_some(r.size))
+            .and_then(|(c, r)| (*c == constraints).then_some(r.size))
     }
 
-    /// 写入测量缓存（键包含 viewport，D15/R2）。
+    /// 写入测量缓存（键只有约束；视口仅占位，不参与）。
     pub(crate) fn cache_measure(
         &mut self,
         constraints: Constraints,
-        viewport: crate::core::Size,
+        _viewport: crate::core::Size,
         result: MeasureResult,
     ) {
-        self.measure_cache = Some((constraints, viewport, result));
+        self.measure_cache = Some((constraints, result));
     }
 
     /// 写入已摆放的矩形。只应由 [`crate::layout`] 的排列趟调用。
     pub(crate) fn set_rect(&mut self, rect: Rect) {
         self.arranged_rect = rect;
     }
+}
+
+/// 自底向上重算整棵树的 [`Node::dirty_layout_descendants`]。
+///
+/// 一帧里布局脏标记的来源不止一处：diff 自己沿父链归并，`Styler::apply` 却
+/// 是逐节点直接 `set_styled_prop`（没有父上下文可就地更新祖先）。所以这里在
+/// diff / apply / post_diff 之后整树扫一遍（每帧 O(N) 一次），把「后代有没有
+/// 布局脏」沿父链归并上去；换来的是 [`Node::subtree_needs_layout`] 在
+/// `measure()` 里的每次调用都是 O(1)，全树布局从 O(N²) 降回 O(N)。
+pub fn recompute_layout_descendants(node: &mut Node) {
+    let mut descendants = 0u32;
+    for child in node.children_mut() {
+        recompute_layout_descendants(child);
+        if child.dirty.needs_layout() || child.dirty_layout_descendants > 0 {
+            descendants += 1;
+        }
+    }
+    node.dirty_layout_descendants = descendants;
 }
 
 /// 清除脏标记（重排 + 渲染完成后由宿主调用）。
@@ -603,8 +639,73 @@ pub fn clear_dirty(node: &mut Node) {
     for child in node.children_mut() {
         clear_dirty(child);
     }
+    // 自底向上的聚合 recompute：清完之后整棵树都不脏 ⇒ 计数归零。
+    // 放在子树递归之后写，语义与 `recompute_layout_descendants` 一致。
+    node.dirty_layout_descendants = 0;
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/node_prop_tests.rs"]
 mod node_prop_tests;
+
+#[cfg(test)]
+mod dirty_descendants_tests {
+    use super::*;
+    use crate::element::Element;
+
+    /// 把一颗三层树（root → mid → leaf）彻底清干净。
+    fn clean_tree() -> Node {
+        let el = Element::new(crate::id::NodeTag::Box)
+            .with_key("root")
+            .with_children([Element::new(crate::id::NodeTag::Box)
+                .with_key("mid")
+                .with_children([Element::new(crate::id::NodeTag::Box).with_key("leaf")])]);
+        let mut root = Node::from_element(&el);
+        clear_dirty(&mut root);
+        root
+    }
+
+    /// 深叶变脏后，O(1) 聚合计数让所有祖先的 `subtree_needs_layout()` 报 true；
+    /// `clear_dirty` 之后归零。
+    #[test]
+    fn dirty_leaf_makes_ancestors_report_needs_layout_in_o1() {
+        let mut root = clean_tree();
+        assert!(!root.subtree_needs_layout());
+
+        // 直接标脏最深一层（这正是 apply 逐节点标脏、祖先无上下文的形状）。
+        let leaf = &mut root.children_mut()[0].children_mut()[0];
+        leaf.mark_dirty(Dirty::Layout);
+        // 没有 recompute 之前祖先不知道（父级没被直接标脏）。
+        assert_eq!(root.dirty_layout_descendants, 0);
+
+        recompute_layout_descendants(&mut root);
+        assert_eq!(root.children_mut()[0].dirty_layout_descendants, 1);
+        assert_eq!(root.dirty_layout_descendants, 1);
+        assert!(root.subtree_needs_layout());
+        assert!(root.children_mut()[0].subtree_needs_layout());
+        assert!(root.children_mut()[0].children_mut()[0].subtree_needs_layout());
+
+        clear_dirty(&mut root);
+        assert_eq!(root.dirty_layout_descendants, 0);
+        assert_eq!(root.children_mut()[0].dirty_layout_descendants, 0);
+        assert!(!root.subtree_needs_layout());
+    }
+
+    /// 两个不同子树各脏一处 ⇒ 计数是 2（不是 1）；证实它真是计数而非 bool。
+    #[test]
+    fn multiple_dirty_descendants_accumulate() {
+        let el = Element::new(crate::id::NodeTag::Box)
+            .with_key("root")
+            .with_children([
+                Element::new(crate::id::NodeTag::Box).with_key("a"),
+                Element::new(crate::id::NodeTag::Box).with_key("b"),
+            ]);
+        let mut root = Node::from_element(&el);
+        clear_dirty(&mut root);
+        root.children_mut()[0].mark_dirty(Dirty::Layout);
+        root.children_mut()[1].mark_dirty(Dirty::Layout);
+        recompute_layout_descendants(&mut root);
+        assert_eq!(root.dirty_layout_descendants, 2);
+        assert!(root.subtree_needs_layout());
+    }
+}

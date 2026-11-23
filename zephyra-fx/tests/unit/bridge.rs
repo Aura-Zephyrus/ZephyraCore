@@ -272,6 +272,76 @@ fn shot_repaint_flag_reaches_the_host() {
     );
 }
 
+/// Regression for the D3D12 staging-buffer exhaustion: many consecutive
+/// `shot` commands must keep returning pixels, never degradation into an
+/// "unsupported" error. The bridge itself is stateless here, which is exactly
+/// why a stateful host failure used to be misattributed to capability.
+#[test]
+fn readback_succeeds_across_consecutive_captures() {
+    let mut host = MockHost::new();
+    // More than the capture_animation (12) + profile_animation (8) repro.
+    host.shot_results = Some(
+        (0..48)
+            .map(|i| Ok(format!("BMP-{i}").into_bytes()))
+            .collect(),
+    );
+    for i in 0..48 {
+        let resp = execute(&Command::Shot { repaint: true }, &mut host);
+        match resp {
+            Response::Binary { data, .. } => {
+                assert_eq!(data, format!("BMP-{i}").into_bytes());
+            }
+            other => panic!("shot #{i} must succeed, got {other:?}"),
+        }
+    }
+    assert_eq!(host.shot_opts.len(), 48);
+}
+
+/// A temporary readback failure must produce a precise, retryable error and
+/// must NOT be latched: the very next shot is still allowed to succeed.
+#[test]
+fn failed_readback_does_not_latch_unsupported_forever() {
+    let mut host = MockHost::new();
+    host.shot_results = Some(
+        vec![
+            Err(ShotError::failed(
+                "readback staging allocation failed (0x8007000E)",
+            )),
+            Err(ShotError::failed("GPU busy")),
+            Ok(b"BMP-recovered".to_vec()),
+            Ok(b"BMP-next".to_vec()),
+        ]
+        .into(),
+    );
+
+    for expected in [
+        "像素读回失败（可重试）: readback staging allocation failed (0x8007000E)",
+        "像素读回失败（可重试）: GPU busy",
+    ] {
+        match execute(&Command::Shot { repaint: true }, &mut host) {
+            Response::Err(msg) => assert_eq!(msg, expected),
+            other => panic!("transient failure must be a precise error, got {other:?}"),
+        }
+    }
+    for expected in [b"BMP-recovered".as_slice(), b"BMP-next".as_slice()] {
+        match execute(&Command::Shot { repaint: true }, &mut host) {
+            Response::Binary { data, .. } => assert_eq!(data, expected),
+            other => panic!("readback must recover on the next shot, got {other:?}"),
+        }
+    }
+}
+
+/// A backend that genuinely has no readback path keeps the historic message.
+#[test]
+fn unsupported_backend_keeps_the_exact_unsupported_message() {
+    let mut host = MockHost::new();
+    host.shot_results = Some(vec![Err(ShotError::Unsupported)].into());
+    match execute(&Command::Shot { repaint: false }, &mut host) {
+        Response::Err(msg) => assert_eq!(msg, "此后端不支持像素读回"),
+        other => panic!("unsupported backend must report unsupported, got {other:?}"),
+    }
+}
+
 /// `stats --json` 与文本形态**同源**：同一份数据、两种排版。
 ///
 /// 钉住这条是为了防止「JSON 是把文本正则解析出来的」——那种实现会在
@@ -490,6 +560,9 @@ struct MockHost {
     frames: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 每次截图请求的选项（用来验 `--repaint` 是否真的传到宿主）。
     shot_opts: Vec<ShotOptions>,
+    /// Scripted typed shot results for the readback-regression tests.
+    /// `None` = fall back to the historical `shot_bytes` / `Option` contract.
+    shot_results: Option<std::collections::VecDeque<Result<Vec<u8>, ShotError>>>,
 }
 
 impl MockHost {
@@ -505,6 +578,7 @@ impl MockHost {
             root: None,
             frames: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             shot_opts: Vec::new(),
+            shot_results: None,
         }
     }
 
@@ -561,6 +635,16 @@ impl BridgeHost for MockHost {
     fn screenshot(&mut self, opts: ShotOptions) -> Option<Vec<u8>> {
         self.shot_opts.push(opts);
         self.shot_bytes.clone()
+    }
+
+    fn screenshot_ex(&mut self, opts: ShotOptions) -> Result<Vec<u8>, ShotError> {
+        self.shot_opts.push(opts);
+        if let Some(queue) = self.shot_results.as_mut() {
+            return queue
+                .pop_front()
+                .unwrap_or_else(|| Err(ShotError::failed("no more scripted readback results")));
+        }
+        self.shot_bytes.clone().ok_or(ShotError::Unsupported)
     }
 
     fn root(&self) -> Option<&zephyra_core::node::Node> {

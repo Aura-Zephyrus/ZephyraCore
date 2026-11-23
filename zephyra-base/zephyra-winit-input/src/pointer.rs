@@ -24,6 +24,7 @@
 
 use std::time::Instant;
 
+use zephyra_core::input::pointer::{DEFAULT_POINTER_PRESSURE, UNKNOWN_CONTACT_SIZE};
 use zephyra_core::input::{PointerEvent, PointerPhase, PointerSource};
 
 /// 指针翻译器：winit 事件 → core 指针事件。
@@ -56,7 +57,56 @@ impl PointerTranslator {
         self.start.elapsed().as_millis() as u64
     }
 
-    /// 一次触摸事件 → core 指针事件。
+    /// winit 的 `Touch::force` → 0.0..=1.0 的归一化压力。
+    ///
+    /// # 平台事实（winit 0.30.13 / Windows）
+    ///
+    /// - `WM_POINTER` 路径：`GetPointerTouchInfo` / `GetPointerPenInfo` 给出真实
+    ///   压力，winit 包成 `Force::Normalized(pressure / 1024.0)`（`event_loop.rs`
+    ///   的 `normalize_pointer_pressure`）。这里取 `Force::normalized()` 即可。
+    /// - 旧 `WM_TOUCH` 路径：winit 明确写 `force: None`（源码注释：
+    ///   "WM_TOUCH doesn't support pressure information"）→ 返回默认 0.5。
+    ///
+    /// 鼠标与任何没有压力的外设同理返回 [`DEFAULT_POINTER_PRESSURE`]。真实值
+    /// 钳到 0.0..=1.0，非有限值退回默认。
+    #[inline]
+    pub fn pressure_from_force(force: Option<winit::event::Force>) -> f32 {
+        match force {
+            Some(f) => {
+                let p = f.normalized() as f32;
+                if p.is_finite() {
+                    p.clamp(0.0, 1.0)
+                } else {
+                    DEFAULT_POINTER_PRESSURE
+                }
+            }
+            None => DEFAULT_POINTER_PRESSURE,
+        }
+    }
+
+    /// 一次触摸事件 → core 指针事件（没有压力 / 接触几何时的便捷入口）。
+    ///
+    /// 等价于 [`Self::touch_with_details`] 传默认压力与未知接触尺寸；测试与
+    /// 注入路径用它，真实触摸请用带详情的版本以保留 OS 给的压力。
+    #[inline]
+    pub fn touch(&self, phase: winit::event::TouchPhase, id: u64, x: f32, y: f32) -> PointerEvent {
+        self.touch_with_details(
+            phase,
+            id,
+            x,
+            y,
+            DEFAULT_POINTER_PRESSURE,
+            UNKNOWN_CONTACT_SIZE,
+            UNKNOWN_CONTACT_SIZE,
+        )
+    }
+
+    /// 一次触摸事件 → core 指针事件，**保留压力与接触几何**。
+    ///
+    /// `pressure` 应由 [`Self::pressure_from_force`] 从 `Touch::force` 得到。
+    /// `contact_width` / `contact_height` 在 winit 0.30 里无来源（`Touch` 结构
+    /// 没有接触区字段），宿主一律传 [`UNKNOWN_CONTACT_SIZE`]；参数留在这里是
+    /// 为了让未来的宿主 / 原生后端能填真实值而不必再改核心类型。
     ///
     /// # 相位映射
     ///
@@ -67,18 +117,26 @@ impl PointerTranslator {
     /// | `Ended` | [`PointerPhase::Up`] | 手指抬起 |
     /// | `Cancelled` | [`PointerPhase::Cancel`] | **被系统抢走**（异常结束）|
     ///
-    /// ⚠ `Cancelled` **不是** `Ended`：官方指南把「指针取消」单列为一个事件
-    /// ——「在**异常失去**触控交互时发生」。Windows 11 默认把三指 / 四指手势
-    /// 交给系统，那时应用收到的就是取消。
-    ///
-    /// 若把它当抬起：用户还没抬手、系统就接管了 ⇒ 应用以为用户松手了 ⇒
-    /// **误提交一次点击**。
+    /// ⚠ `Cancelled` **不是** `Ended`：系统接管手势时应用收到取消，核心清按下态、
+    /// **不提交点击**（否则用户还在按着就误触发一次点击）。
     ///
     /// # 坐标单位
     ///
     /// `x` / `y` 是**物理像素**（与 core 里其它坐标同一套）。
+    ///
+    /// 这是公开的触摸输入 API，签名跨后端保持稳定；参数个数是有意设计的。
+    #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub fn touch(&self, phase: winit::event::TouchPhase, id: u64, x: f32, y: f32) -> PointerEvent {
+    pub fn touch_with_details(
+        &self,
+        phase: winit::event::TouchPhase,
+        id: u64,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        contact_width: f32,
+        contact_height: f32,
+    ) -> PointerEvent {
         let phase = match phase {
             winit::event::TouchPhase::Started => PointerPhase::Down,
             winit::event::TouchPhase::Moved => PointerPhase::Move,
@@ -92,6 +150,9 @@ impl PointerTranslator {
             phase,
             source: PointerSource::Touch,
             time_ms: self.now_ms(),
+            pressure: pressure.clamp(0.0, 1.0),
+            contact_width,
+            contact_height,
         }
     }
 
@@ -106,6 +167,10 @@ impl PointerTranslator {
             phase: PointerPhase::Move,
             source: PointerSource::Mouse,
             time_ms: self.now_ms(),
+            // 鼠标没有压力 / 接触几何概念 —— 用哨兵值，不做假测量。
+            pressure: DEFAULT_POINTER_PRESSURE,
+            contact_width: UNKNOWN_CONTACT_SIZE,
+            contact_height: UNKNOWN_CONTACT_SIZE,
         }
     }
 
@@ -123,6 +188,9 @@ impl PointerTranslator {
             },
             source: PointerSource::Mouse,
             time_ms: self.now_ms(),
+            pressure: DEFAULT_POINTER_PRESSURE,
+            contact_width: UNKNOWN_CONTACT_SIZE,
+            contact_height: UNKNOWN_CONTACT_SIZE,
         }
     }
 }

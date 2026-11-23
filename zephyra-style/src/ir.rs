@@ -25,6 +25,15 @@
 use zephyra_core::id::NodeTag;
 use zephyra_core::property::{PropertyKey, PropertyValue};
 
+use crate::state::{StateFlags, StructuralState};
+
+/// How two compound selectors are joined (G50).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Combinator {
+    Descendant,
+    Child,
+}
+
 /// 一条声明：改哪个属性、改成什么。
 #[derive(Debug, Clone)]
 pub struct Declaration {
@@ -119,12 +128,20 @@ impl Selector {
 /// 排完就没用了，但留着不占多少地方，且省掉一次「排完再剥离」的遍历。
 #[derive(Debug, Clone)]
 pub struct StyleRule {
-    /// 写给谁。
+    /// 写给谁（最内层/最深的那个复合选择器）。
     pub selector: Selector,
     /// 声明什么。
     pub declarations: Vec<Declaration>,
     /// 在样式表里的原始次序（0 起）。
     order: u32,
+    /// P1: 必须全部激活的伪状态位（`:hover`、`:focused` …）。
+    pub require: StateFlags,
+    /// P1: 必须全部**不**激活的伪状态位（`:not(:disabled)`）。
+    pub exclude: StateFlags,
+    /// P1: 结构化伪类（`:first-child`、`:nth-child(2n)` …）。
+    pub structural: Vec<StructuralState>,
+    /// P1: 从外层到内层的组合器链；`apply` 从当前节点向祖先回溯匹配。
+    pub chain: Vec<(Combinator, Selector)>,
 }
 
 impl StyleRule {
@@ -137,7 +154,35 @@ impl StyleRule {
             selector,
             declarations,
             order,
+            require: StateFlags::EMPTY,
+            exclude: StateFlags::EMPTY,
+            structural: Vec::new(),
+            chain: Vec::new(),
         }
+    }
+
+    /// P1: 给规则附加伪状态与组合器链（解析器调用；普通规则不受影响）。
+    pub fn with_extended(
+        mut self,
+        require: StateFlags,
+        exclude: StateFlags,
+        structural: Vec<StructuralState>,
+        chain: Vec<(Combinator, Selector)>,
+    ) -> Self {
+        self.require = require;
+        self.exclude = exclude;
+        self.structural = structural;
+        self.chain = chain;
+        self
+    }
+
+    /// 含伪状态/结构化伪类的特异性。类型选择器仍不算权重。
+    pub fn specificity(&self) -> u32 {
+        self.selector.specificity()
+            + self.require.count()
+            + self.exclude.count()
+            + self.structural.len() as u32
+            + self.chain.iter().map(|(_, s)| s.specificity()).sum::<u32>()
     }
 
     /// 为空（没有实际设置任何属性）的规则**不参与**优先级竞争。
@@ -194,7 +239,7 @@ impl StyleSheet {
         //
         // Rust 的 `sort_by_key` 是稳定排序，而这里排序键已完全确定
         // （特异性 + order 合起来唯一），稳定与否都不影响结果。
-        numbered.sort_by_key(|r| (r.selector.specificity(), r.order));
+        numbered.sort_by_key(|r| (r.specificity(), r.order));
         Self { rules: numbered }
     }
 
@@ -222,8 +267,12 @@ impl StyleSheet {
             .map(|m| m + 1)
             .unwrap_or(0);
         for (i, r) in other.rules.into_iter().enumerate() {
-            self.rules
-                .push(StyleRule::new(r.selector, r.declarations, next + i as u32));
+            // 直接按字段搬运：P1 的伪状态/组合器字段必须一起过去，否则合并后
+            // 扩展规则会退化成普通规则。
+            self.rules.push(StyleRule {
+                order: next + i as u32,
+                ..r
+            });
         }
         // 并进来的规则可能比原有的更具体，所以整体重排一次。
         // 加载期只做一次，`apply` 不负这个代价。

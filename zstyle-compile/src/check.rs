@@ -262,6 +262,27 @@ mod tests {
     }
 
     #[test]
+    fn new_aliases_are_duplicate_detected_by_key_identity() {
+        // P0: `box-shadow` 与 `filter` 共用 FILTER 键 ⇒ 同一块里写两遍就是重复。
+        let sheet = StyleSheet::from_rules(vec![StyleRule::new(
+            Selector::named("a"),
+            vec![decl(&props::FILTER), decl(&props::FILTER)],
+            0,
+        )]);
+        let diags = duplicate_declarations("t.zstyle", &sheet);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].level, Level::Warning);
+        // P2: `line-height` 与 `text-line-height` 也共用键。
+        let report = check_text(
+            Path::new("d.zstyle"),
+            "d.zstyle".into(),
+            "text { line-height: 1; text-line-height: 2; }",
+        );
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].level, Level::Warning);
+    }
+
+    #[test]
     fn check_text_reports_clean_text_errors_and_warnings() {
         let clean = check_text(
             Path::new("t.zstyle"),

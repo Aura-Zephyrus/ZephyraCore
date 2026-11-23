@@ -36,6 +36,15 @@
 //! [`Renderer`] 能把 `DisplayList` 回放成像素：圆角矩形与描边走片元 SDF，
 //! 文本与图像走纹理采样，`Command::Path`（矢量图标）走 CPU 三角化后的三角形流、
 //! 抗锯齿靠 MSAA。
+//!
+//! ## 平台边界（诚实说明）
+//!
+//! 本 crate 是 **Windows/D3D11 专用宿主**：D3D11 + DXGI + DComp + UIA + HWND
+//! 全是 Windows 概念，所以整 crate 用 `#![cfg(windows)]` 框住。
+//! 在 Linux / macOS 目标上 `cargo check -p zephyra-winit` 会成功，但产物是
+//! **空 crate**（一个公开项都没有）—— "编译通过"不等于"后端可用"。
+//! 跨窗口/GPU 后端请用 `zephyra-vulkan`；`zephyra-winit-d3d12` 同样是 Windows-only。
+//! 详见 `docs/CROSS_PLATFORM_STATUS.md`。
 
 #![cfg(windows)]
 #![allow(unsafe_code)]
@@ -77,7 +86,7 @@ pub use zephyra_fx::cpu_only;
 pub use zephyra_fx::{cpu_raster, pixels, quad, text};
 pub use zephyra_fx::{
     create_text_engine, from_font_file, from_system_font, AtlasUploadState, Frame, InputState,
-    PixelRead, RenderReport, TextEngine, TextureNames, View, FONT_OVERRIDE_ENV,
+    PixelRead, RenderReport, TextEngine, TextureNames, View, WindowLifecycle, FONT_OVERRIDE_ENV,
 };
 pub use zephyra_fx::{srgb_bytes, write_bmp};
 
@@ -245,6 +254,10 @@ pub struct HostWindow<V: View> {
     /// 直接返回空帧、不 layout、不 paint、不 present。恢复可见时
     /// `cache.invalidate()` 强制下一帧完整重绘。
     window_visible: bool,
+    /// 生命周期去重用：最小化（`Resized(0,0)`）/ 完全遮挡后为 `true`，
+    /// 下一次隐藏→可见的边沿只发一次 `WindowLifecycle::Restored` 或 `Shown`。
+    /// 普通 resize 不置位，故不会误报恢复。
+    window_lifecycle_hidden: bool,
     /// 上一次呈现的时刻（用于 VSync 帧 pacing）。
     last_present_at: Option<std::time::Instant>,
     /// 显示器刷新周期（纳秒精度的 `Duration`）。
@@ -465,6 +478,7 @@ impl<V: View> HostWindow<V> {
             pending_inertia: None,
             dirty: true,
             window_visible: true,
+            window_lifecycle_hidden: false,
             engine: std::cell::RefCell::new(engine),
             atlas_upload: AtlasUploadState::new(),
             textures: TextureTable::new(),
@@ -754,6 +768,9 @@ impl<V: View> HostWindow<V> {
             let element = self.view.view(&ctx);
 
             // 1. 声明 → 保留 → （必要时）布局 → 降级，全部在核心里完成。
+            // 悬停元素喂给核心：驱动声明式 `hovered` 状态类与 tooltip 计时。
+            let hovered = self.router.hovered().cloned();
+            self.cache.set_hovered(hovered);
             let outcome = self
                 .cache
                 .frame(&element, ctx, (size.0 as f32, size.1 as f32));
@@ -1092,6 +1109,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Move,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         let Some(node) = self.cache.node() else {
             return false;
@@ -1153,6 +1173,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Down,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         let Some(node) = self.cache.node() else {
             return false;
@@ -1185,6 +1208,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Up,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         let Some(node) = self.cache.node() else {
             return false;
@@ -1223,9 +1249,33 @@ impl<V: View> HostWindow<V> {
     /// - **双状态**：触控**不产生悬停**（由 core 的路由器判）；
     /// - **取消 ≠ 抬起**：系统接管手势时收到的是取消（core 清按下态、
     ///   不提交点击）。
-    pub fn on_touch(&mut self, phase: winit::event::TouchPhase, id: u64, x: f32, y: f32) -> bool {
+    ///
+    /// `pressure` 来自 winit `Touch::force`（Windows WM_POINTER 是真实值，旧
+    /// WM_TOUCH 为 None → 0.5）；winit 0.30 无接触几何字段，恒传 0.0，掌面
+    /// 拒绝须用多点 id 回退启发式。
+    ///
+    /// 这是公开的宿主触摸入口，签名跨后端保持稳定；参数个数是有意设计的。
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_touch(
+        &mut self,
+        phase: winit::event::TouchPhase,
+        id: u64,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        contact_width: f32,
+        contact_height: f32,
+    ) -> bool {
         self.mark_input();
-        let ev = self.pointer_translator.touch(phase, id, x, y);
+        let ev = self.pointer_translator.touch_with_details(
+            phase,
+            id,
+            x,
+            y,
+            pressure,
+            contact_width,
+            contact_height,
+        );
         let fx_phase = match ev.phase {
             PointerPhase::Down => zephyra_fx::PointerInputPhase::Down,
             PointerPhase::Move => zephyra_fx::PointerInputPhase::Move,
@@ -1238,6 +1288,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: fx_phase,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         // 触控也要更新「指针当前位置」—— IME 插入点用它当代理。
         self.pointer_pos = (x, y);
@@ -1589,7 +1642,16 @@ impl<V: View> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
             zephyra_fx::bridge::TouchPhase::Up => WPhase::Ended,
             zephyra_fx::bridge::TouchPhase::Cancel => WPhase::Cancelled,
         };
-        self.on_touch(phase, id, x, y);
+        // 桥注入无压力 / 接触几何数据 —— 用默认值，不伪造测量值。
+        self.on_touch(
+            phase,
+            id,
+            x,
+            y,
+            zephyra_winit_input::PointerTranslator::pressure_from_force(None),
+            0.0,
+            0.0,
+        );
         self.dirty = true;
         Ok(())
     }
@@ -1640,12 +1702,22 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
     fn handle_event(&mut self, event: WindowEvent) -> HostEventOutcome {
         // 窗口遮挡/最小化感知：必须在 match 之前处理，避免 Ime 等非 Copy 类型导致部分移动。
         if let WindowEvent::Occluded(occluded) = event {
-            if occluded && self.window_visible {
-                self.window_visible = false;
-            } else if !occluded && !self.window_visible {
-                self.window_visible = true;
-                self.cache.invalidate();
-                self.dirty = true;
+            if occluded {
+                if self.window_visible {
+                    self.window_visible = false;
+                }
+                self.window_lifecycle_hidden = true;
+            } else {
+                if !self.window_visible {
+                    self.window_visible = true;
+                    self.cache.invalidate();
+                    self.dirty = true;
+                }
+                if self.window_lifecycle_hidden {
+                    self.window_lifecycle_hidden = false;
+                    self.view.on_window_event(WindowLifecycle::Shown);
+                    self.dirty = true;
+                }
             }
             return HostEventOutcome::Continue;
         }
@@ -1653,6 +1725,15 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         match event {
             WindowEvent::CloseRequested => return HostEventOutcome::Close,
             WindowEvent::Resized(size) => {
+                // Windows 最小化发 `Resized(0,0)`，恢复发非零尺寸 —— 用它做
+                // 隐藏→可见边沿的判据（winit 0.30 没有 Restored 事件）。
+                if size.width == 0 || size.height == 0 {
+                    self.window_lifecycle_hidden = true;
+                } else if self.window_lifecycle_hidden {
+                    self.window_lifecycle_hidden = false;
+                    self.view.on_window_event(WindowLifecycle::Restored);
+                    self.dirty = true;
+                }
                 let (w, h) = (size.width.max(1), size.height.max(1));
                 self.surface.resize(w, h);
                 self.dirty = true;
@@ -1700,6 +1781,11 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                     touch.id,
                     touch.location.x as f32,
                     touch.location.y as f32,
+                    // 真实压力（WM_POINTER）；旧 WM_TOUCH 无压力 → 0.5。
+                    // winit Touch 没有接触宽高 ⇒ 0.0 + 多点 id 回退。
+                    zephyra_winit_input::PointerTranslator::pressure_from_force(touch.force),
+                    0.0,
+                    0.0,
                 );
                 self.dirty = true;
             }
@@ -1770,16 +1856,26 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                     .ime(&ime, caret, &mut self.pending_text_events);
                 self.dirty = true;
             }
-            WindowEvent::Focused(false) => {
-                // 窗口失焦：焦点必须清空（否则回来后旧焦点还亮着，且按键全落到
-                // 一个看不见的节点上）。`clear` 会写回 FOCUSED=false 到旧节点。
-                // 激活闩也要清（与 WinUI `OnLostFocus` 清 `m_bIsSpaceOrEnterKeyDown`
-                // 一致）：否则失焦时若 Space 正按着，`held` 一直指着旧节点。
-                if let Some(node) = self.cache.node_mut() {
-                    self.focus.clear(Some(node));
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    // 恢复路径兜底：某些平台只发 Focused(true) 而不发非零 Resized。
+                    if self.window_lifecycle_hidden {
+                        self.window_lifecycle_hidden = false;
+                        self.view.on_window_event(WindowLifecycle::Restored);
+                    }
+                    self.view.on_window_event(WindowLifecycle::Focused);
                     self.dirty = true;
+                } else {
+                    // 窗口失焦：焦点必须清空（否则回来后旧焦点还亮着，且按键全落到
+                    // 一个看不见的节点上）。`clear` 会写回 FOCUSED=false 到旧节点。
+                    // 激活闩也要清（与 WinUI `OnLostFocus` 清 `m_bIsSpaceOrEnterKeyDown`
+                    // 一致）：否则失焦时若 Space 正按着，`held` 一直指着旧节点。
+                    if let Some(node) = self.cache.node_mut() {
+                        self.focus.clear(Some(node));
+                        self.dirty = true;
+                    }
+                    self.activation.clear();
                 }
-                self.activation.clear();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (delta_x, delta_y) = match delta {
@@ -1866,7 +1962,9 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         let wants_frame = self.dirty || self.profiler.is_running();
         #[cfg(not(debug_assertions))]
         let wants_frame = self.dirty;
-        if wants_frame {
+        // tooltip 延迟到点：空闲的事件循环不会自己醒，必须在这里把这一帧叫出来。
+        let tooltip_due = self.cache.tooltip_due();
+        if wants_frame || tooltip_due {
             let f = self.frame();
             tick.painted = f.redrawn;
             if f.redrawn {
@@ -1928,6 +2026,10 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
             return tick;
         }
 
+        // 放在 frame() 之后：tooltip 的目标与计时状态是在那一帧里算出来的。
+        if let Some(at) = self.cache.tooltip_wake_at() {
+            tick.wake_at = Some(tick.wake_at.map_or(at, |w| w.min(at)));
+        }
         tick
     }
 
@@ -1951,6 +2053,10 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
 
     fn set_title(&mut self, title: &str) {
         self.window.set_title(title);
+    }
+
+    fn set_minimized(&mut self, minimized: bool) {
+        self.window.set_minimized(minimized);
     }
 
     fn request_redraw(&self) {
@@ -2016,6 +2122,8 @@ impl<V: View + 'static> ApplicationHandler for HostWindow<V> {
         let tick = self.tick();
         if tick.wants_poll || tick.busy {
             event_loop.set_control_flow(ControlFlow::Poll);
+        } else if let Some(wake) = tick.wake_at {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }

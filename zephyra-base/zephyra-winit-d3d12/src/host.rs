@@ -41,7 +41,7 @@ use zephyra_core::input::{InputRouter, PointerPhase, RoutedEvent, RoutedEvents};
 use zephyra_core::node::Node;
 use zephyra_core::theme::Theme;
 
-use zephyra_fx::{InputState, TextEngine, View};
+use zephyra_fx::{InputState, TextEngine, View, WindowLifecycle};
 
 use zephyra_dcomp::{DcompCompositor, SwapchainDesc, VisualSlot};
 
@@ -49,6 +49,13 @@ use crate::renderer::{RenderCtx, Renderer, TextureTable, WindowTargets};
 use crate::surface::Gpu;
 use crate::swapchain::Swapchain;
 use crate::{Frame, RenderReport};
+
+/// 同一个图集 revision 最多自动重试上传多少次。
+///
+/// 上传失败时 revision **不能**被标成已上传（否则新 uv 永远对着旧纹理），但也不能
+/// 无限每帧重画：驱动挂掉时那会变成一条无止境的重绘循环。超过这个次数后停止主动
+/// 强制重绘，等下一次真实的重绘事件再试。
+const ATLAS_UPLOAD_MAX_RETRIES: u32 = 8;
 
 use zephyra_window::{
     Backend, HostEventOutcome, HostTick, WindowHandle, WindowHost, WindowKey, WindowSpec,
@@ -153,6 +160,10 @@ pub struct HostWindow<V: View> {
     /// 直接返回空帧、不 layout、不 paint、不 present。恢复可见时
     /// `cache.invalidate()` 强制下一帧完整重绘。
     window_visible: bool,
+    /// 生命周期去重用：最小化（`Resized(0,0)`）/ 完全遮挡后为 `true`，
+    /// 下一次隐藏→可见的边沿只发一次 [`WindowLifecycle::Restored`] 或
+    /// [`WindowLifecycle::Shown`]。普通 resize 不置位，故不会误报恢复。
+    window_lifecycle_hidden: bool,
     /// 最近一次**输入事件**到达的时刻。
     ///
     /// # 为什么需要它
@@ -212,6 +223,23 @@ pub struct HostWindow<V: View> {
     /// 重排；这一份纯粹是「resize 之后到底发生了什么」的观测点。
     /// 两者的值应当一致 —— 不一致本身就是缺陷（见 `docs/dev-log/task-responsive.md` B2）。
     traced_viewport: Option<(f32, f32)>,
+    /// 产出当前 `DisplayList` 的那次绘制趟**结束**时的图集 revision。
+    ///
+    /// 这是「绘制用的 uv 版本 == 上传的像素版本」契约在本宿主的锚点。理想情况下它
+    /// 记在 `RenderReport` 上（`zephyra-vector::render::quad` 已加 `atlas_revision`
+    /// 字段），但本 workspace 的 `zephyra-vector` 是 **git 依赖**（`cargo tree` 显示
+    /// `...git#6bf937a1`），本地给那个 crate 加字段这里看不见 —— 所以这里同时保留
+    /// 一份宿主侧的值，保证当前构建就能做端到端断言。
+    last_painted_atlas_rev: Option<u64>,
+    /// 同一图集 revision 的连续上传失败次数（成功后清零）。
+    ///
+    /// 失败时 [`crate::renderer::Renderer::record_upload_atlas`] 没有把像素写进 GPU
+    /// 纹理；若此时仍把 revision 标成"已上传"，新 uv 会永远对着旧图集 —— 症状是
+    /// 图集重排后前一批字跑到别人的槽位上（H1）。计数器让重试有上界，避免驱动
+    /// 持续失败时每帧强制重绘。
+    atlas_upload_failures: u32,
+    /// 上一次为图集上传失败打日志的 revision（同一 revision 只打一次）。
+    atlas_upload_failed_rev: Option<u64>,
     /// 调试桥。两种拓扑：`ZEPHYRA_DEBUG_PORT` ⇒ 监听客户端连入；CLI 注入
     /// `ZEPHYRA_MCP_PORT` ⇒ 应用连入 MCP（见 `zephyra_fx::bridge`）。连出模式
     /// 未连上时每 50 ms 唤醒驱动重连，连上后 10 ms 轮询；MCP 重启导致断流时
@@ -473,6 +501,35 @@ impl<V: View> HostWindow<V> {
         self.targets.ext_handle(&shared.gpu.device)
     }
 
+    /// 借用本窗口持有的 [`View`]（只读）。
+    ///
+    /// 宿主把 `View` 的所有权收在私有字段里；多窗口场景下调用方从
+    /// `WindowSet::host_mut` 拿到的只是 `&mut dyn Any`，downcast 成具体的
+    /// `HostWindow<V>` 之后需要这条才能访问 `V`。与 [`Self::view_mut`] 成对，
+    /// 纯新增、不改变任何既有调用点。
+    pub fn view(&self) -> &V {
+        &self.view
+    }
+
+    /// 可变借用本窗口持有的 [`View`]。
+    ///
+    /// 典型用途：shell 的 tick handler 从 OOBE 窗口取出相机帧
+    /// `host.view_mut().take_camera_frame()`，再提交给**该窗口自己**的 ext 纹理
+    /// （`host.ext_context()` / `zephyra_ext::window_ext::*`），而不是主窗那一份。
+    pub fn view_mut(&mut self) -> &mut V {
+        &mut self.view
+    }
+
+    /// 把本窗口的 ext 上下文登记到按窗口 id 索引的线程内注册表，便于 shell
+    /// 在建窗后按 `window_id` 取用（见 `zephyra_ext::window_ext`）。
+    ///
+    /// 返回同 id 之前登记的旧句柄（若被替换）。等价于
+    /// `zephyra_ext::register_window_ext_for_id(self.window_id(), self.ext_context())`，
+    /// 只是省去调用方再导入 `WindowHost::window_id`。
+    pub fn register_ext_context(&self) -> Option<zephyra_ext::ExtContextHandle> {
+        zephyra_ext::register_window_ext_for_id(self.window_key.as_u64(), self.ext_context())
+    }
+
     /// 注入应用自己的图标集（含自定义 SVG path data）。
     ///
     /// 不调用则沿用内置 `zephyra_core::icon::builtin()`。图标集必须是 `'static`
@@ -677,6 +734,7 @@ impl<V: View> HostWindow<V> {
             pending_inertia: None,
             dirty: true,
             window_visible: true,
+            window_lifecycle_hidden: false,
             input_at: None,
             input_latency_us: None,
             render_submit_us: 0,
@@ -690,6 +748,9 @@ impl<V: View> HostWindow<V> {
             system_languages: zephyra_platform_win::current().system_languages(),
             last_frame_at: None,
             traced_viewport: None,
+            last_painted_atlas_rev: None,
+            atlas_upload_failures: 0,
+            atlas_upload_failed_rev: None,
             #[cfg(debug_assertions)]
             bridge: zephyra_fx::bridge::DebugBridge::from_env(),
             #[cfg(debug_assertions)]
@@ -968,7 +1029,7 @@ impl<V: View> HostWindow<V> {
     fn frame_inner(
         &mut self,
         #[cfg(debug_assertions)] capture: Option<zephyra_fx::bridge::ShotOptions>,
-    ) -> (Frame, Option<Vec<u8>>) {
+    ) -> (Frame, Result<Option<Vec<u8>>, String>) {
         #[cfg(debug_assertions)]
         let frame_started = self.profiler.is_running().then(std::time::Instant::now);
         #[cfg(not(debug_assertions))]
@@ -994,7 +1055,10 @@ impl<V: View> HostWindow<V> {
         if self.seen_generation != shared.generation {
             if let Err(e) = self.rebuild_chain(shared) {
                 eprintln!("[zephyra-d3d12] 重建本窗口交换链失败（{e}）");
-                return (self.empty_frame(), None);
+                return (
+                    self.empty_frame(),
+                    Err(format!("重建交换链失败，无法读回像素: {e}")),
+                );
             }
         }
         self.swap_state = self.sync_swapchain(shared);
@@ -1013,7 +1077,10 @@ impl<V: View> HostWindow<V> {
                 // 不再更新，于是「看着没反应」。
                 self.try_recover_device(shared);
             }
-            return (self.empty_frame(), None);
+            return (
+                self.empty_frame(),
+                Err("设备不可用或交换链尚未就绪，无法读回像素".into()),
+            );
         }
         drain_debug_shared(shared);
 
@@ -1049,19 +1116,31 @@ impl<V: View> HostWindow<V> {
             // 「数量不变 ⇒ 内容不变」不成立 —— 淘汰一个再放进一个，数量不变而纹理已
             // 整体重排。
             let revision_now = shared.engine.borrow().atlas_revision();
-            if shared.atlas_upload.changed(revision_now).is_some() {
+            // ⚠ 上传失败时 revision 仍是 dirty（`changed` 继续返回 Some），所以这里会
+            // 逐帧重试 —— 但要封顶，否则驱动永久失败就变成无止境的重绘。
+            if shared.atlas_upload.changed(revision_now).is_some()
+                && self.atlas_upload_failures < ATLAS_UPLOAD_MAX_RETRIES
+            {
                 self.cache.invalidate();
             }
 
             // 「这一帧画什么」由核心里唯一的那份判据决定，见
             // `zephyra_core::frame::FrameCache`。
-            match self
+            // 悬停元素喂给核心：既驱动声明式 `hovered` 状态类，也驱动 tooltip 计时。
+            let hovered = self.router.hovered().cloned();
+            self.cache.set_hovered(hovered);
+            let outcome = match self
                 .cache
                 .frame(&element, ctx, (size.0 as f32, size.1 as f32))
             {
                 FrameOutcome::Unchanged => (DiffStats::default(), Damage::Full, false),
                 FrameOutcome::Updated { stats, damage, .. } => (stats, damage, true),
-            }
+            };
+            // ⚠ 必须在绘制趟**之后**读：绘制趟里的 `glyph_quads` 才是触发图集
+            // 淘汰重排的地方，重排会改写所有 uv 并推进 revision。这份值与
+            // `render_pass` 里上传的像素版本必须一致，否则字形 uv 属于旧布局。
+            self.last_painted_atlas_rev = Some(shared.engine.borrow().atlas_revision());
+            outcome
         };
         let update_us = update_started
             .map(|started| started.elapsed().as_micros() as u64)
@@ -1091,7 +1170,7 @@ impl<V: View> HostWindow<V> {
         let (report, captured) = if redrawn {
             self.render_pass(shared, damage, capture_is_some)
         } else {
-            (RenderReport::default(), None)
+            (RenderReport::default(), Ok(None))
         };
         let render_submit_us = render_started
             .map(|started| started.elapsed().as_micros() as u64)
@@ -1249,7 +1328,7 @@ impl<V: View> HostWindow<V> {
         shared: &mut Shared,
         damage: Damage,
         capture: bool,
-    ) -> (RenderReport, Option<Vec<u8>>) {
+    ) -> (RenderReport, Result<Option<Vec<u8>>, String>) {
         // # 「只重画脏区」的前提：脏区之外的上一帧画面**还在渲染目标里**
         //
         // flip model（`CreateSwapChainForComposition` 恒为 FLIP_SEQUENTIAL）的
@@ -1275,21 +1354,55 @@ impl<V: View> HostWindow<V> {
         if let Err(e) = shared.gpu.begin_frame() {
             eprintln!("[zephyra-d3d12] 开帧失败: {e}");
             drain_debug_shared(shared);
-            return (RenderReport::default(), None);
+            return (
+                RenderReport::default(),
+                Err(format!("开帧失败，无法读回像素: {e}")),
+            );
         }
 
         // 图集：只有**位图内容**变了才传。判据是 `atlas_revision()`，不是字形数 ——
         // 淘汰一个再进一个时字形数不变而纹理已整体重排，用数量当判据会让 GPU 一直
         // 抱着旧图集（画面上字全跑到别的位置）。每帧传 4MB 又会让稳态多几毫秒。
         let revision_now = shared.engine.borrow().atlas_revision();
-        if let Some(rev) = shared.atlas_upload.changed(revision_now) {
-            if let Err(e) = shared
+        // 渲染器的图集纹理边长必须与引擎位图边长一致：record_upload_atlas 用前者算
+        // 行宽，两者不同时越界且不报错（症状是图集只填了左上角 / 字形变形）。
+        debug_assert_eq!(
+            shared.renderer.atlas_size(),
+            shared.engine.borrow().atlas().size(),
+            "渲染器图集边长与引擎图集边长不一致 —— uv 的归一化分母会整体错位"
+        );
+        let upload_rev = shared.atlas_upload.changed(revision_now);
+        let mut upload_ok = false;
+        if let Some(rev) = upload_rev {
+            match shared
                 .renderer
                 .record_upload_atlas(shared.gpu.list(), shared.engine.borrow().atlas().pixels())
             {
-                eprintln!("[zephyra-d3d12] 图集上传失败（{e}），本帧文字可能不显示");
+                Ok(()) => {
+                    // ★ 只有**真的写进纹理**了才标记成功。原实现无论成败都 mark，
+                    // 于是一次失败（SurfaceError "行距装不下一行像素" 等）会让 GPU
+                    // 永远抱着旧图集，而新 UV 已经指向重排后的槽位 —— 这正是 H1
+                    // 的第二个半边：uv 对了，纹理还是旧的。
+                    shared.atlas_upload.mark(rev);
+                    upload_ok = true;
+                    self.atlas_upload_failures = 0;
+                    self.atlas_upload_failed_rev = None;
+                }
+                Err(e) => {
+                    // 同一 revision 只吵一次，避免每帧刷日志；revision 保持 dirty
+                    // 让下一帧用同一份像素重试。
+                    if self.atlas_upload_failed_rev != Some(rev) {
+                        eprintln!(
+                            "[zephyra-d3d12] 图集上传失败（revision {rev}, {e}），本帧文字可能不显示；后续重试不再重复打印"
+                        );
+                        self.atlas_upload_failed_rev = Some(rev);
+                    }
+                    self.atlas_upload_failures = self.atlas_upload_failures.saturating_add(1);
+                    if self.atlas_upload_failures < ATLAS_UPLOAD_MAX_RETRIES {
+                        self.cache.invalidate();
+                    }
+                }
             }
-            shared.atlas_upload.mark(rev);
         }
 
         // 后缓冲在每帧开头都是 `PRESENT`。不转就没有渲染目标 —— 且**不报任何错**。
@@ -1298,7 +1411,10 @@ impl<V: View> HostWindow<V> {
         // 自动转换状态。所以这一段与 MSAA 无关，始终执行。
         if let Err(e) = self.chain.barrier_to_render_target(shared.gpu.list()) {
             eprintln!("[zephyra-d3d12] 后缓冲转 RENDER_TARGET 失败: {e}");
-            return (RenderReport::default(), None);
+            return (
+                RenderReport::default(),
+                Err(format!("后缓冲状态转换失败，无法读回像素: {e}")),
+            );
         }
         // ⚠ MSAA 开启时渲染目标是**多重采样纹理**，不是后缓冲。
         //
@@ -1310,7 +1426,10 @@ impl<V: View> HostWindow<V> {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("[zephyra-d3d12] 取不到 MSAA 的 RTV: {e}");
-                    return (RenderReport::default(), None);
+                    return (
+                        RenderReport::default(),
+                        Err(format!("取不到 MSAA 渲染目标，无法读回像素: {e}")),
+                    );
                 }
             }
         } else {
@@ -1318,7 +1437,10 @@ impl<V: View> HostWindow<V> {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("[zephyra-d3d12] 取不到后缓冲的 RTV: {e}");
-                    return (RenderReport::default(), None);
+                    return (
+                        RenderReport::default(),
+                        Err(format!("取不到后缓冲渲染目标，无法读回像素: {e}")),
+                    );
                 }
             }
         };
@@ -1359,6 +1481,29 @@ impl<V: View> HostWindow<V> {
                 RenderReport::default()
             }
         };
+        // ---- FIX 3：图集 revision 的端到端契约 ----
+        //
+        // `upload_rev` 是「本帧实际上传的那份像素」的版本；`last_painted_atlas_rev`
+        // 是「DisplayList 里 uv 所属的那份图集」的版本。两者不等 ⇒ uv 指向旧布局
+        // （H1）。debug 下直接炸；release 下不信任这批 uv：把上传状态打回 dirty
+        // 并强制下一帧重画重传。
+        //
+        // 注：`zephyra-vector` 的 `RenderReport` 已加同名 `atlas_revision` 字段，
+        // 但本 workspace 通过 git 依赖那个 crate，当前编译看到的仍是旧版报告，
+        // 所以这里用宿主侧的锚点做断言（两边同步后可直接换成报告字段）。
+        if upload_ok {
+            let uploaded = upload_rev.expect("upload_ok 蕴含 upload_rev 为 Some");
+            if let Some(painted) = self.last_painted_atlas_rev {
+                debug_assert_eq!(
+                    uploaded, painted,
+                    "上传的图集像素 revision 与绘制该 DisplayList 时的图集 revision 不一致 —— 字形 uv 可能来自旧布局"
+                );
+                if uploaded != painted {
+                    shared.atlas_upload.reset();
+                    self.cache.invalidate();
+                }
+            }
+        }
         // ⚠ MSAA 解析必须在 `barrier_to_present` **之前**、且必须画完之后。
         //
         // 画进 MSAA 纹理的内容不会出现在后缓冲上 —— 漏掉这步的症状是「画面卡在
@@ -1369,6 +1514,7 @@ impl<V: View> HostWindow<V> {
                 eprintln!("[zephyra-d3d12] MSAA 解析失败: {e}");
             }
         }
+        let mut capture_error: Option<String> = None;
         let staging = if capture {
             match self
                 .chain
@@ -1376,7 +1522,9 @@ impl<V: View> HostWindow<V> {
             {
                 Ok(staging) => Some(staging),
                 Err(e) => {
-                    eprintln!("[zephyra-d3d12] 截图读回命令记录失败: {e}");
+                    let reason = format!("截图读回命令记录失败: {e}");
+                    eprintln!("[zephyra-d3d12] {reason}");
+                    capture_error = Some(reason);
                     None
                 }
             }
@@ -1388,20 +1536,24 @@ impl<V: View> HostWindow<V> {
         }
         if let Err(e) = shared.gpu.submit() {
             eprintln!("[zephyra-d3d12] 提交失败: {e}");
-            return (report, None);
+            return (report, Err(format!("提交绘制命令失败，无法读回像素: {e}")));
         }
-        let captured = if let Some(staging) = staging {
+        let captured = if let Some(reason) = capture_error {
+            Err(reason)
+        } else if let Some(staging) = staging {
             if let Err(e) = shared.gpu.wait_gpu() {
-                eprintln!("[zephyra-d3d12] 等待截图读回失败: {e}");
-                None
+                let reason = format!("等待截图读回失败: {e}");
+                eprintln!("[zephyra-d3d12] {reason}");
+                Err(reason)
             } else {
                 let size = self.chain.content_size();
                 let pixels = crate::Offscreen::map(&staging, size);
                 if pixels.is_empty() {
-                    eprintln!("[zephyra-d3d12] 截图读回缓冲为空");
-                    None
+                    let reason = "截图读回缓冲为空（Map 失败或行距不合法）".to_string();
+                    eprintln!("[zephyra-d3d12] {reason}");
+                    Err(reason)
                 } else {
-                    Some(zephyra_fx::pixels::bmp_bytes(
+                    Ok(Some(zephyra_fx::pixels::bmp_bytes(
                         &zephyra_fx::PixelRead {
                             data: pixels,
                             order: zephyra_fx::pixels::ChannelOrder::Rgba,
@@ -1412,11 +1564,11 @@ impl<V: View> HostWindow<V> {
                             declared_height: size.1,
                         },
                         true,
-                    ))
+                    )))
                 }
             }
         } else {
-            None
+            Ok(None)
         };
         (report, captured)
     }
@@ -1771,6 +1923,9 @@ impl<V: View> HostWindow<V> {
         // 旧纹理属于旧设备，必须清掉（槽位也失效了）。
         shared.textures = TextureTable::new();
         shared.atlas_upload.reset();
+        // 设备换了，之前那次失败属于旧设备，不能让它继续占着重试额度。
+        self.atlas_upload_failures = 0;
+        self.atlas_upload_failed_rev = None;
         // 代次 +1：其它窗口在自己的下一帧看到它，就会重建各自的交换链。
         shared.generation = shared.generation.wrapping_add(1);
         self.compositor = compositor;
@@ -2117,6 +2272,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Move,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         if trace_enabled() {
             eprintln!("[trace] CursorMoved ({x:.1}, {y:.1})");
@@ -2174,6 +2332,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Down,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         let theme = self.theme;
         self.route(|router, node, out| router.on_pointer(node, ev, Context::new(theme), out))
@@ -2192,6 +2353,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: zephyra_fx::PointerInputPhase::Up,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         let theme = self.theme;
         let (changed, out) =
@@ -2230,9 +2394,35 @@ impl<V: View> HostWindow<V> {
     /// # 坐标
     ///
     /// winit 给的是**物理像素**（`location`），与本宿主其它坐标同一套。
-    pub fn on_touch(&mut self, phase: winit::event::TouchPhase, id: u64, x: f32, y: f32) -> bool {
+    ///
+    /// # 压力 / 接触几何
+    ///
+    /// `pressure` 由 winit `Touch::force` 归一化而来（Windows `WM_POINTER` 路径
+    /// 是真实压力，旧 `WM_TOUCH` 路径为 None → 默认 0.5）。接触几何 winit 0.30
+    /// 不提供，恒传 0.0 —— 掌面拒绝须用多点 id 回退启发式。
+    ///
+    /// 这是公开的宿主触摸入口，签名跨后端保持稳定；参数个数是有意设计的。
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_touch(
+        &mut self,
+        phase: winit::event::TouchPhase,
+        id: u64,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        contact_width: f32,
+        contact_height: f32,
+    ) -> bool {
         self.mark_input();
-        let ev = self.pointer_translator.touch(phase, id, x, y);
+        let ev = self.pointer_translator.touch_with_details(
+            phase,
+            id,
+            x,
+            y,
+            pressure,
+            contact_width,
+            contact_height,
+        );
         let fx_phase = match ev.phase {
             PointerPhase::Down => zephyra_fx::PointerInputPhase::Down,
             PointerPhase::Move => zephyra_fx::PointerInputPhase::Move,
@@ -2245,6 +2435,9 @@ impl<V: View> HostWindow<V> {
             y,
             phase: fx_phase,
             source: ev.source,
+            pressure: ev.pressure,
+            contact_width: ev.contact_width,
+            contact_height: ev.contact_height,
         });
         if trace_enabled() {
             eprintln!("[trace] Touch {:?} id={} ({x:.1}, {y:.1})", ev.phase, ev.id);
@@ -2568,7 +2761,17 @@ impl<V: View + 'static> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
             zephyra_fx::bridge::TouchPhase::Up => WPhase::Ended,
             zephyra_fx::bridge::TouchPhase::Cancel => WPhase::Cancelled,
         };
-        self.on_touch(phase, id, x, y);
+        // 桥注入没有压力 / 接触几何数据：用文档化的默认值，不伪造测量值
+        // （与真实触摸走同一条 on_touch 路径）。
+        self.on_touch(
+            phase,
+            id,
+            x,
+            y,
+            zephyra_winit_input::PointerTranslator::pressure_from_force(None),
+            0.0,
+            0.0,
+        );
         self.dirty = true;
         self.sync_input();
         Ok(())
@@ -2579,7 +2782,29 @@ impl<V: View + 'static> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
         if frame.redrawn {
             self.present();
         }
-        screenshot
+        screenshot.ok().flatten()
+    }
+
+    /// Typed readback: a failed capture is a recoverable error, not a missing
+    /// capability. The reason comes straight from the readback path, so the
+    /// bridge can report "像素读回失败（可重试）: …" instead of the old,
+    /// misleading "后端不支持像素读回".
+    fn screenshot_ex(
+        &mut self,
+        opts: zephyra_fx::bridge::ShotOptions,
+    ) -> Result<Vec<u8>, zephyra_fx::bridge::ShotError> {
+        use zephyra_fx::bridge::ShotError;
+        let (frame, screenshot) = self.frame_inner(Some(opts));
+        if frame.redrawn {
+            self.present();
+        }
+        match screenshot {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(ShotError::failed(
+                "宿主记录了截图但没有产出像素（本帧未重绘）",
+            )),
+            Err(reason) => Err(ShotError::failed(reason)),
+        }
     }
 }
 
@@ -2613,12 +2838,22 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
     fn handle_event(&mut self, event: WEvent) -> HostEventOutcome {
         // 窗口遮挡/最小化感知：必须在 match 之前处理，避免 Ime 等非 Copy 类型导致部分移动。
         if let WEvent::Occluded(occluded) = event {
-            if occluded && self.window_visible {
-                self.window_visible = false;
-            } else if !occluded && !self.window_visible {
-                self.window_visible = true;
-                self.cache.invalidate();
-                self.dirty = true;
+            if occluded {
+                if self.window_visible {
+                    self.window_visible = false;
+                }
+                self.window_lifecycle_hidden = true;
+            } else {
+                if !self.window_visible {
+                    self.window_visible = true;
+                    self.cache.invalidate();
+                    self.dirty = true;
+                }
+                if self.window_lifecycle_hidden {
+                    self.window_lifecycle_hidden = false;
+                    self.view.on_window_event(WindowLifecycle::Shown);
+                    self.dirty = true;
+                }
             }
             return HostEventOutcome::Continue;
         }
@@ -2629,7 +2864,17 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                 // `WindowSet` 只关这一个窗口。这里只把结论报上去。
                 return HostEventOutcome::Close;
             }
-            WEvent::Resized(_) => {
+            WEvent::Resized(size) => {
+                // ⚠ Windows 最小化会发 `Resized(0,0)`，恢复时发非零尺寸；这是
+                // winit 0.30 在 Windows 上没有 `Restored` 事件的可靠替代信号。
+                // 用 `window_lifecycle_hidden` 去重：普通拖拽 resize 不报恢复。
+                if size.width == 0 || size.height == 0 {
+                    self.window_lifecycle_hidden = true;
+                } else if self.window_lifecycle_hidden {
+                    self.window_lifecycle_hidden = false;
+                    self.view.on_window_event(WindowLifecycle::Restored);
+                    self.dirty = true;
+                }
                 // 只置脏，**不**在这里 resize：同一帧里「提交 + resize + 呈现」会打架。
                 // 下一帧由 `frame()` 开头的 `sync_swapchain` 处理。
                 self.dirty = true;
@@ -2673,6 +2918,12 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                     touch.id,
                     touch.location.x as f32,
                     touch.location.y as f32,
+                    // Windows WM_POINTER 路径给真实压力；旧 WM_TOUCH 给 None
+                    // → pressure_from_force 返回 0.5。winit Touch 没有接触区
+                    // 宽高字段（rcContact 被丢弃）⇒ 0.0，掌面拒绝用多点 id 回退。
+                    zephyra_winit_input::PointerTranslator::pressure_from_force(touch.force),
+                    0.0,
+                    0.0,
                 );
                 self.dirty = true;
             }
@@ -2714,15 +2965,25 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                 }
                 self.dirty = true;
             }
-            WEvent::Focused(false) => {
-                // 窗口失焦：焦点必须清空（否则回来后旧焦点还亮着，且按键全落到
-                // 一个看不见的节点上）。`clear` 会写回 FOCUSED=false 到旧节点。
-                // 激活闩也清（与 D3D11 / Vulkan 宿主一致）。
-                if let Some(node) = self.cache.node_mut() {
-                    self.focus.clear(Some(node));
+            WEvent::Focused(focused) => {
+                if focused {
+                    // 恢复路径兜底：某些平台只发 Focused(true) 而不发非零 Resized。
+                    if self.window_lifecycle_hidden {
+                        self.window_lifecycle_hidden = false;
+                        self.view.on_window_event(WindowLifecycle::Restored);
+                    }
+                    self.view.on_window_event(WindowLifecycle::Focused);
                     self.dirty = true;
+                } else {
+                    // 窗口失焦：焦点必须清空（否则回来后旧焦点还亮着，且按键全落到
+                    // 一个看不见的节点上）。`clear` 会写回 FOCUSED=false 到旧节点。
+                    // 激活闩也清（与 D3D11 / Vulkan 宿主一致）。
+                    if let Some(node) = self.cache.node_mut() {
+                        self.focus.clear(Some(node));
+                        self.dirty = true;
+                    }
+                    self.activation.clear();
                 }
-                self.activation.clear();
             }
             WEvent::Ime(ime) => {
                 // 候选窗贴在**焦点文本框的光标**下沿，不再跟鼠标跑（见 `ime_caret`）。
@@ -2776,8 +3037,11 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         if !self.window_visible {
             let mut tick = HostTick {
                 device_dead: self.chain.device_dead(),
+                visible: self.window_visible,
                 ..HostTick::default()
             };
+            // 由 WindowSet 的 aggregate_tick 据 visible=false 摘掉 Poll，
+            // 换成慢速重试；这里保留 wants_poll 只是表达「桥仍想被服务」。
             tick.wants_poll = true;
             tick.busy = false;
             return tick;
@@ -2813,6 +3077,7 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         }
         let mut tick = HostTick {
             device_dead: self.chain.device_dead(),
+            visible: self.window_visible,
             ..HostTick::default()
         };
         // ⚠⚠ **不要**因为「采样器在跑」就强制渲染。
@@ -2899,6 +3164,10 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                 return tick;
             }
         }
+        // tooltip 延迟到点：空闲的事件循环不会自己醒，必须在这里把这一帧叫出来。
+        if self.cache.tooltip_due() {
+            self.dirty = true;
+        }
         if self.dirty || self.chain.device_dead() || self.uia_needs_frame() {
             let f = self.frame();
             if f.redrawn {
@@ -2909,6 +3178,11 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         // ⚠ `busy` 里**不要**有 `profiler.is_running()`（理由见上面那段注释）：
         // 那会让事件循环在采样期间全速空转，而空转出来的帧**不代表真实运行**。
         tick.busy = self.dirty || self.uia_needs_frame() || animating;
+        // 放在 frame() 之后：tooltip 的目标与计时状态是在那一帧里算出来的。
+        // 用 min 合并，别覆盖桥 / 呈现封顶已经请求的唤醒时刻。
+        if let Some(at) = self.cache.tooltip_wake_at() {
+            tick.wake_at = Some(tick.wake_at.map_or(at, |w| w.min(at)));
+        }
         tick
     }
 
@@ -2936,6 +3210,10 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
 
     fn set_title(&mut self, title: &str) {
         self.window.set_title(title);
+    }
+
+    fn set_minimized(&mut self, minimized: bool) {
+        self.window.set_minimized(minimized);
     }
 
     fn request_redraw(&self) {

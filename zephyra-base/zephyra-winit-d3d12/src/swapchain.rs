@@ -34,6 +34,26 @@ use zephyra_dcomp::{create_composition_swapchain, present_one, SwapchainDesc};
 
 use crate::surface::{create_resource, heap_props, DescriptorHeap, Gpu, Staging, SurfaceError};
 
+/// Whether a cached readback buffer can serve another capture of `size`.
+///
+/// This is a pure function so the exact-size boundary can be regression-tested
+/// without a GPU. `GetCopyableFootprints` reports the byte count WITHOUT the
+/// last row's pitch padding, i.e. `pitch * (height - 1) + width * 4`. Comparing
+/// the cached byte count with `pitch * height` rejects every buffer by the
+/// padding of one row and silently turns the cache into a per-capture
+/// allocation — which is what made consecutive screenshots exhaust memory.
+pub(crate) fn readback_can_reuse(
+    cached_row_pitch: u32,
+    cached_byte_width: u64,
+    driver_row_pitch: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let tight = u64::from(width) * 4;
+    let needed = u64::from(cached_row_pitch) * u64::from(height.saturating_sub(1)) + tight;
+    cached_row_pitch >= driver_row_pitch && cached_byte_width >= needed
+}
+
 /// 问设备到底坏没坏。返回 `Some(reason)` = 坏，`None` = 还活着。
 ///
 /// # 为什么不直接用调用点的 HRESULT
@@ -273,6 +293,24 @@ pub struct Swapchain {
     /// 本仓的顺序改为：先建新链 → SetContent(新) → Commit → 才放旧链。
     superseded: Option<IDXGISwapChain1>,
 
+    /// Reusable CPU-visible readback buffer for screenshot captures.
+    ///
+    /// # Why this must be cached
+    ///
+    /// `record_readback` used to create a fresh committed READBACK resource on
+    /// every `shot`. The D3D12 runtime / debug layer does not return those
+    /// allocations to the OS promptly; after a few dozen consecutive captures
+    /// (the `capture_animation` + `profile_animation` repro) the next
+    /// `CreateCommittedResource` fails with `E_OUTOFMEMORY (0x8007000E)`, which
+    /// the bridge then misreported as "backend does not support readback".
+    /// Restarting the app merely reset the allocation counter.
+    ///
+    /// One buffer, grown only when the viewport grows, makes the number of
+    /// committed allocations O(1) instead of O(captures). It is safe to reuse:
+    /// `Gpu::begin_frame` waits for the queue before the next copy is recorded,
+    /// and the copy completes before `Offscreen::map` reads from the buffer.
+    readback: Option<Staging>,
+
     ///
     /// # 为什么必须有这个标志
     ///
@@ -340,6 +378,7 @@ impl Swapchain {
             content: size,
             was_recreated: false,
             device_dead: None,
+            readback: None,
         };
         me.rebuild_views(&gpu.device)?;
         me.rebuild_msaa(&gpu.device)?;
@@ -368,8 +407,13 @@ impl Swapchain {
     ///
     /// The caller must invoke this after any MSAA resolve and before transitioning
     /// the back buffer to PRESENT, then submit and wait before mapping the staging buffer.
+    ///
+    /// The CPU-visible buffer is cached in [`Self::readback`] and reused across
+    /// captures; a new committed resource is created only when the viewport
+    /// grows past what the cached buffer can hold. See the field docs for why
+    /// allocating on every capture makes consecutive screenshots fail.
     pub fn record_readback(
-        &self,
+        &mut self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
     ) -> Result<Staging, SurfaceError> {
@@ -402,16 +446,59 @@ impl Swapchain {
                 Some(&mut total),
             );
         }
-        let buffer = create_resource(
-            device,
-            &heap_props(D3D12_HEAP_TYPE_READBACK),
-            &crate::renderer::buffer_desc(total),
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )?;
-        let staging = Staging {
-            buffer,
-            row_pitch: footprint.Footprint.RowPitch,
-            byte_width: total,
+        // Reuse the cached buffer when it can hold this capture. The row pitch
+        // recorded into `footprint` MUST be the one `Offscreen::map` will use,
+        // so when reusing we overwrite the freshly computed pitch with the
+        // cached one (a larger, still correctly aligned pitch is fine).
+        //
+        // `GetCopyableFootprints` reports `total` WITHOUT the padding of the
+        // last row (`pitch * (h - 1) + width * 4`), so comparing `byte_width`
+        // with `pitch * h` would reject a perfectly reusable buffer. Compute
+        // the exact footprint the copy would write with the cached pitch.
+        let cached = self.readback.as_ref().and_then(|s| {
+            readback_can_reuse(
+                s.row_pitch,
+                s.byte_width,
+                footprint.Footprint.RowPitch,
+                size.0,
+                size.1,
+            )
+            .then(|| s.clone())
+        });
+        let staging = if let Some(staging) = cached {
+            footprint.Footprint.RowPitch = staging.row_pitch;
+            staging
+        } else {
+            let desc = crate::renderer::buffer_desc(total);
+            let buffer = match create_resource(
+                device,
+                &heap_props(D3D12_HEAP_TYPE_READBACK),
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ) {
+                Ok(buffer) => buffer,
+                Err(first) => {
+                    // Transient allocation pressure (e.g. an old buffer of
+                    // ours still being torn down after a resize) must not be
+                    // reported as "unsupported". Release what we hold and
+                    // retry once with the original error preserved.
+                    drop(self.readback.take());
+                    create_resource(
+                        device,
+                        &heap_props(D3D12_HEAP_TYPE_READBACK),
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )
+                    .map_err(|_| first)?
+                }
+            };
+            let staging = Staging {
+                buffer,
+                row_pitch: footprint.Footprint.RowPitch,
+                byte_width: total,
+            };
+            self.readback = Some(staging.clone());
+            staging
         };
 
         Gpu::barrier(

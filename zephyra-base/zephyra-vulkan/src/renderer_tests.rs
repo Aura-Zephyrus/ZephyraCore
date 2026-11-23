@@ -18,7 +18,7 @@ const BOUNDS: Rect = Rect::new(10.0, 11.0, 7.0, 9.0);
 struct FillRed;
 
 impl RenderHook for FillRed {
-    fn draw(&mut self, ctx: HookCtx<'_>, bounds: Rect, source: &RenderSource) {
+    fn draw(&mut self, ctx: HookCtx, bounds: Rect, source: &RenderSource) {
         assert_eq!(source.payload::<u32>(), Some(&42));
         let attachments = [vk::ClearAttachment {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -50,10 +50,11 @@ impl RenderHook for FillRed {
                 height: 1,
             },
         }];
+        // HookCtx::device 现在返回 &ash::Device（字段本身是裸指针，见该类型文档）。
+        let device = ctx.device();
         unsafe {
-            ctx.device.cmd_set_scissor(ctx.cmd, 0, &scissor);
-            ctx.device
-                .cmd_clear_attachments(ctx.cmd, &attachments, &rects);
+            device.cmd_set_scissor(ctx.cmd, 0, &scissor);
+            device.cmd_clear_attachments(ctx.cmd, &attachments, &rects);
         }
     }
 }

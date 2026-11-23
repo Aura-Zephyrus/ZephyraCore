@@ -1,0 +1,20 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+warning: constant `EMBEDDED_CONFIG` is never used
+ --> E:\tmp\zc-final-verify-target\debug\build\zephyra-app-config-db209140267a6071\out/embedded_config.rs:1:7
+  |
+1 | const EMBEDDED_CONFIG: Option<(&str, &str)> = None;
+  |       ^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `zephyra-app-config` (lib) generated 1 warning
+   Compiling khronos-egl v6.0.0
+   Compiling bit-set v0.8.0
+error: could not parse/generate dep info at: E:\tmp\zc-final-verify-target\debug\deps\bit_set-d2e549b1be7e7296.d
+
+Caused by:
+  failed to write `E:\tmp\zc-final-verify-target\debug\.fingerprint\bit-set-d2e549b1be7e7296\dep-lib-bit_set`
+
+Caused by:

@@ -628,6 +628,218 @@ pub static FOCUSED: PropertyKey = PropertyKey::new("Focused", PropertyValue::boo
 /// 两个问题两个属性。控件层同时声明两者即成一个键盘可达的按钮。
 pub static ACTIVATABLE: PropertyKey = PropertyKey::new("Activatable", PropertyValue::bool(false));
 
+// ===========================================================================
+// ZSTYLE CSS-COVERAGE 集成（P0–P5）
+// ===========================================================================
+//
+// 下面这些键全部来自 docs/ZSTYLE_CSS_COVERAGE.md 的六个工作包。约定：
+// - 结构化值用 `Float(NAN)` 作「未设置」哨兵，`get::<T>()` 失败 = 未设置；
+// - 🟢/🟡 的键按真实语义选 `new` / `inheritable` / `layout`；
+// - 🔴 渲染器相关键只承载**语法与数据**，像素仍需渲染器工作，绝不在文档里
+//   宣称视觉支持（见 ZSTYLE_CSS_COVERAGE.md 的 Integration status 附录）。
+// 名字唯一性由 `zstyle-compile/src/props_map.rs` 的门禁测试保证。
+
+// ---- P1 / WP5: 伪状态选择器 + zstyle 原生运动词汇 (G46–G54) ----
+
+/// `:hover` / `:hovered`。由输入层每帧写入；样式表只能读它做选择依据。
+pub static HOVERED: PropertyKey = PropertyKey::new("Hovered", PropertyValue::bool(false));
+
+/// `:active` / `:pressed`。由输入层每帧写入。
+pub static PRESSED: PropertyKey = PropertyKey::new("Pressed", PropertyValue::bool(false));
+
+/// zstyle 原生运动预设（`motion:`），语法层数据；驱动仍以 `.enter-N` 类推进。
+pub static MOTION: PropertyKey = PropertyKey::new("Motion", PropertyValue::static_str(""));
+
+/// `motion-step:`：量化的步进类编号（1..=8）。语法层数据。
+pub static MOTION_STEP: PropertyKey = PropertyKey::new("Motion.Step", PropertyValue::int(0));
+
+/// `motion-duration:`：毫秒数。语法层数据。
+pub static MOTION_DURATION: PropertyKey =
+    PropertyKey::new("Motion.Duration", PropertyValue::float(f32::NAN));
+
+/// `motion-delay:`：毫秒数。语法层数据。
+pub static MOTION_DELAY: PropertyKey =
+    PropertyKey::new("Motion.Delay", PropertyValue::float(f32::NAN));
+
+/// `motion-easing:`：`anim::Easing` 分层名。语法层数据。
+pub static MOTION_EASING: PropertyKey =
+    PropertyKey::new("Motion.Easing", PropertyValue::static_str(""));
+
+/// `motion-iterations:`：次数或 `infinite`。语法层数据。
+pub static MOTION_ITERATIONS: PropertyKey =
+    PropertyKey::new("Motion.Iterations", PropertyValue::static_str(""));
+
+// ---- P2 / WP1: 排版 (G01–G13) ----
+
+/// 字体风格（`FontStyle` / `Stretch` 等结构化值；🔴 shaper 待接）。
+pub static FONT_STYLE: PropertyKey =
+    PropertyKey::inheritable("Font.Style", PropertyValue::float(f32::NAN));
+
+/// 字体拉伸（`font-stretch`，🔴 shaper 待接）。
+pub static FONT_STRETCH: PropertyKey =
+    PropertyKey::inheritable("Font.Stretch", PropertyValue::float(f32::NAN));
+
+/// 可变字体光学尺寸（`font-optical-sizing`，🔴 shaper 待接）。
+pub static FONT_OPTICAL_SIZING: PropertyKey =
+    PropertyKey::inheritable("Font.OpticalSizing", PropertyValue::float(f32::NAN));
+
+/// 可变字体大小调整（`font-size-adjust`，🔴 shaper 待接）。
+pub static FONT_SIZE_ADJUST: PropertyKey =
+    PropertyKey::inheritable("Font.SizeAdjust", PropertyValue::float(f32::NAN));
+
+/// 文本变换（`text-transform`，🔴 shaper 待接）。
+pub static TEXT_TRANSFORM: PropertyKey =
+    PropertyKey::inheritable_layout("Text.Transform", PropertyValue::float(f32::NAN));
+
+/// 空白折叠策略（`white-space`，🔴 布局待接）。
+pub static WHITE_SPACE: PropertyKey =
+    PropertyKey::inheritable_layout("White.Space", PropertyValue::float(f32::NAN));
+
+/// 首行缩进（`text-indent`，🔴 布局待接）。
+pub static TEXT_INDENT: PropertyKey =
+    PropertyKey::inheritable_layout("Text.Indent", PropertyValue::float(f32::NAN));
+
+/// 文字描边（`text-stroke`，🔴 光栅化待接）。
+pub static TEXT_STROKE: PropertyKey =
+    PropertyKey::inheritable("Text.Stroke", PropertyValue::float(f32::NAN));
+
+/// 文字着重号（`text-emphasis`，🔴 shaper 待接）。
+pub static TEXT_EMPHASIS: PropertyKey =
+    PropertyKey::inheritable("Text.Emphasis", PropertyValue::float(f32::NAN));
+
+/// 制表位宽度（`tab-size`，🔴 shaper 待接）。
+pub static TAB_SIZE: PropertyKey =
+    PropertyKey::inheritable_layout("Tab.Size", PropertyValue::float(f32::NAN));
+
+/// 文本装饰颜色（`text-decoration-color`）。结构化值，主题令牌延后解析。
+pub static TEXT_DECORATION_COLOR: PropertyKey =
+    PropertyKey::inheritable("Text.DecorationColor", PropertyValue::float(f32::NAN));
+
+/// 末行对齐（`text-align-last`，🔴 布局待接）。
+pub static TEXT_ALIGN_LAST: PropertyKey =
+    PropertyKey::inheritable_layout("Text.AlignLast", PropertyValue::float(f32::NAN));
+
+// ---- P3 / WP6: 布局 (G55–G66) —— 名字与 value_ext_layout::HANDLED_KEY_NAMES 一致 ----
+
+/// `z-index`（🟡 已具备 `SortKey.z`，只差 getter/paint 读取）。
+pub static Z_INDEX: PropertyKey = PropertyKey::new("ZIndex", PropertyValue::float(f32::NAN));
+
+/// `outline` 复合值（🟡/🔴：外扩几何仍需绘制路径）。
+pub static OUTLINE: PropertyKey = PropertyKey::new("Outline", PropertyValue::float(f32::NAN));
+/// 描边宽度。
+pub static OUTLINE_WIDTH: PropertyKey =
+    PropertyKey::new("OutlineWidth", PropertyValue::float(f32::NAN));
+/// 描边颜色（颜色或主题令牌）。
+pub static OUTLINE_COLOR: PropertyKey =
+    PropertyKey::new("OutlineColor", PropertyValue::float(f32::NAN));
+/// 描边线型。
+pub static OUTLINE_STYLE: PropertyKey =
+    PropertyKey::new("OutlineStyle", PropertyValue::float(f32::NAN));
+/// 描边外扩距离。
+pub static OUTLINE_OFFSET: PropertyKey =
+    PropertyKey::new("OutlineOffset", PropertyValue::float(f32::NAN));
+
+/// 四边 margin 复合值（🔴：布局尚未消费）。
+pub static MARGIN: PropertyKey = PropertyKey::layout("Margin", PropertyValue::float(f32::NAN));
+pub static MARGIN_TOP: PropertyKey =
+    PropertyKey::layout("MarginTop", PropertyValue::float(f32::NAN));
+pub static MARGIN_RIGHT: PropertyKey =
+    PropertyKey::layout("MarginRight", PropertyValue::float(f32::NAN));
+pub static MARGIN_BOTTOM: PropertyKey =
+    PropertyKey::layout("MarginBottom", PropertyValue::float(f32::NAN));
+pub static MARGIN_LEFT: PropertyKey =
+    PropertyKey::layout("MarginLeft", PropertyValue::float(f32::NAN));
+
+pub static GRID_TEMPLATE_COLUMNS: PropertyKey =
+    PropertyKey::new("GridTemplateColumns", PropertyValue::float(f32::NAN));
+pub static GRID_TEMPLATE_ROWS: PropertyKey =
+    PropertyKey::new("GridTemplateRows", PropertyValue::float(f32::NAN));
+pub static GRID_AUTO_FLOW: PropertyKey =
+    PropertyKey::new("GridAutoFlow", PropertyValue::float(f32::NAN));
+pub static GRID_AREA: PropertyKey = PropertyKey::new("GridArea", PropertyValue::float(f32::NAN));
+
+pub static MASK_IMAGE: PropertyKey = PropertyKey::new("MaskImage", PropertyValue::float(f32::NAN));
+pub static MASK_MODE: PropertyKey = PropertyKey::new("MaskMode", PropertyValue::float(f32::NAN));
+pub static MASK_COMPOSITE: PropertyKey =
+    PropertyKey::new("MaskComposite", PropertyValue::float(f32::NAN));
+
+pub static PADDING_TOP: PropertyKey =
+    PropertyKey::layout("PaddingTop", PropertyValue::float(f32::NAN));
+pub static PADDING_RIGHT: PropertyKey =
+    PropertyKey::layout("PaddingRight", PropertyValue::float(f32::NAN));
+pub static PADDING_BOTTOM: PropertyKey =
+    PropertyKey::layout("PaddingBottom", PropertyValue::float(f32::NAN));
+pub static PADDING_LEFT: PropertyKey =
+    PropertyKey::layout("PaddingLeft", PropertyValue::float(f32::NAN));
+
+pub static OVERFLOW_X: PropertyKey =
+    PropertyKey::layout("OverflowX", PropertyValue::float(f32::NAN));
+pub static OVERFLOW_Y: PropertyKey =
+    PropertyKey::layout("OverflowY", PropertyValue::float(f32::NAN));
+pub static OVERFLOW_CLIP_MARGIN: PropertyKey =
+    PropertyKey::layout("OverflowClipMargin", PropertyValue::float(f32::NAN));
+
+pub static ASPECT_RATIO: PropertyKey =
+    PropertyKey::layout("AspectRatio", PropertyValue::float(f32::NAN));
+pub static BOX_SIZING: PropertyKey =
+    PropertyKey::layout("BoxSizing", PropertyValue::float(f32::NAN));
+pub static STICKY_TOP: PropertyKey =
+    PropertyKey::layout("StickyTop", PropertyValue::float(f32::NAN));
+
+pub static SCROLL_BEHAVIOR: PropertyKey =
+    PropertyKey::new("ScrollBehavior", PropertyValue::float(f32::NAN));
+pub static SCROLL_SNAP_TYPE: PropertyKey =
+    PropertyKey::new("ScrollSnapType", PropertyValue::float(f32::NAN));
+pub static SCROLLBAR_WIDTH: PropertyKey =
+    PropertyKey::new("ScrollbarWidth", PropertyValue::float(f32::NAN));
+
+pub static OBJECT_FIT: PropertyKey = PropertyKey::new("ObjectFit", PropertyValue::float(f32::NAN));
+pub static OBJECT_POSITION: PropertyKey =
+    PropertyKey::new("ObjectPosition", PropertyValue::float(f32::NAN));
+pub static IMAGE_RENDERING: PropertyKey =
+    PropertyKey::new("ImageRendering", PropertyValue::float(f32::NAN));
+
+pub static STROKE_WIDTH: PropertyKey =
+    PropertyKey::new("StrokeWidth", PropertyValue::float(f32::NAN));
+pub static STROKE_COLOR: PropertyKey =
+    PropertyKey::new("StrokeColor", PropertyValue::float(f32::NAN));
+pub static FILL_RULE: PropertyKey = PropertyKey::new("FillRule", PropertyValue::float(f32::NAN));
+
+// ---- P4 / WP2: 变换 (G14–G22) ----
+//
+// `ROTATE` / `SKEW_*` / `TRANSFORM_ORIGIN` / `TRANSFORM` 是 🔴：`Quad` 尚无变换矩阵。
+// `TRANSLATE` / `SCALE` 是 🟢 糖：解析器产出可 `as_split()` 的值，getter 展开到
+// 既有的权威 `TRANSLATE_X/Y` / `SCALE_X/Y`，不改动那四个既有键。
+pub static TRANSLATE: PropertyKey = PropertyKey::new("Translate", PropertyValue::float(f32::NAN));
+pub static SCALE: PropertyKey = PropertyKey::new("Scale", PropertyValue::float(f32::NAN));
+pub static ROTATE: PropertyKey = PropertyKey::new("Rotate", PropertyValue::float(f32::NAN));
+pub static SKEW_X: PropertyKey = PropertyKey::new("SkewX", PropertyValue::float(f32::NAN));
+pub static SKEW_Y: PropertyKey = PropertyKey::new("SkewY", PropertyValue::float(f32::NAN));
+pub static TRANSFORM_ORIGIN: PropertyKey =
+    PropertyKey::new("TransformOrigin", PropertyValue::float(f32::NAN));
+pub static TRANSFORM: PropertyKey = PropertyKey::new("Transform", PropertyValue::float(f32::NAN));
+
+// ---- P5 / WP3: 背景与渐变 (G23–G32) —— 全部 🔴 语法层 ----
+
+pub static BACKGROUND_IMAGE: PropertyKey =
+    PropertyKey::new("Background.Image", PropertyValue::float(f32::NAN));
+pub static BACKGROUND_COLOR: PropertyKey =
+    PropertyKey::new("Background.Color", PropertyValue::float(f32::NAN));
+pub static BACKGROUND_POSITION: PropertyKey =
+    PropertyKey::new("Background.Position", PropertyValue::float(f32::NAN));
+pub static BACKGROUND_SIZE: PropertyKey =
+    PropertyKey::new("Background.Size", PropertyValue::float(f32::NAN));
+pub static BACKGROUND_REPEAT: PropertyKey =
+    PropertyKey::new("Background.Repeat", PropertyValue::float(f32::NAN));
+pub static BACKGROUND_CLIP: PropertyKey =
+    PropertyKey::new("Background.Clip", PropertyValue::float(f32::NAN));
+pub static BACKGROUND_ORIGIN: PropertyKey =
+    PropertyKey::new("Background.Origin", PropertyValue::float(f32::NAN));
+pub static BACKGROUND_ATTACHMENT: PropertyKey =
+    PropertyKey::new("Background.Attachment", PropertyValue::float(f32::NAN));
+pub static BACKGROUND_BLEND_MODE: PropertyKey =
+    PropertyKey::new("Background.BlendMode", PropertyValue::float(f32::NAN));
+
 /// 未使用的占位，避免 `CornerRadius` 导入被判定为 dead code。
 ///
 /// `CornerRadius` 目前只作为文档语义出现（绘制命令用的是裸 `f32` 半径），
