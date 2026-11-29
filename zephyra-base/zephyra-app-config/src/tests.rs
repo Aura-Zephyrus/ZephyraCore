@@ -353,3 +353,120 @@ fn load_from_current_dir_applies_frameless_env_override() {
     }
     assert!(config.window.frameless, "env 覆盖必须生效");
 }
+
+// ---- WP1-CONFIG: `parallel` section ----
+
+/// Existing projects have no `parallel` section. It must deserialize to the
+/// built-in default (off), never to an on-state — otherwise an old project
+/// silently gains a thread pool on upgrade.
+#[test]
+fn config_without_parallel_section_is_disabled() {
+    let root = test_root("parallel-absent");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(CONFIG_FILE), r#"{"window":{"frameless":true}}"#).unwrap();
+
+    let config = load_from_project_root(&root).unwrap();
+
+    assert!(
+        !config.parallel.enabled,
+        "old projects must stay serial when the section is absent"
+    );
+    assert_eq!(config.parallel.workers, None);
+    assert_eq!(config.parallel.min_nodes, 64);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Explicit values are read field-for-field; a partially written section
+/// inherits the remaining defaults via `#[serde(default)]`.
+#[test]
+fn parallel_section_reads_and_inherits_fields() {
+    let root = test_root("parallel-fields");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join(CONFIG_FILE),
+        r#"{"parallel":{"enabled":true,"workers":3}}"#,
+    )
+    .unwrap();
+
+    let config = load_from_project_root(&root).unwrap();
+
+    assert!(config.parallel.enabled);
+    assert_eq!(config.parallel.workers, Some(3));
+    assert_eq!(config.parallel.min_nodes, 64, "missing field ⇒ default");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Base → core conversion: every field maps through unchanged, including the
+/// `None` worker count (the core resolves it lazily).
+#[test]
+fn parallel_conversion_maps_every_field() {
+    let config = ParallelConfig {
+        enabled: true,
+        workers: Some(7),
+        min_nodes: 128,
+    };
+    let options = config.to_core();
+    assert!(options.enabled);
+    assert_eq!(options.workers, Some(7));
+    assert_eq!(options.min_nodes, 128);
+
+    let defaulted = ParallelConfig::default().to_core();
+    assert!(!defaulted.enabled);
+    assert_eq!(defaulted.workers, None);
+    assert_eq!(defaulted.min_nodes, 64);
+}
+
+/// The pure override helper mirrors `apply_frameless_override`: 1/0 force the
+/// value, everything else (and absence) leaves it alone.
+#[cfg(debug_assertions)]
+#[test]
+fn parallel_env_override_forces_both_directions_and_ignores_other_values() {
+    let mut options = zephyra_core::parallel::ParallelOptions::default();
+
+    apply_parallel_override(&mut options, Some("1"));
+    assert!(options.enabled);
+    apply_parallel_override(&mut options, Some("0"));
+    assert!(!options.enabled);
+
+    options.enabled = true;
+    apply_parallel_override(&mut options, Some("yes"));
+    assert!(options.enabled);
+    apply_parallel_override(&mut options, None);
+    assert!(options.enabled);
+}
+
+/// `to_core` itself reads the env in debug builds. Guarded by a mutex because
+/// `std::env` is process-global and the harness runs tests in parallel.
+#[cfg(debug_assertions)]
+#[test]
+fn parallel_env_override_is_applied_by_to_core() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap();
+    let previous = std::env::var_os("ZEPHYRA_PARALLEL");
+
+    let config = ParallelConfig {
+        enabled: false,
+        workers: None,
+        min_nodes: 64,
+    };
+    std::env::set_var("ZEPHYRA_PARALLEL", "1");
+    assert!(
+        config.to_core().enabled,
+        "ZEPHYRA_PARALLEL=1 must win over config"
+    );
+
+    std::env::set_var("ZEPHYRA_PARALLEL", "0");
+    let on = ParallelConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(
+        !on.to_core().enabled,
+        "ZEPHYRA_PARALLEL=0 must win over config"
+    );
+
+    match previous {
+        Some(v) => std::env::set_var("ZEPHYRA_PARALLEL", v),
+        None => std::env::remove_var("ZEPHYRA_PARALLEL"),
+    }
+}

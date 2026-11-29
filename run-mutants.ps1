@@ -35,7 +35,14 @@ $crates = @(
     @{ n = 'zephyra-winit-d3d12'; c = '.cargo/mutants/zephyra-winit-d3d12.toml' }
 )
 
+# CI NOTE: a shared CARGO_TARGET_DIR makes two concurrent mutant jobs interfere
+# with each other's build artifacts; under load that can turn a killed mutant into
+# a reported "survived" (false survivor) or a false Timeout. Isolate per-crate
+# target dirs (or run -j 1) in CI before trusting this gate's red result. The 600s
+# floor below only removes lock-contention Timeouts - it never excludes a mutant.
 $results = @()
+$failed = @()
+$gate = 0
 foreach ($e in $crates) {
     $c = $e.n
     $log = "mut-$c.log"
@@ -48,6 +55,15 @@ foreach ($e in $crates) {
     "=== END $c exit=$code $(Get-Date -Format o)" | Add-Content -Path $log
     $results += "$c exit=$code"
     Write-Output "$c exit=$code"
+    if ($code -ne 0) {
+        $failed += "$c exit=$code"
+        $gate = $code
+    }
 }
 $results | Set-Content mut-summary.txt
+if ($failed.Count -gt 0) {
+    Write-Output "MUTATION GATE FAILED: $($failed -join '; ')"
+    exit $gate
+}
 Write-Output "ALL DONE"
+exit 0

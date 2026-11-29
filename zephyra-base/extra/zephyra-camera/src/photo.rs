@@ -14,8 +14,8 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::core::{implement, Interface, Ref, GUID};
@@ -37,6 +37,47 @@ use crate::dx::MF_INIT;
 
 fn photo_error(context: &str, error: windows::core::Error) -> CameraError {
     CameraError::Dx(format!("photo {context}: {error}"))
+}
+
+/// 拍照调用之间的串行化锁。所有事件都是构造时创建的共享 `WinEvent`，若两次
+/// `capture_to_file` 并发执行，后者的 `reset()` 会清掉前者的完成标志，导致误超时。
+/// 持锁期间独占整套事件状态，相当于每次调用拥有自己的私有事件快照。
+fn acquire_capture_guard(guard: &Mutex<()>) -> Result<MutexGuard<'_, ()>> {
+    guard
+        .lock()
+        .map_err(|_| CameraError::Dx("photo capture guard is poisoned".to_owned()))
+}
+
+/// 显式确认 `PhotoSettings`：本 MF photo sink 不支持在写入 JPEG 时旋转/镜像/重采样，
+/// 这些字段由渲染层后处理完成（`PhotoSettings` 文档已说明）。这里不静默忽略——
+/// 非法取值直接报错，合法但由上层处理的取值写进日志，便于定位"设置没生效"。
+fn acknowledge_photo_settings(settings: &PhotoSettings) -> Result<()> {
+    if let Some(resolution) = settings.resolution {
+        if resolution.width == 0 || resolution.height == 0 || !resolution.is_even() {
+            return Err(CameraError::InvalidResolution(resolution));
+        }
+    }
+    if !matches!(settings.rotation_degrees, 0 | 90 | 180 | 270) {
+        return Err(CameraError::Control(format!(
+            "photo rotation {}° is not supported (expected 0/90/180/270)",
+            settings.rotation_degrees
+        )));
+    }
+    if let Some(quality) = settings.jpeg_quality {
+        if !(1..=100).contains(&quality) {
+            return Err(CameraError::Control(format!(
+                "photo JPEG quality {quality} is out of range 1..=100"
+            )));
+        }
+    }
+    log::debug!(
+        "photo settings: resolution={:?}, mirror={} (render-layer), rotation={}° (render-layer), jpeg_quality={:?} (encoder default)",
+        settings.resolution,
+        settings.mirror,
+        settings.rotation_degrees,
+        settings.jpeg_quality
+    );
+    Ok(())
 }
 
 /// 简单的 Win32 事件包装（RAII）。
@@ -102,7 +143,8 @@ impl IMFCaptureEngineOnEventCallback_Impl for EngineCallback_Impl {
             self.photo_taken.set();
         } else if event_type == MF_CAPTURE_ENGINE_ERROR {
             // 失败只置位 failed，绝不置位 photo_taken —— 后者意味着拍照成功。
-            // 同时置位 initialized，避免初始化阶段出错时 new() 白等 5 秒。
+            // initialized 也会置位，但那只是用来唤醒 new() 的等待循环；
+            // new() 必须先查 failed 再当作初始化成功返回。
             self.failed.set();
             self.initialized.set();
         }
@@ -119,6 +161,8 @@ pub struct DxPhotoCapture {
     photo_taken: Arc<WinEvent>,
     /// 引擎错误事件；capture_to_file 必须读它，否则失败会被误报为成功。
     failed: Arc<WinEvent>,
+    /// 串行化锁：一次只允许一个 capture_to_file 独占共享事件状态。
+    capture_guard: Mutex<()>,
     #[allow(dead_code)]
     _callback: IMFCaptureEngineOnEventCallback,
 }
@@ -126,14 +170,8 @@ pub struct DxPhotoCapture {
 impl DxPhotoCapture {
     /// 创建拍照管线。会短暂占用设备完成引擎初始化。
     pub fn new(device_info: &DeviceInfo) -> Result<Self> {
-        MF_INIT.call_once(|| {
-            let _ = unsafe {
-                windows::Win32::Media::MediaFoundation::MFStartup(
-                    windows::Win32::Media::MediaFoundation::MF_VERSION,
-                    windows::Win32::Media::MediaFoundation::MFSTARTUP_LITE,
-                )
-            };
-        });
+        // MFStartup 失败必须传播且允许下次重试，不能在错误前提下继续建管线。
+        MF_INIT.ensure()?;
         let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
 
         let initialized = Arc::new(WinEvent::new()?);
@@ -210,8 +248,22 @@ impl DxPhotoCapture {
             )
         }
         .map_err(|error| photo_error("engine Initialize", error))?;
-        if !initialized.wait(Duration::from_secs(5)) {
-            return Err(CameraError::Dx("photo engine init timeout".to_owned()));
+        // 必须在看到 initialized 之前先检查 failed：错误回调会同时置位两者，
+        // 只等 initialized 会把初始化失败误报成成功，随后被第一次拍照的 reset 抹掉。
+        let init_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if failed.is_set() {
+                return Err(CameraError::Dx(
+                    "photo engine init failed (MF_CAPTURE_ENGINE_ERROR)".to_owned(),
+                ));
+            }
+            if initialized.is_set() {
+                break;
+            }
+            if Instant::now() >= init_deadline {
+                return Err(CameraError::Dx("photo engine init timeout".to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
 
         let sink = unsafe { engine.GetSink(MF_CAPTURE_ENGINE_SINK_TYPE_PHOTO) }
@@ -226,12 +278,33 @@ impl DxPhotoCapture {
             com_initialized,
             photo_taken: Arc::clone(&photo_taken),
             failed: Arc::clone(&failed),
+            capture_guard: Mutex::new(()),
             _callback: callback,
         })
     }
 
     /// 抓一张高分辨率静帧并保存到文件（JPEG）。
+    ///
+    /// # `PhotoSettings` 的实际作用范围
+    ///
+    /// 本 `IMFCapturePhotoSink` 只能把媒体基源当前协商出的帧写盘，**不提供**
+    /// 在写盘时旋转、镜像或重新采样的接口。因此 `resolution` / `mirror` /
+    /// `rotation_degrees` / `jpeg_quality` 均由上层渲染/编码管线后处理
+    /// （见 [`PhotoSettings`] 文档）；这里通过 [`acknowledge_photo_settings`]
+    /// 校验取值并记日志，非法值直接返回错误，绝不静默丢弃。
+    ///
+    /// 同一对象上的多次调用由 `capture_guard` 串行化：重置/等待事件与发起拍照
+    /// 都在同一临界区内，后一次调用不会清掉前一次调用的完成标志。
     pub fn capture_to_file(&self, settings: &PhotoSettings, path: &Path) -> Result<()> {
+        acknowledge_photo_settings(settings)?;
+        let _guard = acquire_capture_guard(&self.capture_guard)?;
+        // 已有错误（例如初始化后、首次拍照前到达的 MF_CAPTURE_ENGINE_ERROR）
+        // 是持久状态，不能当作上一次调用的瞬时标志被 reset 抹掉。
+        if self.failed.is_set() {
+            return Err(CameraError::Dx(
+                "photo engine failed before capture (MF_CAPTURE_ENGINE_ERROR)".to_owned(),
+            ));
+        }
         let wide: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -268,7 +341,6 @@ impl DxPhotoCapture {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let _ = settings; // 旋转/镜像等后处理由渲染层完成（见 PhotoSettings 文档）。
         Ok(())
     }
 }
@@ -283,11 +355,76 @@ impl Drop for DxPhotoCapture {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::device::Resolution;
+
     #[test]
     fn photo_settings_defaults() {
-        let settings = super::PhotoSettings::default();
+        let settings = PhotoSettings::default();
         assert!(settings.resolution.is_none());
         assert!(!settings.mirror);
         assert_eq!(settings.rotation_degrees, 0);
+    }
+
+    #[test]
+    fn settings_are_acknowledged_not_silently_dropped() {
+        acknowledge_photo_settings(&PhotoSettings::default()).expect("defaults are valid");
+        let valid = PhotoSettings {
+            resolution: Some(Resolution::new(1280, 720)),
+            jpeg_quality: Some(90),
+            mirror: true,
+            rotation_degrees: 180,
+        };
+        acknowledge_photo_settings(&valid).expect("supported value range");
+    }
+
+    #[test]
+    fn settings_validation_rejects_illegal_values() {
+        let bad_rotation = PhotoSettings {
+            rotation_degrees: 45,
+            ..PhotoSettings::default()
+        };
+        assert!(matches!(
+            acknowledge_photo_settings(&bad_rotation),
+            Err(CameraError::Control(_))
+        ));
+        let bad_quality = PhotoSettings {
+            jpeg_quality: Some(101),
+            ..PhotoSettings::default()
+        };
+        assert!(matches!(
+            acknowledge_photo_settings(&bad_quality),
+            Err(CameraError::Control(_))
+        ));
+        let bad_resolution = PhotoSettings {
+            resolution: Some(Resolution::new(1281, 720)),
+            ..PhotoSettings::default()
+        };
+        assert!(matches!(
+            acknowledge_photo_settings(&bad_resolution),
+            Err(CameraError::InvalidResolution(_))
+        ));
+    }
+
+    #[test]
+    fn capture_guard_serializes_and_reports_poison() {
+        let guard = Mutex::new(());
+        let first = acquire_capture_guard(&guard).expect("first capture acquires guard");
+        // 第二次调用必须等待，而不是并发 reset 掉第一次的事件。
+        assert!(guard.try_lock().is_err(), "overlapping capture must block");
+        drop(first);
+        assert!(guard.try_lock().is_ok(), "guard released after capture");
+
+        let poisoned = Arc::new(Mutex::new(()));
+        let clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _held = clone.lock().expect("poisoning thread holds guard");
+            panic!("poison the capture guard");
+        })
+        .join();
+        assert!(
+            acquire_capture_guard(&poisoned).is_err(),
+            "poisoned guard must surface as an error, not a silent success"
+        );
     }
 }

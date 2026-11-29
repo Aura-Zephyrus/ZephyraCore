@@ -548,6 +548,12 @@ struct MockHost {
     keys: Vec<String>,
     scrolls: Vec<(f32, f32, f32, f32)>,
     pointer_button_events: Vec<bool>,
+    /// Touch injections (`touch` command) — distinct from `capturelost`.
+    touches: Vec<(TouchPhase, u64, f32, f32)>,
+    /// `capturelost` injections — must never be routed through `inject_touch`.
+    capture_lost_ids: Vec<u64>,
+    /// `InputState`-derived observability snapshot returned by the host hook.
+    observability: Option<crate::PointerObservability>,
     shot_bytes: Option<Vec<u8>>,
     /// 注入过的文字（`type_text`）。
     texts: Vec<String>,
@@ -573,6 +579,9 @@ impl MockHost {
             keys: Vec::new(),
             scrolls: Vec::new(),
             pointer_button_events: Vec::new(),
+            touches: Vec::new(),
+            capture_lost_ids: Vec::new(),
+            observability: None,
             shot_bytes: None,
             texts: Vec::new(),
             root: None,
@@ -621,6 +630,17 @@ impl BridgeHost for MockHost {
     }
     fn inject_pointer_up(&mut self) {
         self.pointer_button_events.push(false);
+    }
+    fn inject_touch(&mut self, phase: TouchPhase, id: u64, x: f32, y: f32) -> Result<(), String> {
+        self.touches.push((phase, id, x, y));
+        Ok(())
+    }
+    fn inject_capture_lost(&mut self, id: u64) -> Result<(), String> {
+        self.capture_lost_ids.push(id);
+        Ok(())
+    }
+    fn pointer_observability(&self) -> Option<crate::PointerObservability> {
+        self.observability.clone()
     }
     fn inject_key(&mut self, key: &str) {
         self.keys.push(key.to_string());
@@ -1251,6 +1271,141 @@ fn touch_command_parses_the_phase_and_the_finger_id() {
     assert!(parse_command("touch hover 1 0 0").is_err());
     assert!(parse_command("touch down 1 0").is_err());
     assert!(parse_command("touch down x 0 0").is_err());
+}
+
+/// `capturelost <id>`（A06）的解析与派发。
+///
+/// # 为什么要有它
+///
+/// 捕获丢失是**终态**：系统收走了指针捕获，不会再有配对的抬起。它与
+/// `touch cancel`（A19）都要回滚按下态、都不许合成点击，但走的是**不同的**
+/// 宿主钩子与**不同的**计数器。这条测试钉住两者在桥层不串线 —— 否则 MCP
+/// 永远无法证明 A06 真的被处理了（`TOUCH_GAP_PLAN.md` G4）。
+#[test]
+fn capturelost_command_parses() {
+    assert_eq!(
+        parse_command("capturelost 7"),
+        Ok(Command::CaptureLost { id: 7 })
+    );
+    assert_eq!(
+        parse_command("capturelost 0"),
+        Ok(Command::CaptureLost { id: 0 })
+    );
+    // 坏输入带可指认原因，不静默当成 cancel。
+    for bad in [
+        "capturelost",
+        "capturelost 1 2",
+        "capturelost x",
+        "capturelost -1",
+    ] {
+        let err = parse_command(bad).unwrap_err();
+        assert!(err.contains("capturelost"), "`{bad}`: {err}");
+    }
+
+    let mut host = MockHost::new();
+    assert_eq!(
+        execute(&Command::CaptureLost { id: 7 }, &mut host),
+        Response::Text(vec!["capture_lost id=7".into()])
+    );
+    assert_eq!(host.capture_lost_ids, vec![7]);
+    assert!(
+        host.touches.is_empty(),
+        "capturelost 必须走独立钩子，不能退化成 TouchPhase::Cancel"
+    );
+
+    // `touch cancel` 仍然是 touch 路的一个相位，且**不**增加捕获丢失计数。
+    execute(
+        &Command::Touch {
+            phase: TouchPhase::Cancel,
+            id: 7,
+            x: 0.0,
+            y: 0.0,
+        },
+        &mut host,
+    );
+    assert_eq!(host.touches, vec![(TouchPhase::Cancel, 7, 0.0, 0.0)]);
+    assert_eq!(host.capture_lost_ids, vec![7]);
+}
+
+/// `stats` / `stats --json` 把指针可观测字段读回来（G1/G2/G5 共用的读回面）。
+///
+/// 值由宿主的 `InputState` 快照提供；桥只负责如实序列化。每条断言都是
+/// 「宿主报什么就回什么」——没有硬编码的假计数。
+#[test]
+fn stats_exposes_pointer_observability() {
+    let mut host = MockHost::new();
+    host.observability = Some(crate::PointerObservability {
+        active_pointers: Some(2),
+        cancelled_count: Some(3),
+        capture_lost_count: Some(1),
+        last_gesture: Some("RightTap".into()),
+        last_manipulation: Some("ManipulationDelta".into()),
+        last_inertia: Some((120.5, -4.0)),
+        focused_key: Some("field:notes".into()),
+        palm_rejected_count: Some(4),
+    });
+
+    let Response::Text(json) = execute(&Command::Stats { json: true }, &mut host) else {
+        panic!("stats --json 必须返回文本")
+    };
+    let json = json.join("");
+    for expected in [
+        "\"active_pointers\":2",
+        "\"cancelled_count\":3",
+        "\"capture_lost_count\":1",
+        "\"last_gesture\":\"RightTap\"",
+        "\"last_manipulation\":\"ManipulationDelta\"",
+        "\"last_inertia\":{\"velocity_x\":120.5,\"velocity_y\":-4}",
+        "\"focused_key\":\"field:notes\"",
+        "\"palm_rejected_count\":4",
+    ] {
+        assert!(
+            json.contains(expected),
+            "`{expected}` 不在 stats JSON 里：{json}"
+        );
+    }
+
+    let Response::Text(text) = execute(&Command::Stats { json: false }, &mut host) else {
+        panic!("stats 必须返回文本")
+    };
+    let text = text.join("");
+    for expected in [
+        "active_pointers=2",
+        "cancelled_count=3",
+        "capture_lost_count=1",
+        "last_gesture=RightTap",
+        "last_inertia=(120.5,-4)",
+        "focused_key=field:notes",
+        "palm_rejected_count=4",
+    ] {
+        assert!(
+            text.contains(expected),
+            "`{expected}` 不在 stats 文本里：{text}"
+        );
+    }
+
+    // 宿主还没接上 InputState（默认钩子）⇒ null / `-`，**不是**伪造的 0。
+    let mut bare = MockHost::new();
+    let Response::Text(json) = execute(&Command::Stats { json: true }, &mut bare) else {
+        panic!("stats --json 必须返回文本")
+    };
+    let json = json.join("");
+    for field in [
+        "active_pointers",
+        "cancelled_count",
+        "capture_lost_count",
+        "last_gesture",
+        "last_manipulation",
+        "last_inertia",
+        "focused_key",
+        "palm_rejected_count",
+    ] {
+        assert!(
+            json.contains(&format!("\"{field}\":null")),
+            "未接线的 `{field}` 必须报 null：{json}"
+        );
+    }
+    assert!(!json.contains("\"active_pointers\":0"), "{json}");
 }
 
 /// 跳过的帧**不**覆盖「上一次画出来的东西」。

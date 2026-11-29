@@ -42,6 +42,47 @@ use zephyra_core::visual::{self, VisualState};
 
 use crate::model::{Element, Role, Snapshot, ToggleState};
 
+/// 无 key 控件的合成身份前缀。
+///
+/// UIA 按 key 做「导航目标 → 元素」的解析，而 `find_by_key("")` 现在**不认**
+/// 空串（否则会命中窗口根，形成自指环）。于是规则层给每个无 key 的暴露
+/// 元素发一个唯一 key；它只用于无障碍树的身份，不参与应用侧的点击路由。
+pub(crate) const SYNTHETIC_KEY_PREFIX: &str = "__uia_synth_";
+
+/// 真实控件 key 撞上合成 key 形状时加的转义前缀。
+///
+/// 这个前缀本身也是保留的：`escape_real_key` 对已经带它的 key 再加一层，
+/// `unescape_real_key` 只剥一层 —— 所以任意应用 key 都能无损往返。
+const REAL_KEY_ESCAPE_PREFIX: &str = "__uia_real_";
+
+/// 这个 key 是不是规则层合成出来的（合成 key 不接受 UIA 动作）。
+///
+/// 只认 `前缀 + 全数字`：合成 key 由快照下标生成（见 `element_of`），真实
+/// 控件 key 若只是以同一前缀开头（如 `__uia_synth_check`）不会误判。
+pub(crate) fn is_synthetic_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix(SYNTHETIC_KEY_PREFIX) else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 真实控件 key 入库时转义：撞上保留形状（合成 key 或转义前缀）就加一层
+/// 转义前缀，使它在树里不再被当成合成 key。
+pub(crate) fn escape_real_key(key: &str) -> String {
+    if is_synthetic_key(key) || key.starts_with(REAL_KEY_ESCAPE_PREFIX) {
+        format!("{REAL_KEY_ESCAPE_PREFIX}{key}")
+    } else {
+        key.to_string()
+    }
+}
+
+/// 派发 UIA 动作前剥掉转义前缀，让应用侧拿到它原来登记的 key。
+pub(crate) fn unescape_real_key(key: &str) -> String {
+    key.strip_prefix(REAL_KEY_ESCAPE_PREFIX)
+        .unwrap_or(key)
+        .to_string()
+}
+
 /// 分类名 → 角色。
 ///
 /// 顺序无关（按名查表），但**第一条命中即用**。
@@ -52,6 +93,19 @@ const ROLE_BY_CLASS: &[(&str, Role)] = &[
     ("radio-group", Role::Group),
     ("switch", Role::Switch),
     ("radio-box", Role::RadioButton),
+    // Rin / WinUI-Controls 两族是上面 canonical 类的同义结构标记，不能漏：
+    // 漏了就整族控件在屏读器里消失。来源（逐行核对过 class 属性）：
+    //   ZephyraUI/ui/controls/{rin-checkbox,rin-radiobutton,rin-switch,rin-button}.zypui
+    //   ZephyraUI/ui/controls/{wuics-checkbox,wuics-radiobutton,wuics-toggleswitch,wuics-button}.zypui
+    // 状态仍由 TOGGLE_BY_CLASS 的 `checked` / `on` 读，语义完全同构。
+    ("rin-checkbox", Role::CheckBox),
+    ("wuics-checkbox", Role::CheckBox),
+    ("rin-radiobutton", Role::RadioButton),
+    ("wuics-radiobutton", Role::RadioButton),
+    ("rin-switch", Role::Switch),
+    ("wuics-toggleswitch", Role::Switch),
+    ("rin-button", Role::Button),
+    ("wuics-button", Role::Button),
     // 播放器根节点是容器；内部按钮靠 `.button` 映射成 Button。
     // 进度/音量条目前不报 RangeValue —— UIA 侧没有 Slider 角色，见控件能力清单。
     ("video-player", Role::Group),
@@ -179,23 +233,49 @@ fn element_of(
         Role::CheckBox | Role::Switch | Role::RadioButton => Some(toggle_of(node)),
         _ => None,
     };
+    let rect = screen_rect(node, win, translate, ctx);
     Element {
         id,
         parent: Some(parent),
-        key: node
-            .key()
-            .and_then(|k| k.as_name())
-            .unwrap_or_default()
-            .to_string(),
+        key: match node.key().and_then(|k| k.as_name()) {
+            Some(k) if !k.is_empty() => escape_real_key(k),
+            // 无 key（或空 key）的控件必须拿到**本树内唯一**的身份：
+            // 空 key 会让导航/属性查询绕回窗口根，而根的孩子又是它自己。
+            // 合成 key 带快照下标，天然唯一；provider 侧拒收它派生的动作。
+            _ => format!("{SYNTHETIC_KEY_PREFIX}{id}"),
+        },
         name: accessible_name(node),
         role,
         toggle,
         enabled: !bool_prop(node, &props::DISABLED),
         focused: bool_prop(node, &props::FOCUSED),
-        offscreen: false,
-        rect: screen_rect(node, win, translate, ctx),
+        offscreen: offscreen_of(rect, win.client),
+        rect,
         children: Vec::new(),
     }
+}
+
+/// 本层能给出的最诚实的 IsOffscreen 信号：元素的屏幕矩形与窗口客户区不相交。
+///
+/// 客户区尺寸为 0（窗口最小化 / 首帧还没布局 / `WindowInfo::default()`）时
+/// 视为「视口未知」，返回 `false` —— 没有依据就不报 offscreen。
+///
+/// # 限制（不能假装在检测）
+///
+/// 祖先 `CLIP_RECT` 与滚动容器裁掉的部分在这个数据层看不到：被裁掉却仍落在
+/// 客户区矩形内的元素会报 `false`。这是明确的漏报取舍，不是「已支持裁剪检测」；
+/// 要精确判定得让宿主把裁剪链一并算进 `WindowInfo`。
+fn offscreen_of(rect: Rect, client: Rect) -> bool {
+    if client.width <= 0.0 || client.height <= 0.0 {
+        return false;
+    }
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return true;
+    }
+    rect.x + rect.width <= client.x
+        || rect.y + rect.height <= client.y
+        || rect.x >= client.x + client.width
+        || rect.y >= client.y + client.height
 }
 
 /// 控件的开关状态（只看它自己身上的分类名）。
@@ -385,5 +465,131 @@ mod tests {
         assert_eq!(cb.role, Role::CheckBox);
         assert_eq!(cb.parent, Some(1), "复选框的父是**分组**，不是它自己");
         assert!(!cb.children.contains(&2), "复选框不能把自己当孩子");
+    }
+
+    /// 无 key 控件不能继承窗口根的空 key：否则导航/属性查询自指回根。
+    #[test]
+    fn keyless_controls_get_unique_synthetic_keys() {
+        use zephyra_core::context::Context;
+        use zephyra_core::theme::Theme;
+
+        let ctx = Context::new(Box::leak(Box::new(Theme::dark())));
+
+        let a = Elem::new(NodeTag::Control)
+            .style("check-box")
+            .with_children([text_node("label", "A")]);
+        let b = Elem::new(NodeTag::Control)
+            .style("button")
+            .with_children([text_node("label", "B")]);
+        let root = Elem::new(NodeTag::Box).with_children([a, b]);
+        let tree = Node::from_element(&root);
+
+        let snap = build(&tree, &WindowInfo::default(), ctx);
+        assert_eq!(snap.elements.len(), 3, "根 + 两个暴露控件");
+
+        let root_key = &snap.elements[0].key;
+        assert!(root_key.is_empty(), "根保持空 key（只经 root_element 取）");
+        let ka = snap.elements[1].key.clone();
+        let kb = snap.elements[2].key.clone();
+        assert!(is_synthetic_key(&ka), "无 key 控件应拿到合成 key：{ka}");
+        assert!(is_synthetic_key(&kb), "无 key 控件应拿到合成 key：{kb}");
+        assert_ne!(ka, kb, "两个无 key 控件的合成 key 不能撞");
+        assert_ne!(ka, *root_key);
+        assert_eq!(snap.find_by_key(&ka).unwrap().id, 1);
+        assert_eq!(snap.find_by_key(&kb).unwrap().id, 2);
+        assert!(
+            snap.find_by_key("").is_none(),
+            "空 key 不能解析到根（自指环）"
+        );
+    }
+
+    /// 合成 key 的判定必须是「前缀 + 全数字」，不能只看前缀。
+    #[test]
+    fn synthetic_key_shape_is_exact() {
+        assert!(is_synthetic_key("__uia_synth_0"));
+        assert!(is_synthetic_key("__uia_synth_123"));
+        assert!(!is_synthetic_key("__uia_synth_"));
+        assert!(!is_synthetic_key("__uia_synth_check"));
+        assert!(!is_synthetic_key("check:alpha"));
+        assert!(!is_synthetic_key(""));
+    }
+
+    /// 真实 key 撞上保留形状必须转义：树里不再是合成 key，派发动作时无损还原。
+    #[test]
+    fn colliding_real_keys_are_escaped_and_restored() {
+        use zephyra_core::context::Context;
+        use zephyra_core::theme::Theme;
+
+        let ctx = Context::new(Box::leak(Box::new(Theme::dark())));
+        let colliding = Elem::new(NodeTag::Control)
+            .style("check-box")
+            .with_key("__uia_synth_7");
+        let also_reserved = Elem::new(NodeTag::Control)
+            .style("button")
+            .with_key("__uia_real_btn");
+        let root = Elem::new(NodeTag::Box).with_children([colliding, also_reserved]);
+        let snap = build(&Node::from_element(&root), &WindowInfo::default(), ctx);
+
+        let k1 = &snap.elements[1].key;
+        let k2 = &snap.elements[2].key;
+        assert!(!is_synthetic_key(k1), "撞形状的真实 key 不能被当合成 key");
+        assert!(!is_synthetic_key(k2));
+        assert_eq!(unescape_real_key(k1), "__uia_synth_7");
+        assert_eq!(unescape_real_key(k2), "__uia_real_btn");
+        assert_eq!(snap.find_by_key(k1).unwrap().id, 1);
+        assert_eq!(snap.find_by_key(k2).unwrap().id, 2);
+    }
+
+    /// IsOffscreen 只报「完全在客户区外 / 零尺寸」，视口未知时不乱报。
+    #[test]
+    fn offscreen_signal_uses_client_rect() {
+        let client = Rect::new(100.0, 100.0, 200.0, 100.0);
+        assert!(!offscreen_of(Rect::new(110.0, 110.0, 20.0, 20.0), client));
+        assert!(offscreen_of(Rect::new(0.0, 110.0, 20.0, 20.0), client));
+        assert!(offscreen_of(Rect::new(310.0, 110.0, 20.0, 20.0), client));
+        assert!(offscreen_of(Rect::new(110.0, 0.0, 20.0, 20.0), client));
+        assert!(offscreen_of(Rect::new(110.0, 210.0, 20.0, 20.0), client));
+        assert!(offscreen_of(Rect::new(110.0, 110.0, 0.0, 0.0), client));
+        // 客户区全零 = 视口未知，不报 offscreen。
+        assert!(!offscreen_of(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        ));
+    }
+
+    /// Rin / WinUI-Controls 两族的真实 class 名必须落到同一套角色与状态。
+    #[test]
+    fn rin_and_wuics_classes_get_roles_and_toggle_states() {
+        let cases = [
+            ("rin-checkbox", "checked", Role::CheckBox, ToggleState::On),
+            ("wuics-checkbox", "checked", Role::CheckBox, ToggleState::On),
+            (
+                "rin-radiobutton",
+                "checked",
+                Role::RadioButton,
+                ToggleState::On,
+            ),
+            (
+                "wuics-radiobutton",
+                "checked",
+                Role::RadioButton,
+                ToggleState::On,
+            ),
+            ("rin-switch", "on", Role::Switch, ToggleState::On),
+            ("wuics-toggleswitch", "on", Role::Switch, ToggleState::On),
+            ("rin-button", "", Role::Button, ToggleState::Off),
+            ("wuics-button", "", Role::Button, ToggleState::Off),
+        ];
+        for (class, state, want_role, want_state) in cases {
+            let mut el = Elem::new(NodeTag::Control).style(class);
+            if !state.is_empty() {
+                el = el.style(state);
+            }
+            let node = Node::from_element(&el);
+            assert_eq!(role_of(&node), Some(want_role), "class={class}");
+            if want_role != Role::Button {
+                assert_eq!(toggle_of(&node), want_state, "class={class}");
+            }
+        }
     }
 }

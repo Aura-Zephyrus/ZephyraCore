@@ -27,7 +27,7 @@ use zephyra_core::id::NodeTag;
 use zephyra_style::anim::STEPS;
 use zephyra_style::state::{
     state_from_name, structural_from_name, EasingName, MotionIterations, MotionPreset, MotionSpec,
-    Nth, StateFlags, StructuralState,
+    Nth, StateFlags, StructuralState, TreeContext,
 };
 
 // ---------------------------------------------------------------------------
@@ -164,22 +164,64 @@ impl CompoundSelector {
             .collect()
     }
 
-    /// Extract `:not(...)` state bits that can be represented as exclusions.
+    /// Extract `:not(...)` state bits that reduce to a bitmask.
     ///
-    /// Only simple `:not(:state)` forms reduce to a bitmask; `:not(.class)`
-    /// needs the full AST and is left for the integrator's `apply` logic.
+    /// Only a bare `:not(:state)` alternative is folded; a type- or
+    /// class-qualified alternative is left to [`compound_matches`], which reads
+    /// the full AST. Both projections here are deliberately conservative: an
+    /// alternative mixing names and states (`:not(.danger:hover)`) is *not*
+    /// split into two independent exclusions, since that would over-exclude.
     pub fn excluded_states(&self) -> StateFlags {
         let mut out = StateFlags::EMPTY;
-        for p in &self.pseudo {
-            if let PseudoClass::Not(ast) = p {
-                for alt in &ast.list {
-                    if alt.tail.is_empty() && alt.head.names.is_empty() && alt.head.tag.is_none() {
-                        out = out.union(alt.head.required_states());
+        for alt in self.simple_not_alts() {
+            if alt.names.is_empty() && alt.tag.is_none() {
+                out = out.union(alt.required_states());
+            }
+        }
+        out
+    }
+
+    /// Extract class names excluded by bare `:not(.name)` alternatives.
+    ///
+    /// The class-name counterpart of [`Self::excluded_states`]. Together the
+    /// two methods are the flat-exclusion projection of the same `:not(...)`
+    /// AST for IRs that can only carry a bitmask plus a name list. An
+    /// alternative with a type, a tail or nested pseudos keeps its full AST
+    /// form and is evaluated by [`compound_matches`] instead.
+    pub fn excluded_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for alt in self.simple_not_alts() {
+            if alt.tag.is_none() && alt.pseudo.is_empty() {
+                for name in &alt.names {
+                    if !out.contains(name) {
+                        out.push(name.clone());
                     }
                 }
             }
         }
         out
+    }
+
+    /// `:not(...)` alternatives that are a single compound with no combinator
+    /// tail and no nested `:is()` / `:where()` / `:not()` function.
+    fn simple_not_alts(&self) -> impl Iterator<Item = &CompoundSelector> {
+        self.pseudo
+            .iter()
+            .filter_map(|p| match p {
+                PseudoClass::Not(ast) => Some(ast.list.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|alt| {
+                alt.tail.is_empty()
+                    && !alt.head.pseudo.iter().any(|p| {
+                        matches!(
+                            p,
+                            PseudoClass::Not(_) | PseudoClass::Is(_) | PseudoClass::Where(_)
+                        )
+                    })
+            })
+            .map(|alt| &alt.head)
     }
 }
 
@@ -203,6 +245,127 @@ pub struct ComplexSelector {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectorAst {
     pub list: Vec<ComplexSelector>,
+}
+
+// ---------------------------------------------------------------------------
+// Matching over the extended AST
+// ---------------------------------------------------------------------------
+
+/// One node as seen by the extended matcher.
+///
+/// The runtime's `AncestorRef` only carries a tag plus class names; the extended
+/// matcher also needs the active state bits and tree context so a tail compound
+/// such as `control.button:hover` can be evaluated on the ancestor it selects.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // 尚未接入 apply 热路径；先由折叠层与单元测试消费。
+pub struct MatchNode<'a> {
+    pub tag: NodeTag,
+    pub names: &'a [&'a str],
+    pub active: StateFlags,
+    pub ctx: TreeContext,
+}
+
+/// Match a whole `head tail1 tail2 …` selector against `node`.
+///
+/// `ancestors` is ordered nearest-first (same convention as the runtime's
+/// combinator matcher); each tail compound is evaluated against the ancestor
+/// its combinator selects, with that ancestor's own state bits.
+#[allow(dead_code)]
+pub fn complex_matches(
+    complex: &ComplexSelector,
+    node: MatchNode<'_>,
+    ancestors: &[MatchNode<'_>],
+) -> bool {
+    if !compound_matches(&complex.head, node, ancestors) {
+        return false;
+    }
+    let mut at = ancestors.len();
+    for (combinator, compound) in complex.tail.iter().rev() {
+        match combinator {
+            Combinator::Child => {
+                if at == 0 {
+                    return false;
+                }
+                at -= 1;
+                if !compound_matches(compound, ancestors[at], &ancestors[..at]) {
+                    return false;
+                }
+            }
+            Combinator::Descendant => {
+                let found = (0..at)
+                    .rev()
+                    .find(|&j| compound_matches(compound, ancestors[j], &ancestors[..j]));
+                match found {
+                    Some(j) => at = j,
+                    None => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Match one compound: positive tag/class, required states and structural
+/// pseudos, plus a *real* `:not(...)` exclusion on class names / states.
+///
+/// `:is()` / `:where()` are still rejected when folding a rule into the IR,
+/// but they are honoured here so the AST matcher agrees with the grammar.
+#[allow(dead_code)]
+pub fn compound_matches(
+    compound: &CompoundSelector,
+    node: MatchNode<'_>,
+    ancestors: &[MatchNode<'_>],
+) -> bool {
+    let MatchNode {
+        tag,
+        names,
+        active,
+        ctx,
+    } = node;
+    if let Some(want) = compound.tag {
+        if want != tag {
+            return false;
+        }
+    }
+    if !compound
+        .names
+        .iter()
+        .all(|want| names.iter().any(|got| got == want))
+    {
+        return false;
+    }
+    if !active.contains(compound.required_states()) {
+        return false;
+    }
+    if !compound
+        .structural_states()
+        .iter()
+        .all(|s| ctx.matches_structural(s))
+    {
+        return false;
+    }
+    for p in &compound.pseudo {
+        match p {
+            PseudoClass::State(_) | PseudoClass::Structural(_) => {}
+            PseudoClass::Not(ast) => {
+                for alt in &ast.list {
+                    if complex_matches(alt, node, ancestors) {
+                        return false;
+                    }
+                }
+            }
+            PseudoClass::Is(ast) | PseudoClass::Where(ast) => {
+                if !ast
+                    .list
+                    .iter()
+                    .any(|alt| complex_matches(alt, node, ancestors))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -803,4 +966,135 @@ pub fn parse_motion_preset<'i, 't>(
 ) -> Result<MotionSpec, SelectorError> {
     let word: CowRcStr<'i> = input.expect_ident_cloned()?;
     parse_motion_preset_str(word.as_ref())
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+    use cssparser::{Parser, ParserInput};
+
+    fn ast(src: &str) -> SelectorAst {
+        let mut input = ParserInput::new(src);
+        let mut parser = Parser::new(&mut input);
+        parse_selector_ast(&mut parser).unwrap_or_else(|e| panic!("{src}: {e:?}"))
+    }
+
+    fn node<'a>(tag: NodeTag, names: &'a [&'a str], active: StateFlags) -> MatchNode<'a> {
+        MatchNode {
+            tag,
+            names,
+            active,
+            ctx: TreeContext::NONE,
+        }
+    }
+
+    #[test]
+    fn not_class_excludes_the_named_class_and_matches_everything_else() {
+        let selector = ast("control.button:not(.danger)");
+        let compound = &selector.list[0].head;
+
+        assert_eq!(compound.excluded_names(), vec!["danger"]);
+        assert_eq!(compound.excluded_states(), StateFlags::EMPTY);
+
+        assert!(complex_matches(
+            &selector.list[0],
+            node(NodeTag::Control, &["button"], StateFlags::EMPTY),
+            &[]
+        ));
+        assert!(!complex_matches(
+            &selector.list[0],
+            node(NodeTag::Control, &["button", "danger"], StateFlags::EMPTY),
+            &[]
+        ));
+        // `.danger` alone is not enough: the positive `.button` must still hold.
+        assert!(!complex_matches(
+            &selector.list[0],
+            node(NodeTag::Control, &["danger"], StateFlags::EMPTY),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn not_state_keeps_its_state_exclusion_and_no_name_exclusion() {
+        let selector = ast("control:not(:disabled)");
+        let compound = &selector.list[0].head;
+
+        assert_eq!(compound.excluded_states(), StateFlags::DISABLED);
+        assert!(compound.excluded_names().is_empty());
+
+        assert!(complex_matches(
+            &selector.list[0],
+            node(NodeTag::Control, &[], StateFlags::EMPTY),
+            &[]
+        ));
+        assert!(!complex_matches(
+            &selector.list[0],
+            node(NodeTag::Control, &[], StateFlags::DISABLED),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn child_tail_state_is_checked_on_the_tail_ancestor() {
+        let selector = ast("box.parent > control.button:hover");
+        let parent = node(NodeTag::Box, &["parent"], StateFlags::EMPTY);
+
+        let hovered = node(NodeTag::Control, &["button"], StateFlags::HOVERED);
+        assert!(complex_matches(&selector.list[0], parent, &[hovered]));
+
+        let idle = node(NodeTag::Control, &["button"], StateFlags::EMPTY);
+        assert!(!complex_matches(&selector.list[0], parent, &[idle]));
+
+        let wrong_class = node(NodeTag::Control, &["other"], StateFlags::HOVERED);
+        assert!(!complex_matches(&selector.list[0], parent, &[wrong_class]));
+    }
+
+    #[test]
+    fn compound_exclusion_and_tail_requirements_combine() {
+        let selector = ast("box.parent:not(.muted) > control.button:hover:not(.danger)");
+        let hovered = node(NodeTag::Control, &["button"], StateFlags::HOVERED);
+
+        let clean = node(NodeTag::Box, &["parent"], StateFlags::EMPTY);
+        assert!(complex_matches(&selector.list[0], clean, &[hovered]));
+
+        let muted = node(NodeTag::Box, &["parent", "muted"], StateFlags::EMPTY);
+        assert!(!complex_matches(&selector.list[0], muted, &[hovered]));
+
+        let dangerous = node(NodeTag::Control, &["button", "danger"], StateFlags::HOVERED);
+        assert!(!complex_matches(&selector.list[0], clean, &[dangerous]));
+    }
+
+    #[test]
+    fn descendant_tail_state_matches_the_right_ancestor_in_order() {
+        let selector = ast("box.parent control.child:first-child");
+        // The current node is the head of the selector (`box.parent`), not a leaf.
+        let head = node(NodeTag::Box, &["parent"], StateFlags::EMPTY);
+        let other = node(NodeTag::Box, &["uncle"], StateFlags::EMPTY);
+
+        // ancestors are nearest-first; the descendant tail searches them in
+        // reverse and must find the `:first-child` one.
+        let first_child = MatchNode {
+            tag: NodeTag::Control,
+            names: &["child"],
+            active: StateFlags::EMPTY,
+            ctx: TreeContext { index: 0, count: 2 },
+        };
+        assert!(complex_matches(
+            &selector.list[0],
+            head,
+            &[first_child, other]
+        ));
+
+        let second_child = MatchNode {
+            tag: NodeTag::Control,
+            names: &["child"],
+            active: StateFlags::EMPTY,
+            ctx: TreeContext { index: 1, count: 2 },
+        };
+        assert!(!complex_matches(
+            &selector.list[0],
+            head,
+            &[second_child, other]
+        ));
+    }
 }

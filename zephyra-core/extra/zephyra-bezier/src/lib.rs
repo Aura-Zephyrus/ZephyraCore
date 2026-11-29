@@ -13,6 +13,10 @@
 //! - 主线保留**官方那几条**（它们的出处是官方动效表，改动要先改文档）；
 //! - 形状本身成为一个**值**，谁都能存、传、画曲线预览、逐点断言。
 //!
+//! 三条官方形状在 [`Bezier::direct`] / [`Bezier::point_to_point`] /
+//! [`Bezier::soft_exit`] 单点定义；`zephyra-style` 的 `Easing::curve` 与集成测试
+//! 都引用它们，不再各写一份 `Bezier::new(...)` 字面量。
+//!
 //! 判据与 `zephyra-base/README.md` 的分层判据同源：**零依赖 + 无 GPU 可单测**
 //! ⇒ 放 core 层 `extra/`。要碰平台或允许 unsafe 的包放 `zephyra-base/extra/`。
 //!
@@ -37,9 +41,11 @@
 ///
 /// # 例子
 ///
-/// ```ignore
+/// ```
+/// use zephyra_bezier::Bezier;
+///
 /// // 官方「平缓退出」：(1,0,1,1)
-/// let soft_exit = Bezier::new(1.0, 0.0, 1.0, 1.0);
+/// let soft_exit = Bezier::soft_exit();
 /// assert!(soft_exit.at(0.5) < 0.2); // 先慢后快
 ///
 /// // 弹性类曲线允许 y 出界（>1 = 过冲），x 仍必须单调。
@@ -92,6 +98,24 @@ impl Bezier {
     /// 缓入缓出（CSS `ease-in-out`）：`(0.42, 0, 0.58, 1)`。
     pub const fn ease_in_out() -> Self {
         Self::new(0.42, 0.0, 0.58, 1.0)
+    }
+
+    /// 官方「直接入口 / 直接退出」：`cubic-bezier(0, 0, 0, 1)`（先快后慢）。
+    ///
+    /// 三条官方曲线（`direct` / `point_to_point` / `soft_exit`）的形状只在这里写一次，
+    /// `zephyra-style` 的档位映射与 `tests/bezier.rs` 都引用这些构造器。
+    pub const fn direct() -> Self {
+        Self::new(0.0, 0.0, 0.0, 1.0)
+    }
+
+    /// 官方「点到点」：`cubic-bezier(0.55, 0.55, 0, 1)`（两头快、中间匀）。
+    pub const fn point_to_point() -> Self {
+        Self::new(0.55, 0.55, 0.0, 1.0)
+    }
+
+    /// 官方「平缓退出」：`cubic-bezier(1, 0, 1, 1)`（先慢后快）。
+    pub const fn soft_exit() -> Self {
+        Self::new(1.0, 0.0, 1.0, 1.0)
     }
 
     /// 四个控制点，供调用方自省或持久化。
@@ -210,9 +234,13 @@ const fn in_unit(v: f32) -> bool {
 ///
 /// # 例子
 ///
-/// ```ignore
-/// let table = EaseTable::new(250.0, Bezier::new(0.0, 0.0, 0.0, 1.0), 251);
+/// ```
+/// use zephyra_bezier::{Bezier, EaseTable};
+///
+/// let table = EaseTable::new(250.0, Bezier::direct(), 251);
+/// assert_eq!(table.dur_ms(), 250.0);
 /// let p = table.progress(125.0); // ≈ 曲线在 t=0.5 处的值
+/// assert!(p > 0.0 && p < 1.0, "中段进度应在 0 与 1 之间，实际 {p}");
 /// ```
 #[derive(Debug, Clone)]
 pub struct EaseTable {
@@ -229,8 +257,13 @@ impl EaseTable {
     ///
     /// 采样点 `i` 对应时间 `i/(samples-1) * dur_ms`，曲线值由 `curve.at(t)` 取得
     ///（`t` 已夹到 0..1，结果不夹——弹性曲线的过冲会被保留）。
+    ///
+    /// `dur_ms` 必须**有限且为正**：`+∞` 会让查表除法退化，`NaN` 会污染整张表。
     pub fn new(dur_ms: f32, curve: Bezier, samples: usize) -> Self {
-        assert!(dur_ms > 0.0 && samples >= 2, "dur_ms>0 且 samples>=2");
+        assert!(
+            dur_ms.is_finite() && dur_ms > 0.0 && samples >= 2,
+            "dur_ms>0 且 samples>=2 且有限"
+        );
         let mut table = Vec::with_capacity(samples);
         for i in 0..samples {
             let t = i as f32 / (samples - 1) as f32; // 0..=1
@@ -247,8 +280,14 @@ impl EaseTable {
     /// 查表：`elapsed_ms` 被夹到 `[0, dur_ms]`，返回对应的缓动进度。
     ///
     /// 相邻采样点之间做线性插值，比直接取整更平滑；`elapsed_ms` 超出范围时
-    /// 夹到端点（0 或 1）。
+    /// 夹到端点（0 或 1）。非有限输入与 [`Bezier::at`] 同向：`NaN` ⇒ 0，
+    /// `+∞` ⇒ 1（动画已结束），`-∞` ⇒ 0。
     pub fn progress(&self, elapsed_ms: f32) -> f32 {
+        // NaN 的两条范围比较都为 false，会一路走到 `idx0 = NaN as usize`
+        // （饱和成 0）并返回 NaN —— 必须显式挡掉；±∞ 由下面两条比较夹到端点。
+        if elapsed_ms.is_nan() {
+            return 0.0;
+        }
         if elapsed_ms <= 0.0 {
             return 0.0;
         }
@@ -314,5 +353,31 @@ mod tests {
     #[should_panic(expected = "dur_ms>0 且 samples>=2")]
     fn ease_table_rejects_one_sample() {
         let _ = EaseTable::new(100.0, Bezier::linear(), 1);
+    }
+
+    /// NaN 必须返回 0（与 `Bezier::at` 同向），±∞ 夹到端点。
+    #[test]
+    fn ease_table_progress_handles_non_finite_elapsed() {
+        let t = EaseTable::new(250.0, DIRECT, 9);
+        assert_eq!(t.progress(f32::NAN), 0.0);
+        assert_eq!(t.progress(f32::INFINITY), 1.0, "+∞ ⇒ 已结束");
+        assert_eq!(t.progress(f32::NEG_INFINITY), 0.0);
+        // 正常有限输入未受影响（回归钉住）：线性表中点恰好 0.5。
+        let linear = EaseTable::new(250.0, Bezier::linear(), 9);
+        assert!((linear.progress(125.0) - 0.5).abs() < 1e-6);
+    }
+
+    /// `+∞` 曾经能通过 `dur_ms > 0.0` 这条断言。
+    #[test]
+    #[should_panic(expected = "dur_ms>0 且 samples>=2")]
+    fn ease_table_rejects_infinite_duration() {
+        let _ = EaseTable::new(f32::INFINITY, Bezier::linear(), 5);
+    }
+
+    /// NaN 本来就被 `> 0.0` 拒绝，这里显式钉住，防止以后改成 `!= 0.0`。
+    #[test]
+    #[should_panic(expected = "dur_ms>0 且 samples>=2")]
+    fn ease_table_rejects_nan_duration() {
+        let _ = EaseTable::new(f32::NAN, Bezier::linear(), 5);
     }
 }

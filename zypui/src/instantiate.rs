@@ -10,7 +10,7 @@
 //!
 //! 事件（click 之后干什么）**不在契约里**：key 就是事件路由的身份，
 //! 宿主拿 `InputState` 的 click key 自己分派 —— `.zypui` 只声明结构，
-//! 行为留在 Rust（2026-10-25 定稿）。
+//! 行为留在 Rust。
 //!
 //! # `hover` / `press` 的「当前实例 key」
 //!
@@ -38,8 +38,6 @@ use zephyra_core::property::PropertyValue;
 use zephyra_core::props;
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 /// 宿主为 `.zypui` 提供的运行期数据。见模块文档的契约表。
 pub trait Host {
@@ -141,12 +139,12 @@ impl Ui {
         let mut out = Vec::new();
         let mut ctx = Ctx {
             host,
+            page: page.name,
             cur_key: "",
             it,
             comps: &self.idx,
             raw: &self.raw,
             depth: 0,
-            cache: None,
         };
         build_list(
             &page.root,
@@ -155,45 +153,42 @@ impl Ui {
             None,
             &mut None,
             1,
+            0,
+            0,
             &mut out,
         )?;
         Ok(out)
     }
 
-    /// P1：带 per-element cache 的构建路径。`cache: None` 时语义同 [`Self::build`]。
-    pub(crate) fn build_cached(
-        &self,
+    /// 从一份 `RawUi` 直接构建（页表按需解码后用，无需重建组件索引之外的状态）。
+    pub fn build_from(
+        raw: &RawUi,
         page: &str,
         host: &dyn Host,
         it: &mut Interner,
-        masks: Option<&crate::runtime::UiMasks>,
-        store: Option<&mut crate::runtime::ElementCacheStore>,
     ) -> Result<Vec<Element>, ZypuiError> {
-        let page = self
-            .raw
+        let page = raw
             .pages
             .iter()
             .find(|p| p.name == page)
             .ok_or_else(|| ZypuiError {
                 msg: format!("页 `{page}` 不存在"),
             })?;
+        let mut idx = HashMap::with_capacity(raw.components.len());
+        for (i, c) in raw.components.iter().enumerate() {
+            if idx.insert(c.name, i).is_some() {
+                return crate::err(format!("组件 `{}` 重名", c.name));
+            }
+        }
         let mut out = Vec::new();
-        let cache = match (masks, store) {
-            (Some(m), Some(s)) => Some(CacheCtx {
-                masks: m,
-                store: s,
-                parent_id: 0,
-            }),
-            _ => None,
-        };
         let mut ctx = Ctx {
             host,
+            page: page.name,
             cur_key: "",
             it,
-            comps: &self.idx,
-            raw: &self.raw,
+            comps: &idx,
+            raw,
             depth: 0,
-            cache,
         };
         build_list(
             &page.root,
@@ -202,6 +197,8 @@ impl Ui {
             None,
             &mut None,
             1,
+            0,
+            0,
             &mut out,
         )?;
         Ok(out)
@@ -223,9 +220,21 @@ pub(crate) struct RootPatch<'a> {
     caller: &'a Scope<'a>,
 }
 
+/// 分类名只收词：空串/纯空白不发；动态词的结果若含多个词（如
+/// `{cond ? 'a b' : ''}`），按空白切成多个分类名 —— 样式选择器/UIA 按单词匹配，
+/// 一整个 `"a b"` 既匹配不到 `.a` 也匹配不到 `.b`。
+fn add_classes(mut el: Element, s: &'static str) -> Element {
+    for tok in s.split_whitespace() {
+        el = el.style(tok);
+    }
+    el
+}
+
 /// 求值 + 分派的遍历上下文。
 pub(crate) struct Ctx<'a> {
     pub(crate) host: &'a dyn Host,
+    /// 当前页名。`DomId` 用它做页隔离（换页必然换身份，旧缓存自然不命中）。
+    pub(crate) page: &'a str,
     /// 当前实例 key（`hover`/`press` 基准）。只在 Use 边界更新。
     pub(crate) cur_key: &'static str,
     pub(crate) it: &'a mut Interner,
@@ -233,14 +242,6 @@ pub(crate) struct Ctx<'a> {
     pub(crate) raw: &'a RawUi,
     /// 组件嵌套深度（防引用环打穿栈）。
     pub(crate) depth: u32,
-    /// P1 per-element cache（可选）；`None` = 全量 oracle 路径。
-    pub(crate) cache: Option<CacheCtx<'a>>,
-}
-
-pub(crate) struct CacheCtx<'a> {
-    pub(crate) masks: &'a crate::runtime::UiMasks,
-    pub(crate) store: &'a mut crate::runtime::ElementCacheStore,
-    pub(crate) parent_id: u64,
 }
 
 impl<'a> Ctx<'a> {
@@ -254,6 +255,9 @@ impl<'a> Ctx<'a> {
     }
 }
 
+// 各层遍历现场（作用域、槽位帧、实例补丁、结构身份三元组、输出）刻意逐项显式传：
+// 它们来自不同借用来源，收进一个 struct 只为压参数数，不改变数据流也不提速。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_list(
     nodes: &[Node],
     scope: &Scope,
@@ -261,15 +265,21 @@ pub(crate) fn build_list(
     slot: Option<&SlotFrame>,
     root_patch: &mut Option<RootPatch>,
     site_scope: u64,
+    variant: u64,
+    inst_key: u64,
     out: &mut Vec<Element>,
 ) -> Result<(), ZypuiError> {
     for (i, n) in nodes.iter().enumerate() {
         let child_site = crate::runtime::mix_site(site_scope, i as u64, node_kind_tag(n));
-        build_node(n, scope, ctx, slot, root_patch, child_site, out)?;
+        build_node(
+            n, scope, ctx, slot, root_patch, child_site, variant, inst_key, out,
+        )?;
     }
     Ok(())
 }
 
+// 同上：这是单棵声明树的递归遍历，参数就是每层现场，公开面仅限 crate 内部。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_node(
     node: &Node,
     scope: &Scope,
@@ -277,6 +287,8 @@ pub(crate) fn build_node(
     slot: Option<&SlotFrame>,
     root_patch: &mut Option<RootPatch>,
     site_scope: u64,
+    variant: u64,
+    inst_key: u64,
     out: &mut Vec<Element>,
 ) -> Result<(), ZypuiError> {
     match node {
@@ -299,22 +311,28 @@ pub(crate) fn build_node(
                 el_el = el_el.with_key(ElementKey::Name(k));
             }
 
+            // 身份：复用 `ir` 已有的五元组 helper —— 页名隔离 + 结构路径 +
+            // For 变体 + 组件实例 key + 元素 key。每帧同构同值 ⇒ 稳定；
+            // 换页 ⇒ 整棵失配，旧缓存自然不命中（见 diff 的 identity_mismatch）。
+            let elem_key = own_key
+                .map(|k| crate::ir::fnv1a64(k.as_bytes()))
+                .unwrap_or(0);
+            el_el = el_el.with_dom_id(crate::ir::node_dom_id(
+                ctx.page, site_scope, variant, inst_key, elem_key,
+            ));
+
             // 2. 分类名：静态词 + 条件词 + 动态词（外观的名字，不是值）。
             for tok in &el.classes {
                 match tok {
-                    ClassTok::Lit(s) => el_el = el_el.style(s),
+                    ClassTok::Lit(s) => el_el = add_classes(el_el, s),
                     ClassTok::If { cond, tok } => {
                         if eval(cond, scope, &mut ctx.ev()).truthy() {
-                            el_el = el_el.style(tok);
+                            el_el = add_classes(el_el, tok);
                         }
                     }
                     ClassTok::Dyn(e) => {
                         if let Some(s) = eval(e, scope, &mut ctx.ev()).as_str() {
-                            // 空串不发（`extra=""`、三元空臂都落在这一路）——
-                            // Rust 侧 `if !extra.is_empty()` 同语义。
-                            if !s.is_empty() {
-                                el_el = el_el.style(s);
-                            }
+                            el_el = add_classes(el_el, s);
                         }
                     }
                 }
@@ -323,17 +341,15 @@ pub(crate) fn build_node(
             if let Some(patch) = root_patch {
                 for tok in patch.classes {
                     match tok {
-                        ClassTok::Lit(s) => el_el = el_el.style(s),
+                        ClassTok::Lit(s) => el_el = add_classes(el_el, s),
                         ClassTok::If { cond, tok } => {
                             if eval(cond, patch.caller, &mut ctx.ev()).truthy() {
-                                el_el = el_el.style(tok);
+                                el_el = add_classes(el_el, tok);
                             }
                         }
                         ClassTok::Dyn(e) => {
                             if let Some(s) = eval(e, patch.caller, &mut ctx.ev()).as_str() {
-                                if !s.is_empty() {
-                                    el_el = el_el.style(s);
-                                }
+                                el_el = add_classes(el_el, s);
                             }
                         }
                     }
@@ -522,6 +538,8 @@ pub(crate) fn build_node(
                     slot,
                     root_patch,
                     site_scope,
+                    variant,
+                    inst_key,
                     &mut kids,
                 )?;
                 el_el = el_el.with_children(kids);
@@ -533,10 +551,14 @@ pub(crate) fn build_node(
         Node::If(node) => {
             if eval(&node.cond, scope, &mut ctx.ev()).truthy() {
                 let s = crate::runtime::mix_site(site_scope, 0, 21);
-                build_list(&node.then, scope, ctx, slot, root_patch, s, out)?;
+                build_list(
+                    &node.then, scope, ctx, slot, root_patch, s, variant, inst_key, out,
+                )?;
             } else {
                 let s = crate::runtime::mix_site(site_scope, 1, 22);
-                build_list(&node.els, scope, ctx, slot, root_patch, s, out)?;
+                build_list(
+                    &node.els, scope, ctx, slot, root_patch, s, variant, inst_key, out,
+                )?;
             }
         }
 
@@ -546,18 +568,8 @@ pub(crate) fn build_node(
                 Val::L(items) => items,
                 _ => Vec::new(),
             };
+            // 结构路径稳定：For 基址 + 迭代位置，供 DomId 派生使用。
             let for_base = crate::runtime::mix_site(site_scope, 0, 30);
-            let body_mask = if ctx.cache.is_some() {
-                Some(crate::runtime::mask_nodes(&node.body, ctx.comps, ctx.raw))
-            } else {
-                None
-            };
-            let can_cache_for = body_mask.as_ref().is_some_and(|m| {
-                m.can_cache()
-                    && !m.dynamic_interaction
-                    && (!m.uses_tr || ctx.host.state_revision().is_some())
-                    && !m.uses_render_source_attr
-            });
             for (i, item) in items.into_iter().enumerate() {
                 let mut vars: Vec<(&'static str, Val)> = Vec::with_capacity(2);
                 vars.push((node.var, item));
@@ -566,46 +578,26 @@ pub(crate) fn build_node(
                 }
                 let inner = scope.push(&vars);
                 let iter_scope = crate::runtime::mix_site(for_base, i as u64, 31);
-                let variant = if let Some(tk) = &node.track_key {
-                    let kv = eval(tk, &inner, &mut ctx.ev());
-                    let ks = crate::runtime::val_to_cache_key(kv, ctx.it);
-                    crate::runtime::CacheVariant::Key(ks)
-                } else {
-                    crate::runtime::CacheVariant::Index(i)
+                // `track_key` 在 item/index 作用域求值，折进 variant；
+                // 索引已在 iter_scope 的路径里，两者合起来与 DomId::for_branch 同形。
+                let item_variant = match &node.track_key {
+                    Some(e) => match eval(e, &inner, &mut ctx.ev()) {
+                        Val::S(s) => crate::ir::fnv1a64(s.as_bytes()),
+                        other => crate::ir::fnv1a64(format!("{other:?}").as_bytes()),
+                    },
+                    None => 0,
                 };
-                if can_cache_for {
-                    let host = ctx.host;
-                    let cur_key = ctx.cur_key;
-                    let snap = crate::runtime::take_snapshot(
-                        body_mask.as_ref().unwrap(),
-                        host,
-                        cur_key,
-                        vars.clone(),
-                    );
-                    let id = crate::runtime::CacheId {
-                        parent: ctx.cache.as_ref().unwrap().parent_id,
-                        site: crate::runtime::SiteId(for_base),
-                        variant,
-                    };
-                    if let Some(hit) = ctx.cache.as_mut().unwrap().store.get(&id, &snap) {
-                        for e in hit {
-                            out.push(e.as_ref().clone());
-                        }
-                        continue;
-                    }
-                    let saved_parent = ctx.cache.as_ref().unwrap().parent_id;
-                    ctx.cache.as_mut().unwrap().parent_id = cache_id_hash(&id);
-                    let mut built = Vec::new();
-                    build_list(
-                        &node.body, &inner, ctx, slot, root_patch, iter_scope, &mut built,
-                    )?;
-                    ctx.cache.as_mut().unwrap().parent_id = saved_parent;
-                    let arcs: Vec<Arc<Element>> = built.iter().cloned().map(Arc::new).collect();
-                    ctx.cache.as_mut().unwrap().store.insert(id, snap, arcs);
-                    out.extend(built);
-                    continue;
-                }
-                build_list(&node.body, &inner, ctx, slot, root_patch, iter_scope, out)?;
+                build_list(
+                    &node.body,
+                    &inner,
+                    ctx,
+                    slot,
+                    root_patch,
+                    iter_scope,
+                    item_variant,
+                    inst_key,
+                    out,
+                )?;
             }
         }
 
@@ -620,11 +612,10 @@ pub(crate) fn build_node(
 
             // 实例 key：子树的 hover/press 基准，也是根元素的身份。
             let saved = ctx.cur_key;
-            let inst_key = match &u.key {
+            let inst_key_str = match &u.key {
                 Some(e) => eval(e, scope, &mut ctx.ev()).as_str(),
                 None => None,
             };
-            let comp_cur_key = inst_key.unwrap_or(saved);
 
             let ci = *ctx.comps.get(u.comp).ok_or_else(|| ZypuiError {
                 msg: format!("组件 `{}` 不存在", u.comp),
@@ -649,116 +640,40 @@ pub(crate) fn build_node(
                 ));
             }
 
-            // P1 cache: 仅缓存无 slot 回填的 Use 边界（slot 语义并入调用方）。
-            let mut cache_hit: Option<Vec<Arc<Element>>> = None;
-            let mut cache_key: Option<(crate::runtime::CacheId, crate::runtime::DepSnapshot)> =
-                None;
-            let has_dynamic_class_extra =
-                u.class_extra.iter().any(|t| !matches!(t, ClassTok::Lit(_)));
-            let host_has_state_rev = ctx.host.state_revision().is_some();
-            let comp_mask_ok = ctx
-                .cache
-                .as_ref()
-                .and_then(|c| c.masks.comp_masks.get(ci))
-                .is_some_and(|m| {
-                    m.can_cache()
-                        && !m.dynamic_interaction
-                        && (!m.uses_tr || host_has_state_rev)
-                        && !m.uses_render_source_attr
-                });
-            let can_try_cache = ctx.cache.is_some()
-                && u.children.is_empty()
-                && !comp_has_slot
-                && !has_dynamic_class_extra
-                && comp_mask_ok;
-            if can_try_cache {
-                let host = ctx.host;
-                let (parent_id, variant, snapshot) = {
-                    let c = ctx.cache.as_ref().unwrap();
-                    let variant = match inst_key {
-                        Some(k) => crate::runtime::CacheVariant::Key(k),
-                        None => crate::runtime::CacheVariant::Single,
-                    };
-                    let parent_id = c.parent_id;
-                    let mask = c.masks.comp_masks.get(ci);
-                    let snap = if let Some(m) = mask {
-                        crate::runtime::take_snapshot(m, host, comp_cur_key, arg_vars.clone())
-                    } else {
-                        crate::runtime::DepSnapshot {
-                            host_scope: host.cache_scope(),
-                            state_rev: None,
-                            bindings: Vec::new(),
-                            hover: false,
-                            press: false,
-                            focused: false,
-                            cur_key: comp_cur_key,
-                            args: arg_vars.clone(),
-                        }
-                    };
-                    (parent_id, variant, snap)
-                };
-                let id = crate::runtime::CacheId {
-                    parent: parent_id,
-                    site: crate::runtime::SiteId(site_scope),
-                    variant,
-                };
-                if let Some(hit) = ctx.cache.as_mut().unwrap().store.get(&id, &snapshot) {
-                    cache_hit = Some(hit.to_vec());
-                } else {
-                    cache_key = Some((id, snapshot));
-                }
+            // Use 边界永远展开：缓存改由调用方在 Node 的 zypui 槽上做（WP-D）。
+            if let Some(k) = inst_key_str {
+                ctx.cur_key = k;
             }
-
-            if let Some(hit) = cache_hit {
-                ctx.depth -= 1;
-                for e in hit {
-                    out.push((*e).clone());
-                }
-            } else {
-                let saved_parent = ctx.cache.as_ref().map(|c| c.parent_id);
-                if let (Some((id, _)), Some(c)) = (&cache_key, ctx.cache.as_mut()) {
-                    c.parent_id = cache_id_hash(id);
-                }
-                if let Some(k) = inst_key {
-                    ctx.cur_key = k;
-                }
-                let patch = RootPatch {
-                    key: inst_key,
-                    classes: &u.class_extra,
-                    caller: scope,
-                };
-                let frame = SlotFrame {
-                    scope,
-                    children: &u.children,
-                    cur_key: saved,
-                };
-                let mut built = Vec::new();
-                let r = build_list(
-                    &comp.body,
-                    &inner,
-                    ctx,
-                    Some(&frame),
-                    &mut Some(patch),
-                    site_scope,
-                    &mut built,
-                );
-                ctx.depth -= 1;
-                ctx.cur_key = saved;
-                if let Some(p) = saved_parent {
-                    if let Some(c) = ctx.cache.as_mut() {
-                        c.parent_id = p;
-                    }
-                }
-                r?;
-
-                if let Some((id, snapshot)) = cache_key {
-                    let arcs: Vec<Arc<Element>> = built.iter().cloned().map(Arc::new).collect();
-                    if let Some(c) = ctx.cache.as_mut() {
-                        c.store.insert(id, snapshot, arcs);
-                    }
-                }
-                out.append(&mut built);
-            }
+            let patch = RootPatch {
+                key: inst_key_str,
+                classes: &u.class_extra,
+                caller: scope,
+            };
+            // 组件实例 key 折进身份：同名组件的两个实例互不顶替。
+            let component_key = inst_key_str
+                .map(|k| crate::ir::fnv1a64(k.as_bytes()))
+                .unwrap_or(0);
+            let frame = SlotFrame {
+                scope,
+                children: &u.children,
+                cur_key: saved,
+            };
+            let mut built = Vec::new();
+            let r = build_list(
+                &comp.body,
+                &inner,
+                ctx,
+                Some(&frame),
+                &mut Some(patch),
+                site_scope,
+                variant,
+                component_key,
+                &mut built,
+            );
+            ctx.depth -= 1;
+            ctx.cur_key = saved;
+            r?;
+            out.append(&mut built);
         }
 
         Node::Slot => match slot {
@@ -767,7 +682,9 @@ pub(crate) fn build_node(
                 ctx.cur_key = f.cur_key;
                 let mut dummy = None;
                 // slot 内容的 site 语义归属调用方；P1 下含 slot 的 Use 不独立缓存。
-                let r = build_list(f.children, f.scope, ctx, None, &mut dummy, site_scope, out);
+                let r = build_list(
+                    f.children, f.scope, ctx, None, &mut dummy, site_scope, variant, inst_key, out,
+                );
                 ctx.cur_key = saved;
                 r?;
             }
@@ -792,15 +709,9 @@ fn count_slots(nodes: &[Node]) -> usize {
         .sum()
 }
 
-/// 组件模板是否包含 `<children/>` 槽位（P1 缓存边界判定用）。
+/// 组件模板是否包含 `<children/>` 槽位（含槽位的边界不做独立缓存）。
 pub(crate) fn component_has_slot(comp: &crate::ir::Component) -> bool {
     count_slots(&comp.body) > 0
-}
-
-fn cache_id_hash(id: &crate::runtime::CacheId) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    id.hash(&mut h);
-    h.finish()
 }
 
 fn node_kind_tag(n: &Node) -> u64 {
@@ -835,5 +746,140 @@ fn uv_of(v: &Val) -> Option<zephyra_core::core::UvRect> {
             Some(zephyra_core::core::UvRect::new(x, y, w, h))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod dom_id_instantiation_tests {
+    use super::*;
+    use crate::ir::{Component, ElementNode, ForNode, UseNode};
+    use crate::Expr;
+    use zephyra_core::id::{DomId, NodeTag};
+
+    struct ListHost(Vec<Val>);
+
+    impl Host for ListHost {
+        fn binding(&self, name: &str) -> Option<Val> {
+            (name == "items").then(|| Val::L(self.0.clone()))
+        }
+        fn tr(&self, key: &'static str) -> &'static str {
+            key
+        }
+        fn hovers(&self, _key: &str) -> bool {
+            false
+        }
+        fn holds(&self, _key: &str) -> bool {
+            false
+        }
+    }
+
+    fn for_page(name: &'static str, track: bool) -> crate::RawUi {
+        crate::RawUi {
+            components: vec![],
+            pages: vec![crate::Page {
+                name,
+                root: vec![Node::El(ElementNode {
+                    tag: NodeTag::Box,
+                    key: Some(Expr::LitS("root")),
+                    classes: vec![],
+                    attrs: vec![],
+                    children: vec![Node::For(ForNode {
+                        var: "item",
+                        index: Some("i"),
+                        track_key: track.then_some(Expr::Ref("item")),
+                        list: Expr::Binding("items"),
+                        body: vec![Node::El(ElementNode {
+                            tag: NodeTag::Text,
+                            key: Some(Expr::Ref("item")),
+                            classes: vec![],
+                            attrs: vec![],
+                            children: vec![],
+                        })],
+                    })],
+                })],
+            }],
+        }
+    }
+
+    /// 页面实例化后的 DFS 身份序列（根在最前）。
+    fn ids(page: &'static str, items: &[&'static str], track: bool) -> Vec<DomId> {
+        let ui = Ui::new(for_page(page, track)).unwrap();
+        let host = ListHost(items.iter().map(|s| Val::S(s)).collect());
+        let mut it = Interner::new();
+        let mut els = ui.build(page, &host, &mut it).unwrap();
+        let root = els.remove(0);
+        let mut out = vec![root.dom_id()];
+        out.extend(root.child_elements().map(Element::dom_id));
+        out
+    }
+
+    #[test]
+    fn declared_tree_has_non_none_stable_dom_ids() {
+        let first = ids("p", &["x", "y"], false);
+        assert!(first.iter().all(|id| *id != DomId::NONE));
+        assert_eq!(first.len(), 3, "root + 两项 For 实例");
+        assert_eq!(first, ids("p", &["x", "y"], false), "同构每帧身份稳定");
+        assert_ne!(first[1], first[2], "同页不同位置不得碰撞");
+    }
+
+    #[test]
+    fn dom_ids_isolate_pages_and_track_key_variants() {
+        assert_ne!(ids("p", &["x"], false)[0], ids("q", &["x"], false)[0]);
+        assert_ne!(
+            ids("p", &["x"], true)[1],
+            ids("p", &["x"], false)[1],
+            "track_key 变体必须参与身份"
+        );
+    }
+
+    #[test]
+    fn dom_ids_change_deterministically_on_for_reorder() {
+        let a = ids("p", &["x", "y"], false);
+        let b = ids("p", &["y", "x"], false);
+        assert_ne!(a[1], b[1], "位置身份随迭代次序改变");
+        assert_eq!(b, ids("p", &["y", "x"], false), "重排后仍然确定");
+    }
+
+    #[test]
+    fn component_inst_keys_produce_distinct_dom_ids() {
+        let raw = crate::RawUi {
+            components: vec![Component {
+                name: "Btn",
+                params: vec![],
+                body: vec![Node::El(ElementNode {
+                    tag: NodeTag::Control,
+                    key: None,
+                    classes: vec![],
+                    attrs: vec![],
+                    children: vec![],
+                })],
+            }],
+            pages: vec![crate::Page {
+                name: "u",
+                root: vec![
+                    Node::Use(UseNode {
+                        comp: "Btn",
+                        key: Some(Expr::LitS("a")),
+                        class_extra: vec![],
+                        args: vec![],
+                        children: vec![],
+                    }),
+                    Node::Use(UseNode {
+                        comp: "Btn",
+                        key: Some(Expr::LitS("b")),
+                        class_extra: vec![],
+                        args: vec![],
+                        children: vec![],
+                    }),
+                ],
+            }],
+        };
+        let ui = Ui::new(raw).unwrap();
+        let host = ListHost(vec![]);
+        let mut it = Interner::new();
+        let els = ui.build("u", &host, &mut it).unwrap();
+        assert_eq!(els.len(), 2);
+        assert!(els.iter().all(|e| e.dom_id() != DomId::NONE));
+        assert_ne!(els[0].dom_id(), els[1].dom_id(), "两个实例不得碰撞");
     }
 }

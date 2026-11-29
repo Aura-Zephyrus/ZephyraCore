@@ -164,6 +164,53 @@ fn apply_settings_without_camera_reports_failures_not_panic() {
 }
 
 #[test]
+fn format_switch_snapshot_requires_a_live_stream() {
+    let device = DeviceInfo::new(DeviceIndex::Index(1), "", "", "", Backend::Auto);
+    let format = FormatInfo::new(Resolution::new(1280, 720), PixelFormat::Nv12, 30);
+    assert!(
+        stream_snapshot_from(
+            false,
+            Some(&device),
+            Some(format),
+            FormatPreference::default(),
+            30
+        )
+        .is_none(),
+        "closed manager has nothing to roll back to"
+    );
+    let snapshot = stream_snapshot_from(
+        true,
+        Some(&device),
+        Some(format),
+        FormatPreference::default(),
+        30,
+    )
+    .expect("live stream snapshot");
+    assert_eq!(snapshot.device, device);
+    assert_eq!(snapshot.format, format);
+    assert_eq!(snapshot.negotiated_fps, 30);
+    assert!(
+        stream_snapshot_from(true, None, Some(format), FormatPreference::default(), 30).is_none()
+    );
+}
+
+#[test]
+fn format_switch_preference_is_strict_and_preserves_intent() {
+    let format = FormatInfo::new(Resolution::new(640, 480), PixelFormat::Nv12, 60);
+    let preference = format_preference_for(format);
+    assert_eq!(preference.resolution, Some(Resolution::new(640, 480)));
+    assert_eq!(preference.min_fps, 60);
+    assert!(
+        preference.prefer_nv12,
+        "NV12 format must keep zero-copy intent"
+    );
+    assert!(
+        preference.strict_format,
+        "exact format switch must be strict"
+    );
+}
+
+#[test]
 fn device_index_roundtrip_to_camera_index() {
     let numeric = DeviceIndex::Index(5);
     assert_eq!(

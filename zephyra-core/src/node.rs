@@ -12,9 +12,45 @@
 //! | [`Dirty::Structure`] | 子节点增删 | 重建该子树 + 重排 |
 //!
 //! 把「背景色变了」当成 `Layout` 处理，是 UI 卡顿最常见的单一原因。
+//!
+//! # 身份、易变输入与缓存边界（WP-B）
+//!
+//! 每个节点带一个 [`DomId`]，它是**身份**而不是状态：只回答「新旧声明是不是
+//! 同一个 DOM 位置」。diff 复制身份、身份不匹配就换节点；换节点时旧缓存槽随
+//! 旧节点一起丢弃，于是缓存不可能跨身份串台。
+//!
+//! **易变输入住在 `Node` 自己的 `props` 里**：hover / press / focus / scroll /
+//! 动态文本这类每帧可能变的值，由宿主通过 [`Node::set_volatile_prop`] 每帧重写，
+//! 绝不从缓存的 `Element` 值里取。它们只是 `Local` 层的输入值，不是外观结论；
+//! core 没有任何「把颜色/尺寸写进身份或缓存槽」的入口（见 [`Node::invalidate_cache`]
+//! 的说明）。
+//!
+//! **谁失效缓存**：`Node::invalidate_cache` 是唯一统一入口，把「写值 → 脏级别 →
+//! 清 `measure_cache` → 清 `glyph_quads` → `epoch += 1`」串成一条路。
+//! [`Node::cache_slot`] 存的是 `epoch` 加一个 `Box<dyn Any + Send>` payload：
+//!
+//! - core **只读 `epoch`**：它不知道 payload 是什么，也不会去解释或序列化它；
+//! - payload 只由下游（`zypui`）按自己的类型 `downcast`，core 不碰；
+//! - 跨帧结果是否可用，判据是「计算时的 epoch == 当前 epoch」，不一致就是
+//!   过期结果，必须丢弃。
+//!
+//! # 两个槽，不是一个（WP-D 槽冲突修复）
+//!
+//! 每个节点有**两个互不干扰**的槽：[`Node::cache_slot`] 专给 `zephyra-style` 的
+//! `MatchCache`，[`Node::zypui_cache_slot`] 专给 `zypui` 的 `ZypuiNodeCache`。
+//! 两者都是 `NodeCacheSlot`；分开的理由是 `Box<dyn Any>` 只有一个 payload 位，
+//! 若两边共用一个槽，先写的一方会被另一方 `downcast` 失败后当成过期结果清掉 ——
+//! 症状是「样式一应用，zypui 缓存就没了」。两个槽共享同一个 [`Node::epoch`]，
+//! [`Node::invalidate_cache`] 会同时清两个 payload 并同步两个世代，因此失效
+//! 语义仍然是「一次失效，所有下游缓存一起过期」。
+//!
+//! 这条边界让 core 保持对上层缓存实现一无所知，同时保证任何一次失效都能让
+//! 所有下游缓存同时过期。
+
+use std::any::Any;
 
 use crate::core::Rect;
-use crate::id::{ElementKey, NodeTag};
+use crate::id::{DomId, ElementKey, NodeTag};
 use crate::layout::{Constraints, MeasureResult};
 use crate::property::{PropertyKey, PropertyStore, PropertyValue};
 use std::sync::Arc;
@@ -52,9 +88,74 @@ impl Dirty {
     }
 }
 
+/// 挂在 [`Node`] 上的缓存槽：世代 + 不透明 payload。
+///
+/// 一个 [`Node`] 上有两个这样的槽 —— [`Node::cache_slot`]（样式匹配）与
+/// [`Node::zypui_cache_slot`]（zypui 模板结果）。槽之间不共享 payload 位，
+/// 互不覆盖。
+///
+/// # 为什么 core 只认得 `epoch`
+///
+/// payload 是 `Box<dyn Any>`：core 不解释它、不序列化它、也不为它提供写入外观的
+/// 接口。它只保证两件事：每个节点至多一个槽（1:1），以及每次失效 `epoch` 递增、
+/// payload 清空。具体类型由 `zypui` 等下游 `downcast_mut` 使用。
+#[derive(Debug, Default)]
+pub struct NodeCacheSlot {
+    /// 本槽内容对应的世代；与 [`Node::epoch`] 相等才可能有效。
+    pub epoch: u32,
+    /// 下游缓存的具体值（匹配缓存、模板缓存……），core 只清空不解释。
+    ///
+    /// `+ Send` 是必须的：`Node` 在既有宿主里会被移进 worker 线程（见
+    /// `zephyra-fx` 的 bridge 测试），不能因为挂了缓存槽就从 `Send` 退化。
+    pub payload: Option<Box<dyn Any + Send>>,
+}
+
+impl NodeCacheSlot {
+    /// 建一个空槽，世代为 `epoch`。
+    pub fn new(epoch: u32) -> Self {
+        Self {
+            epoch,
+            payload: None,
+        }
+    }
+
+    /// 槽里的结果对 `epoch` 是否有效（世代一致且确实写了 payload）。
+    pub fn is_valid_for(&self, epoch: u32) -> bool {
+        self.epoch == epoch && self.payload.is_some()
+    }
+}
+
+/// 缓存失效的种类：决定脏级别，但**所有种类都会**清三个缓存并递增 epoch。
+///
+/// core 无法知道某个下游 payload 到底依赖哪一类输入；宁可多清，也不能让过期
+/// 结果发布。脏级别仍然按种类给，避免把「只变颜色」误当成结构重建。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheInvalidation {
+    /// 易变输入变了（hover / press / focus / scroll / 动态文本）。
+    Volatile,
+    /// 稳定但影响布局的输入变了。
+    Layout,
+    /// 结构或身份变了（替换节点、重挂子树）。
+    Structure,
+    /// 世代切换（`sheet_gen` / `template_gen` 不匹配）。
+    Generation,
+}
+
 /// 保留节点：树上每个元素对应的持久状态。
 pub struct Node {
     tag: NodeTag,
+    /// DOM 身份（只用于配对与隔离缓存，不参与任何外观计算）。
+    dom_id: DomId,
+    /// 样式匹配缓存槽（`zephyra-style::apply::MatchCache`）。
+    /// generation 与 payload 的含义见 [`NodeCacheSlot`]。
+    cache_slot: Option<NodeCacheSlot>,
+    /// zypui 模板结果缓存槽（`zypui::node_cache::ZypuiNodeCache`）。
+    ///
+    /// 与 `cache_slot` 分开：两者共用 `epoch`，但各自持有独立的 payload。
+    /// 样式每帧 apply 覆盖自己的槽时绝不会碰到 zypui 的槽。
+    zypui_cache_slot: Option<NodeCacheSlot>,
+    /// 当前缓存世代。每次失效都 +1（回绕时跳过 0）。
+    epoch: u32,
     key: Option<ElementKey>,
     /// 样式分类名（与 [`crate::element::Element::style`] 对应，每帧由 diff 对账）。
     pub(crate) styles: Vec<&'static str>,
@@ -120,6 +221,13 @@ pub struct Node {
     /// 由 [`recompute_layout_descendants`] 自底向上维护，`clear_dirty` 与
     /// `FrameCache::frame` 在 diff/apply 之后各跑一次（每帧 O(N) 一次）。
     pub(crate) dirty_layout_descendants: u32,
+    /// 编译期烘焙的样式结果（WP-F / D10）。`None` = 没有烘焙或版本不匹配，
+    /// 走普通匹配；`Some` 只在 release 且 revision 命中时被 `apply` 短路。
+    baked_profile: Option<crate::layout::plan::BakedStyleProfile>,
+    /// 编译期烘焙的布局常量（WP-F / D10）。只在约束完全一致时命中。
+    layout_plan: Option<crate::layout::plan::LayoutPlan>,
+    /// 当前烘焙修订号；换模板 / 换样式表时由上层推进。
+    bake_revision: u64,
 }
 
 /// 挂在节点上的字形四边形缓存条目。
@@ -176,12 +284,35 @@ pub(crate) struct GlyphQuadCache {
 impl Node {
     /// 由元素构建节点（首次进入树时）。
     pub fn from_element(element: &crate::element::Element) -> Node {
+        Self::from_element_inner(element, None, 0)
+    }
+
+    /// 递归构建：元素有显式身份就用它；没有则从父节点路径派生；父也没有
+    /// （整棵树的根）才发一个单调后备身份。
+    fn from_element_inner(
+        element: &crate::element::Element,
+        parent: Option<DomId>,
+        index: usize,
+    ) -> Node {
+        let dom_id = match (element.dom_id(), parent) {
+            (id, _) if id != DomId::NONE => id,
+            (_, Some(p)) => p.child(index),
+            (_, None) => DomId::fresh(),
+        };
         Node {
             tag: element.tag(),
+            dom_id,
+            cache_slot: None,
+            zypui_cache_slot: None,
+            epoch: 1,
             key: element.key().cloned(),
             styles: element.style_names().to_vec(),
             props: element.props().clone(),
-            children: element.child_elements().map(Node::from_element).collect(),
+            children: element
+                .child_elements()
+                .enumerate()
+                .map(|(i, e)| Self::from_element_inner(e, Some(dom_id), i))
+                .collect(),
             source: None,
             moved: false,
             measure_cache: None,
@@ -189,22 +320,56 @@ impl Node {
             arranged_rect: Rect::default(),
             dirty: Dirty::Structure,
             dirty_layout_descendants: 0,
+            baked_profile: element.baked_profile().cloned(),
+            layout_plan: element.layout_plan().cloned(),
+            bake_revision: element.bake_revision(),
         }
     }
 
     /// 由共享元素句柄构建节点（保留 Arc 身份，供 P2c diff 子树跳过）。
     pub fn from_element_arc(element: Arc<crate::element::Element>) -> Node {
+        Self::from_element_arc_inner(element, None, 0)
+    }
+
+    /// diff 替换子节点时沿用父节点的路径身份（而不是再发一个一次性的 fresh id）。
+    pub(crate) fn from_element_arc_with_parent(
+        element: Arc<crate::element::Element>,
+        parent: DomId,
+        index: usize,
+    ) -> Node {
+        Self::from_element_arc_inner(element, Some(parent), index)
+    }
+
+    fn from_element_arc_inner(
+        element: Arc<crate::element::Element>,
+        parent: Option<DomId>,
+        index: usize,
+    ) -> Node {
+        let dom_id = match (element.dom_id(), parent) {
+            (id, _) if id != DomId::NONE => id,
+            (_, Some(p)) => p.child(index),
+            (_, None) => DomId::fresh(),
+        };
+        let children = element
+            .children()
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, c)| Self::from_element_arc_inner(c, Some(dom_id), i))
+            .collect();
+        let baked_profile = element.baked_profile().cloned();
+        let layout_plan = element.layout_plan().cloned();
+        let bake_revision = element.bake_revision();
         Node {
             tag: element.tag(),
+            dom_id,
+            cache_slot: None,
+            zypui_cache_slot: None,
+            epoch: 1,
             key: element.key().cloned(),
             styles: element.style_names().to_vec(),
             props: element.props().clone(),
-            children: element
-                .children()
-                .iter()
-                .cloned()
-                .map(Node::from_element_arc)
-                .collect(),
+            children,
             source: Some(element),
             moved: false,
             measure_cache: None,
@@ -212,6 +377,9 @@ impl Node {
             arranged_rect: Rect::default(),
             dirty: Dirty::Structure,
             dirty_layout_descendants: 0,
+            baked_profile,
+            layout_plan,
+            bake_revision,
         }
     }
 
@@ -231,6 +399,113 @@ impl Node {
     /// 稳定 key。
     pub fn key(&self) -> Option<&ElementKey> {
         self.key.as_ref()
+    }
+
+    /// 本节点的 DOM 身份（只用于配对与缓存隔离）。
+    pub fn dom_id(&self) -> DomId {
+        self.dom_id
+    }
+
+    /// diff 复制身份用（不对外提供：业务代码不能改写自己的身份）。
+    pub(crate) fn set_dom_id(&mut self, id: DomId) {
+        self.dom_id = id;
+    }
+
+    /// 当前缓存世代。下游缓存记下计算时的值，失效后值必然不同。
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// 唯一缓存槽（可能尚未创建）。core 只读世代，payload 由下游解释。
+    pub fn cache_slot(&self) -> Option<&NodeCacheSlot> {
+        self.cache_slot.as_ref()
+    }
+
+    /// 可变缓存槽；下游用 `get_or_insert_with(|| NodeCacheSlot::new(node.epoch()))`
+    /// 首次建槽，之后按 epoch 判定是否覆盖。
+    pub fn cache_slot_mut(&mut self) -> &mut Option<NodeCacheSlot> {
+        &mut self.cache_slot
+    }
+
+    /// zypui 专用缓存槽（可能尚未创建）。与 [`Node::cache_slot`] 完全隔离。
+    pub fn zypui_cache_slot(&self) -> Option<&NodeCacheSlot> {
+        self.zypui_cache_slot.as_ref()
+    }
+
+    /// zypui 专用可变缓存槽；`zypui` 用
+    /// `get_or_insert_with(|| NodeCacheSlot::new(node.epoch()))` 首次建槽。
+    pub fn zypui_cache_slot_mut(&mut self) -> &mut Option<NodeCacheSlot> {
+        &mut self.zypui_cache_slot
+    }
+
+    /// 字段级拆分借用：同时拿到 zypui 槽和子节点列表。
+    ///
+    /// `zypui::node_cache::RetainedView` 用它做**安全**的 DFS 槽视图收集 ——
+    /// 两个可变借用指向不相交的字段，借用检查器认可，无需 `unsafe`。
+    pub fn zypui_slot_and_children_mut(&mut self) -> (&mut Option<NodeCacheSlot>, &mut Vec<Node>) {
+        (&mut self.zypui_cache_slot, &mut self.children)
+    }
+
+    /// 统一缓存失效入口：按种类合并脏级别，清测量缓存、字形缓存和下游 payload，
+    /// 并把世代 +1（回绕时跳过 0，保证 0 永不成为有效世代）。
+    ///
+    /// # 为什么会清 `glyph_quads`
+    ///
+    /// [`Node::mark_dirty`] 故意不清字形缓存（摆放矩形变化不影响字形局部坐标）。
+    /// 这里**必须**清：易变输入与世代切换可能改变文本/样式本身，而 core 无法知道
+    /// 某个下游 payload 依赖哪一部分输入。多清一次比留一份过期结果安全得多。
+    ///
+    /// # 不写外观
+    ///
+    /// 本方法只动脏标记与缓存，不写任何属性值；外观结论仍只由 `set_prop` /
+    /// `set_styled_prop` / 样式表产生。身份和缓存槽里都没有「颜色」这种东西。
+    pub fn invalidate_cache(&mut self, kind: CacheInvalidation) {
+        let level = match kind {
+            CacheInvalidation::Volatile | CacheInvalidation::Generation => Dirty::Paint,
+            CacheInvalidation::Layout => Dirty::Layout,
+            CacheInvalidation::Structure => Dirty::Structure,
+        };
+        self.dirty = self.dirty.merged(level);
+        self.measure_cache = None;
+        // `get_mut` 直接拿 &mut 内容：`invalidate_cache` 自带 &mut self，既不会
+        // 与绘制趟的共享借用冲突，也不会像 borrow_mut 那样在异常时序里 panic。
+        self.glyph_quads.get_mut().take();
+        // 两个槽一起清：一次失效必须让所有下游缓存同时过期（WP-D 槽冲突修复）。
+        if let Some(slot) = self.cache_slot.as_mut() {
+            slot.payload = None;
+        }
+        if let Some(slot) = self.zypui_cache_slot.as_mut() {
+            slot.payload = None;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+        if let Some(slot) = self.cache_slot.as_mut() {
+            slot.epoch = self.epoch;
+        }
+        if let Some(slot) = self.zypui_cache_slot.as_mut() {
+            slot.epoch = self.epoch;
+        }
+    }
+
+    /// 写入每帧重算的**易变输入**（hover / press / focus / scroll / 动态文本）。
+    ///
+    /// 值写在 `Local` 层——它是宿主的输入，不是缓存出来的外观结论；下游只从这里
+    /// 读当前帧的真相。写值确实变化时才失效：没变化就不打扰缓存与脏标记，
+    /// 静止界面因此仍然静止。
+    pub fn set_volatile_prop(&mut self, key: &'static PropertyKey, value: PropertyValue) {
+        if self.props.set_local_if_changed_ref(key, &value) {
+            let kind = if key.affects_layout() {
+                CacheInvalidation::Layout
+            } else {
+                CacheInvalidation::Volatile
+            };
+            self.invalidate_cache(kind);
+            if crate::props::is_transform_key(key) {
+                self.mark_moved();
+            }
+        }
     }
 
     /// 样式分类名。
@@ -292,7 +567,7 @@ impl Node {
     ///
     /// 这里原先递归下探整棵子树。而 `measure()` 对每个节点都调一次这个谓词，
     /// 于是全树布局是 O(N²)（117 个四边形 ⇒ 约 13k 次谓词调用）。现在只读
-    /// 自底向上维护好的 [`Self::dirty_layout_descendants`] 聚合计数。
+    /// 自底向上维护好的 `Self::dirty_layout_descendants` 聚合计数。
     pub fn subtree_needs_layout(&self) -> bool {
         self.dirty.needs_layout() || self.dirty_layout_descendants > 0
     }
@@ -559,6 +834,64 @@ impl Node {
             .unwrap_or_default()
     }
 
+    /// 编译期烘焙的样式结果（WP-F）。
+    ///
+    /// 生产取值：所有构建模式（debug / release）都返回通过修订号校验的
+    /// profile。旧版在 debug 下硬编码 `None`，导致 `apply` 的烘焙短路分支在
+    /// 对拍里永远走不到 —— 两边都退化成全量匹配，"对拍"恒真（改了等于没改）。
+    /// 现在全量 oracle 仍由 `apply_all` / `match_decls_full` 提供，短路分支的
+    /// 等价性由 `zephyra-style` 的 parity 测试逐字节断言。
+    pub fn baked_style_profile(&self) -> Option<&crate::layout::plan::BakedStyleProfile> {
+        self.baked_profile
+            .as_ref()
+            .filter(|p| p.is_valid_for(self.bake_revision))
+    }
+
+    /// Debug-safe parity oracle: 与 [`Self::baked_style_profile`] 使用**完全相同**
+    /// 的存取与修订号过滤，但保留独立的名字，方便"显式取 oracle"的调用方
+    /// （以及测试）不依赖生产 accessor 的 cfg。
+    /// Tests use this to compare baked declarations against the runtime path
+    /// without needing a release build.
+    pub fn baked_style_profile_oracle(&self) -> Option<&crate::layout::plan::BakedStyleProfile> {
+        self.baked_profile
+            .as_ref()
+            .filter(|p| p.is_valid_for(self.bake_revision))
+    }
+
+    /// 编译期烘焙的布局结果（WP-F），仅在修订号与约束同时命中时生效。
+    pub fn baked_layout_plan(
+        &self,
+        constraints: Constraints,
+    ) -> Option<&crate::layout::plan::LayoutPlan> {
+        self.layout_plan
+            .as_ref()
+            .filter(|p| p.is_valid_for(self.bake_revision) && p.matches(constraints))
+    }
+
+    /// 附加烘焙数据；由 zypui 在模板展开时按页表结果调用。
+    pub fn set_baked(
+        &mut self,
+        revision: u64,
+        profile: Option<crate::layout::plan::BakedStyleProfile>,
+        plan: Option<crate::layout::plan::LayoutPlan>,
+    ) {
+        self.bake_revision = revision;
+        self.baked_profile = profile.filter(|p| p.is_valid_for(revision));
+        self.layout_plan = plan.filter(|p| p.is_valid_for(revision));
+    }
+
+    /// 当前烘焙修订号（用于热重载后的失效判定）。
+    pub fn bake_revision(&self) -> u64 {
+        self.bake_revision
+    }
+
+    /// 清掉烘焙数据（模板 / 样式表换版时由上层调用）。
+    pub fn clear_baked(&mut self) {
+        self.baked_profile = None;
+        self.layout_plan = None;
+        self.bake_revision = self.bake_revision.wrapping_add(1);
+    }
+
     /// 命中缓存则返回尺寸（**只按约束做键**）。
     ///
     /// 视口曾经也是键的一部分，但它不参与任何布局计算：堆叠/弹性容器给子项的
@@ -571,6 +904,9 @@ impl Node {
         constraints: Constraints,
         _viewport: crate::core::Size,
     ) -> Option<crate::core::Size> {
+        if let Some(plan) = self.baked_layout_plan(constraints) {
+            return Some(plan.measure.size);
+        }
         self.measure_cache
             .as_ref()
             .and_then(|(c, r)| (*c == constraints).then_some(r.size))
@@ -592,7 +928,7 @@ impl Node {
     }
 }
 
-/// 自底向上重算整棵树的 [`Node::dirty_layout_descendants`]。
+/// 自底向上重算整棵树的 `Node::dirty_layout_descendants`。
 ///
 /// 一帧里布局脏标记的来源不止一处：diff 自己沿父链归并，`Styler::apply` 却
 /// 是逐节点直接 `set_styled_prop`（没有父上下文可就地更新祖先）。所以这里在

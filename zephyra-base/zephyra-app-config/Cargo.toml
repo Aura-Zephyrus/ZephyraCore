@@ -10,3 +10,7 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# CONFIG-CONVERSION glue (base → core): this crate resolves `ParallelConfig`
+# into `zephyra_core::parallel::ParallelOptions`. The dependency points **from
+# config to core** only — `zephyra-core` never learns about `ZephyraUI.json`.
+zephyra-core = { path = "../../zephyra-core" }

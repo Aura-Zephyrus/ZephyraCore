@@ -8,6 +8,9 @@ description = "效果器层：顶点展开、字形图集、CPU 参考光栅器�
 
 [dependencies]
 zephyra-core = { path = "../zephyra-core" }
+# WP1-CONFIG hookup: `cpu_only::CpuHost` reads the same `parallel` section as
+# the window hosts and converts it (base → core) before calling `set_parallel`.
+zephyra-app-config = { path = "../zephyra-base/zephyra-app-config" }
 zephyra-vector = { git = "https://github.com/Aura-Zephyrus/zephyra-vector.git", branch = "main" }
 
 [lints.rust]

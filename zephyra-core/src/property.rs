@@ -27,6 +27,9 @@
 //! 把它变成按 key 再分派到按类型的一张表 —— 多一层间接，且每种类型一份。
 //! 「按名称而非按类型查属性」也是样式系统的实际需求。
 
+/// Shared little-endian `PropertyValue` codec (WP-F). std-only; no new deps.
+pub mod codec;
+
 use std::any::Any;
 use std::sync::Arc;
 
@@ -586,9 +589,8 @@ impl PropertyChange {
 /// `const fn`（标志位得在构造时求值）。B1 移除了这个取舍——标志位现在是构造器的
 /// 一部分，仍然 `const`。
 ///
-/// ⚠️ B1 之前这里还有一条 `name.starts_with("Layout.")` 的捷径，配套的要求是
-/// 「影响布局的键都得带这个前缀」。现在前缀已经没用了（判定在构造器里），
-/// `Layout.Spacing` 也已改名成 `Spacing`。留着前缀只会让人以为它还在管事。
+/// B1 起判定在构造器里，`Layout.` 前缀已失效（`Layout.Spacing` 现为 `Spacing`）；
+/// 不要按名字前缀推断布局影响。
 pub fn name_affects_layout(name: &str) -> bool {
     matches!(
         name,

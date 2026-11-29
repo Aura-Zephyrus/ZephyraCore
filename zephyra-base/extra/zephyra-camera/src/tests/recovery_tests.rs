@@ -81,6 +81,64 @@ fn d3d_loss_falls_back_after_bounded_gpu_restarts() {
 }
 
 #[test]
+fn permanent_fallback_respects_max_restarts_and_gives_up() {
+    let policy = RecoveryPolicy {
+        max_restarts: 2,
+        gpu_restarts_before_fallback: 0,
+        restart_backoff: Duration::ZERO,
+        ..RecoveryPolicy::default()
+    };
+    let mut controller = RecoveryController::new(policy);
+    assert_eq!(
+        controller.on_failure(FailureKind::D3dDeviceRemoved),
+        RecoveryAction::FallbackToCpu
+    );
+    assert!(controller.permanent_fallback());
+    // 永久降级后的每次 D3D 丢失仍受 max_restarts 约束，不能无限重启。
+    assert_eq!(
+        controller.on_failure(FailureKind::D3dDeviceRemoved),
+        RecoveryAction::RestartStream
+    );
+    assert_eq!(
+        controller.on_failure(FailureKind::D3dDeviceRemoved),
+        RecoveryAction::RestartStream
+    );
+    assert_eq!(
+        controller.on_failure(FailureKind::D3dDeviceRemoved),
+        RecoveryAction::GiveUp
+    );
+}
+
+#[test]
+fn every_restart_branch_stamps_the_cooldown() {
+    let policy = RecoveryPolicy {
+        restart_backoff: Duration::from_secs(60),
+        ..RecoveryPolicy::default()
+    };
+    let mut busy = RecoveryController::new(policy);
+    assert_eq!(
+        busy.on_failure(FailureKind::CameraBusy),
+        RecoveryAction::RestartStream
+    );
+    assert_eq!(
+        busy.on_failure(FailureKind::CameraBusy),
+        RecoveryAction::None,
+        "CameraBusy must stamp last_attempt or cooldown is ineffective"
+    );
+
+    let mut transient = RecoveryController::new(policy);
+    assert!(matches!(
+        transient.on_failure(FailureKind::Transient),
+        RecoveryAction::RetryTransient { .. }
+    ));
+    assert_eq!(
+        transient.on_failure(FailureKind::Transient),
+        RecoveryAction::None,
+        "Transient retries must also respect the cooldown"
+    );
+}
+
+#[test]
 fn first_frame_confirmation_gates_started_state() {
     let mut controller = RecoveryController::default();
     assert!(!controller.is_started());

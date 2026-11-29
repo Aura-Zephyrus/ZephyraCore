@@ -932,6 +932,10 @@ pub struct ProducerLease {
 pub struct ConsumerLease {
     inner: Arc<Mutex<PoolInner>>,
     id: u64,
+    /// 本租约代表的消费者数量。`hold_for_consumers` 返回**单个**租约，
+    /// 因此这一个租约必须一次性释放它登记的全部 N 个持有计数；否则
+    /// `ConsumerHeld(N)` 只会减 1，槽位永久泄漏。
+    clients: u32,
     on_release: Option<Box<dyn Fn(u64) + Send + Sync>>,
 }
 
@@ -1013,6 +1017,10 @@ impl FrameBufferPool {
     }
 
     /// 把生产者持有的槽转交给 N 个消费者（Chromium `HoldForConsumers`）。
+    ///
+    /// 返回**一个** [`ConsumerLease`]，它代表全部 `clients` 个消费者：槽被登记为
+    /// `ConsumerHeld(clients.max(1))`，该租约 drop 时一次性释放全部计数。
+    /// `clients > 1` 不会泄漏槽位，也不会要求调用方管理 N 个租约。
     pub fn hold_for_consumers(
         &self,
         lease: ProducerLease,
@@ -1020,6 +1028,7 @@ impl FrameBufferPool {
         on_release: Option<Box<dyn Fn(u64) + Send + Sync>>,
     ) -> Option<ConsumerLease> {
         let id = lease.id;
+        let clients = clients.max(1);
         {
             let mut inner = self.inner.lock().ok()?;
             let epoch = inner.epoch;
@@ -1027,7 +1036,7 @@ impl FrameBufferPool {
             if slot.state != BufferOwnership::ProducerHeld || slot.epoch != epoch {
                 return None;
             }
-            slot.state = BufferOwnership::ConsumerHeld(clients.max(1));
+            slot.state = BufferOwnership::ConsumerHeld(clients);
         }
         // ProducerLease 的 Drop 会尝试归还，但此时状态已是 ConsumerHeld，
         // Drop 逻辑只在 Free/ProducerHeld 时修改，故不会冲突。
@@ -1035,6 +1044,7 @@ impl FrameBufferPool {
         Some(ConsumerLease {
             inner: Arc::clone(&self.inner),
             id,
+            clients,
             on_release,
         })
     }
@@ -1107,7 +1117,9 @@ impl Drop for ConsumerLease {
         if let Ok(mut inner) = self.inner.lock() {
             if let Some(slot) = inner.slots.iter_mut().find(|slot| slot.id == self.id) {
                 if let BufferOwnership::ConsumerHeld(count) = slot.state {
-                    match count.checked_sub(1) {
+                    // 单个租约代表 `clients` 个消费者，必须扣掉同样的数量。
+                    // 只减 1 会让 clients > 1 的槽永远停在 ConsumerHeld。
+                    match count.checked_sub(self.clients) {
                         Some(0) => {
                             slot.state = BufferOwnership::Free;
                             should_report = true;
@@ -1141,7 +1153,11 @@ pub struct AdaptiveSelector {
     policy: AdaptivePolicy,
     /// 启用时缓存的能力表，避免每次喂负载都重新打开设备查询。
     formats: Vec<FormatInfo>,
+    /// 最后一个**成功应用**的格式；只有在 `set_current` 被调用时才前进。
     current: Option<FormatInfo>,
+    /// 已建议但尚未确认应用/拒绝的格式。确认前不再重复建议，避免切换失败时
+    /// 每帧重试；由 `set_current`（成功）或 `reject`（失败）清除。
+    pending: Option<FormatInfo>,
     smoothed_load: f32,
     frames: u64,
     last_change_frame: u64,
@@ -1158,6 +1174,7 @@ impl AdaptiveSelector {
             policy,
             formats: Vec::new(),
             current: None,
+            pending: None,
             smoothed_load: 1.0,
             frames: 0,
             last_change_frame: 0,
@@ -1191,17 +1208,36 @@ impl AdaptiveSelector {
         &self.formats
     }
 
-    /// 显式设置当前格式（外部切换后同步，避免下一次推荐重复切回）。
+    /// 确认格式已成功应用。只有这里才会推进 [`Self::current`]，
+    /// 同时清除挂起的建议，避免把"建议了"误当成"切换成功"。
     pub fn set_current(&mut self, format: FormatInfo) {
         let resolution_changed = self
             .current
             .is_some_and(|current| current.resolution != format.resolution);
         self.current = Some(format);
+        self.pending = None;
         self.last_change_frame = self.frames;
+        self.low_load_since = None;
         if resolution_changed {
             // 分辨率变了 → 进入探索期，期间缩短冷却以快速收敛到新档位。
             self.exploration_until = self.frames + self.policy.exploration_frames;
         }
+    }
+
+    /// 调用方应用失败时回调：`current` 保持不变（仍是可用的旧格式），
+    /// 清除挂起建议并重启冷却，之后可再次尝试同一档位。
+    pub fn reject(&mut self, format: FormatInfo) {
+        if self.pending == Some(format) {
+            self.pending = None;
+        }
+        self.last_change_frame = self.frames;
+        self.low_load_since = None;
+    }
+
+    /// 是否存在已建议、尚未确认的格式（用于诊断）。
+    #[must_use]
+    pub const fn pending(&self) -> Option<FormatInfo> {
+        self.pending
     }
 
     pub fn reset(&mut self) {
@@ -1210,6 +1246,7 @@ impl AdaptiveSelector {
         self.last_change_frame = 0;
         self.exploration_until = 0;
         self.low_load_since = None;
+        self.pending = None;
     }
 
     /// 是否处于分辨率变化后的探索期。
@@ -1218,7 +1255,11 @@ impl AdaptiveSelector {
         self.frames < self.exploration_until
     }
 
-    /// 喂入本帧负载；返回 `Some(新格式)` 表示建议切换（调用方应执行并回调 [`Self::set_current`]）。
+    /// 喂入本帧负载；返回 `Some(新格式)` 表示**建议**切换。
+    ///
+    /// 本方法不会推进 [`Self::current`]：调用方必须真的执行切换，再按结果调用
+    /// [`Self::set_current`]（成功）或 [`Self::reject`]（失败）。这样切换失败后
+    /// 选择器仍停留在旧格式，冷却期满可以重试，而不是误以为已经切到新档位。
     pub fn update(&mut self, utilization: f32) -> Option<FormatInfo> {
         let formats = &self.formats;
         self.frames += 1;
@@ -1245,6 +1286,10 @@ impl AdaptiveSelector {
         if self.current == Some(recommended) {
             return None;
         }
+        // 上一次建议尚未被确认（set_current/reject）时不重复下发，避免失败风暴。
+        if self.pending.is_some() {
+            return None;
+        }
         // 升档（更高像素数）必须通过证明期；降档不受此限制。
         let is_upgrade = self
             .current
@@ -1257,9 +1302,8 @@ impl AdaptiveSelector {
                 return None;
             }
         }
-        self.current = Some(recommended);
-        self.last_change_frame = self.frames;
-        self.low_load_since = None;
+        // 只记挂起建议，不修改 current：真正切换成功由调用方回调 set_current。
+        self.pending = Some(recommended);
         Some(recommended)
     }
 }

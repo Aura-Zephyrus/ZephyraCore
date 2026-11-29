@@ -34,6 +34,8 @@ pub mod expr;
 pub mod instantiate;
 pub mod intern;
 pub mod ir;
+pub mod node_cache;
+pub mod page_table;
 pub mod runtime;
 pub mod val;
 

@@ -72,8 +72,7 @@ pub enum TextureRegistration {
 
 /// 平台/后端内部实现（由 HostWindow 注入）。
 ///
-/// 2026-11-21 起只有**一个**资源动作：`submit_frame`。旧的 `register_texture` +
-/// `update_texture` 两条路径合并 —— 同 key 再提交即原地替换，不再有独立的
+/// 只有一个资源动作 `submit_frame`：同 key 再提交即原地替换，不再有独立的
 /// 「单像素更新」后端入口（那是两表不通与死代码的根源）。
 pub trait ExtContextImpl {
     /// 提交一帧到 `key`。同 key 再提交即原地替换（S7）。

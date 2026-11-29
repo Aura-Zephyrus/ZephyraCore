@@ -1431,6 +1431,35 @@ impl Renderer {
         }
     }
 
+    /// 顶点是不是需要读 `g_dst` 的 Skia 字形：`kind == GLYPH` 且模式码 >= 6.5
+    /// （SKIA_A8=6 / SKIA_LCD16=7 都走 Skia 着色器分支）。
+    #[inline]
+    fn is_skia_glyph(v: &Vertex) -> bool {
+        (v.kind - quad::kind::GLYPH).abs() < 0.01 && v.shape >= quad::SKIA_A8_MODE - 0.5
+    }
+
+    /// 把一条 run 的顶点切成「Skia 字形 / 非字形」连续段 `(起点, 终点, 是否字形)`。
+    /// 背景 Quad 与 Text 被展开层合并成一条 run、一次 draw，必须在 draw 内部切开：
+    /// 先画非字形段（背景），再在每个字形段前取目标副本，再画字形段。
+    fn skia_glyph_segments(vertices: &[Vertex]) -> Vec<(usize, usize, bool)> {
+        if vertices.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut cur = Self::is_skia_glyph(&vertices[0]);
+        for (i, v) in vertices.iter().enumerate().skip(1) {
+            let flag = Self::is_skia_glyph(v);
+            if flag != cur {
+                out.push((start, i, cur));
+                start = i;
+                cur = flag;
+            }
+        }
+        out.push((start, vertices.len(), cur));
+        out
+    }
+
     /// 把 `range` 这段普通图元展开、上传、回放。
     ///
     /// # 为什么是一"段"而不是整帧
@@ -1439,6 +1468,13 @@ impl Renderer {
     /// 缓冲也被离屏 pass 的四边形覆写过。每段都重设一次状态，是唯一不依赖
     /// 「上一段留下了什么」的写法 —— 而依赖残留状态正是这类代码最常见的
     /// 顺序依赖 bug 来源（症状：第二条带滤镜的画对了，第一条没有）。
+    ///
+    /// # dst 拷贝时机（本次修复）
+    ///
+    /// 含模式 7 字形的段里，背景通常是第一条命令。旧代码在整段 draw 之前取副本，
+    /// `g_dst` 于是是清屏色 / 上一帧墨迹。现在把这次拷贝推迟到回放循环里第一条
+    /// run 的 draw 之后：几何、draw 次数、混合与裁剪一字不变，只有拷贝在命令流里
+    /// 的位置后移。每段至多一次副本，不逐字形读回；默认非 Skia 路径逐字节不变。
     fn draw_range(
         &mut self,
         env: &SegmentEnv<'_, '_>,
@@ -1570,6 +1606,9 @@ impl Renderer {
         // 固定混合段的 `ps_variant` 是 `None`，平时不绑 t1 —— 这里为本段里**含 LCD
         // 字形**的情况单独取一份目标副本，绑到 t1。副本必须在任何字形画上去**之前**
         // 取，否则采到的是字形自己（彩边）；没有 LCD 时零开销。
+        //
+        // 段首兜底副本：旧式 LcdMsdf（模式 3/4）继续用它；Skia 字形段会在下面的
+        // draw 循环里按段现取并覆盖 t1 —— 背景与字形常常合并在同一条 run 里。
         let lcd_dst = if zephyra_fx::range_has_lcd_text(list, range) {
             self.refresh_dst_copy(device, context, env.rtv, env.size)
         } else {
@@ -1609,7 +1648,8 @@ impl Renderer {
                     self.blends[mode]
                         .clone()
                         .unwrap_or_else(|| self.blend.clone()),
-                    // 固定混合段平时不读 g_dst；本段有 LCD 字形时绑目标副本。
+                    // 固定混合段平时不读 g_dst；本段有 LCD 字形时绑目标副本，
+                    // Skia 字形段在下面按段现取并覆盖 t1。
                     lcd_dst.clone(),
                     0u32,
                 ),
@@ -1670,20 +1710,51 @@ impl Renderer {
             // **索引**下标。四边形 4 顶点 ↔ 6 索引，所以要 `× 6 / ÷ 4`；多边形则是
             // 1:1，且它的索引区在 `path_index_start` 之后。混用这两个单位时
             // `StartIndexLocation` 仍是个合法值 —— 只是不报错地画错位置。
-            let (index_start, index_count) = if run.first_vertex >= path_first {
-                (
-                    path_index_start + (run.first_vertex - path_first),
-                    run.vertex_count,
-                )
+            let index_range = |vs: usize, ve: usize| -> (u32, u32) {
+                if vs >= path_first as usize {
+                    (
+                        path_index_start + (vs - path_first as usize) as u32,
+                        (ve - vs) as u32,
+                    )
+                } else {
+                    (((vs / 4) * 6) as u32, (((ve - vs) / 4) * 6) as u32)
+                }
+            };
+            // 背景与 Skia 字形常被合并进同一条 run、同一次 draw。按顶点切开：
+            // 非字形段先画（背景），每个字形段前现取目标副本并绑到 t1，再画字形段。
+            let s = run.first_vertex as usize;
+            let e = run.end() as usize;
+            let segs = if e <= all.len() {
+                Self::skia_glyph_segments(&all[s..e])
+                    .into_iter()
+                    .map(|(a, b, f)| (s + a, s + b, f))
+                    .collect()
             } else {
-                ((run.first_vertex / 4) * 6, (run.vertex_count / 4) * 6)
+                vec![(s, e, false)]
             };
             unsafe {
                 context.OMSetBlendState(&blend, None, 0xFFFF_FFFF);
                 context.PSSetShaderResources(0, Some(&[Some(srv)]));
-                // `DrawIndexed` 而**不是** `DrawIndexedInstanced`：索引里已经逐四边形
-                // 加好了顶点基址（见 `quad::expand_indices`）。
-                context.DrawIndexed(index_count, index_start, 0);
+                for (vs, ve, is_glyph) in segs {
+                    if is_glyph {
+                        // 前置背景段已经录进立即上下文；此刻取副本，`g_dst` 才是
+                        // 画好的页面底色。D3D11 这里先做全帧拷贝（正确性优先）。
+                        if let Some(srv_dst) =
+                            self.refresh_dst_copy(device, context, env.rtv, env.size)
+                        {
+                            let t1: Option<ID3D11ShaderResourceView> = Some(srv_dst);
+                            context.PSSetShaderResources(1, Some(&[t1]));
+                        }
+                    } else {
+                        // 恢复本 run 原有的 t1 绑定，杜绝上一段字形副本残留。
+                        let t1: Option<ID3D11ShaderResourceView> = dst_srv.clone();
+                        context.PSSetShaderResources(1, Some(&[t1]));
+                    }
+                    let (index_start, index_count) = index_range(vs, ve);
+                    // `DrawIndexed` 而**不是** `DrawIndexedInstanced`：索引里已经逐
+                    // 四边形加好了顶点基址（见 `quad::expand_indices`）。
+                    context.DrawIndexed(index_count, index_start, 0);
+                }
             }
         }
         report

@@ -27,7 +27,42 @@
 //! IR 树本身由应用持有，不参与每帧重建。
 
 use crate::expr::Expr;
-use zephyra_core::id::NodeTag;
+use zephyra_core::id::{DomId, NodeTag};
+
+/// FNV-1a64 —— 与 `DomId` 内部的混合同源，用于把页名折成稳定页号。
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// 页面身份：同名页跨进程稳定，不同页绝不碰撞。
+pub fn page_dom_id(name: &str) -> DomId {
+    DomId::root(fnv1a64(name.as_bytes()))
+}
+
+/// 结构路径的下一层。`parent_path` 为页号或上一层的 `mix_site` 结果，
+/// `index` 是兄弟序号，`kind` 是节点类型标签（`El` / `If` / `For` / `Use`）。
+pub fn structural_path(parent_path: u64, index: usize, kind: u64) -> u64 {
+    crate::runtime::mix_site(parent_path, index as u64, kind)
+}
+
+/// 由结构路径、变体、实例 key、元素 key 组装 `DomId`。
+///
+/// `variant` 由 `For` 的 `track_key` + 索引折成，`inst_key` 由组件 `key` 折成；
+/// 五元组一起进 [`DomId::new`]，保证「同名的第 N 项」与「两个同名组件」都不碰撞。
+pub fn node_dom_id(page: &str, path: u64, variant: u64, inst_key: u64, elem_key: u64) -> DomId {
+    DomId::new(fnv1a64(page.as_bytes()), path, variant, inst_key, elem_key)
+}
+
+/// 节点类型标签（给 `structural_path` 的 `kind` 参数）。
+pub const KIND_EL: u64 = 1;
+pub const KIND_IF: u64 = 2;
+pub const KIND_FOR: u64 = 3;
+pub const KIND_USE: u64 = 4;
 
 /// 一份 `.zypui` 工件：组件模板库 + 全部页面。
 #[derive(Debug, Clone)]
@@ -96,8 +131,8 @@ pub enum ClassTok {
     Lit(&'static str),
     /// 条件词：cond 为真时追加 `tok`（对应 Rust 侧 `if hovered { push("hovered") }`）。
     If { cond: Expr, tok: &'static str },
-    /// 动态词：表达式的**求值结果整体是一个词**（结果含空格是 .zypui 源的错，
-    /// 编译期查不到、运行期按单词收下 —— 门禁该盯的那类缝）。
+    /// 动态词：表达式的求值结果按空白切成一或多个词（结果含空格是 .zypui 源的
+    /// 错，编译期查不到；实例化期按单词收下，空串不发）。
     Dyn(Expr),
 }
 
@@ -149,8 +184,7 @@ pub struct UseNode {
 ///
 /// **不在表内的名字 zypuic 直接报错** —— 静默忽略的属性比没有更糟
 /// （和 zstylec 的 props_map 同一条规矩）。外观值（颜色/尺寸/间距）刻意
-/// 不在表内：外观全在 `.zstyle`，`.zypui` 类 HTML 只管结构 —— 这是
-/// 2026-10-25 与用户定稿的分工。
+/// 不在表内：外观全在 `.zstyle`，`.zypui` 类 HTML 只管结构。
 ///
 /// | 名字 | 去向 | 值 |
 /// |---|---|---|

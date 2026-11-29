@@ -6,9 +6,8 @@
 //!
 //! 每条断言都对应一个"曾经会静默出错"的具体故障。
 //!
-//! ⚠ 原本这些断言与路由断言混在 `src/input_tests.rs` 里。拆开是为了**按模块
-//! 定位**：改命中只跑 `cargo test -p zephyra-core hit`，改路由只跑
-//! `cargo test -p zephyra-core input::router`。
+//! 拆开是为了按模块定位：改命中只跑 `cargo test -p zephyra-core hit`，
+//! 改路由只跑 `cargo test -p zephyra-core input::router`。
 
 use super::intersect;
 use crate::core::{Point, Rect};

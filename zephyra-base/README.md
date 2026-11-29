@@ -39,9 +39,9 @@ DXGI 提交这些必须与系统打交道，所以留在本层。
 核心与这一层之间只有一个契约：`zephyra::paint::DisplayList`。它是一份排序后的
 绘制命令列表 —— 纯数据、可比较、可序列化。base 负责回放它。
 
-这意味着核心从不 import 任何宿主类型。`cargo tree -p zephyra-core --depth 1` 的输出
-应当恰好两行：`zephyra-core` 与 `zephyra-vector`（后端无关的绘制库，只依赖
-`ab_glyph` / `bytemuck`）。一旦出现其它依赖，说明这条被破坏了。
+这意味着核心从不 import 任何宿主类型。`cargo tree -p zephyra-core --depth 1` 恰好出现三行：
+`zephyra-core` / `zephyra-vector` / `rayon`；`zephyra-vector` 仍只依赖 `ab_glyph` / `bytemuck`。
+`rayon` 是安全依赖，`forbid(unsafe_code)` 不变，我们的源码仍零 unsafe。一旦出现其它依赖，说明这条被破坏了。
 
 **2. 不得决定"画什么"。**
 
@@ -254,25 +254,32 @@ core：LruEviction（默认）    ← 丢最久未用的，重排按高度降序
   主机侧的纹理与缓冲都没有预算概念，量一多只能靠各自的容量上限兜着。
   （⚠ 字形图集**不在**此列：它满时会按策略淘汰并重排，见下。）
 - **输入设备枚举**：`input` 模块产出的是手势词汇表，真正的设备枚举在宿主。
-- ~~**非 Windows 呈现路径**~~ —— **已做**（2026-10）：`zephyra-winit-vk`
-  （winit + wgpu，Vulkan 优先、GL 亦可）。它是**独立 crate**，与两个 Windows 后端
-  互不依赖，理由逐条相同。`zephyra-winit` / `zephyra-winit-d3d12` /
-  `zephyra-dcomp` / `zephyra-platform-win` 仍是 `#![cfg(windows)]`（在别的平台上
-  是空 crate，而不是 `compile_error!`）。
+- **非 Windows 呈现路径** —— **当前树中不存在 / 未做**。与「非 Windows / wgpu / Vulkan」
+  相关的 workspace 成员只有两个：`zephyra-base/zephyra-ext-wgpu`（wgpu 互操作小工具，
+  把 `wgpu::Adapter` 映射为契约层的 `AdapterIdentity` / `SourceBackend`，**不是呈现路径**）
+  与 `zephyra-base/zephyra-vulkan`（**裸 Vulkan / ash** 实现，不是 winit + wgpu）。
+  旧文档此处记为「已做（2026-10）：`zephyra-winit-vk`（winit + wgpu）」，但当前
+  `ZephyraCore/Cargo.toml` 成员表与目录树均无该 crate，该说法不成立，已删除。
+  `zephyra-winit` / `zephyra-winit-d3d12` / `zephyra-dcomp` / `zephyra-platform-win`
+  仍是 `#![cfg(windows)]`（在别的平台上是空 crate，而不是 `compile_error!`）。
 
-  ⚠ 剩下的缺口是 **14 档 PS 变体混合模式**（`Overlay`..`Luminosity`）。WGSL 里的
-  入口已经写好，但**没接线**：wgpu 下「正在渲染的附件」不能被采样（MSAA 更是根本
-  不支持采样），接通需要「resolve 到中间纹理 → 拷贝 → 第二个通道」。现状是照常画、
-  退回 `SrcOver`，并计入 `RenderReport::unimplemented_blends`。
-- **无 DComp 等价物**：Linux 的合成由合成器 / wgpu surface 负责，本层不再单独
-  提供一条呈现路径（Windows 那边的 `zephyra-dcomp` 是为了让 flip model 与
-  DirectComposition 两条路并存而拆出来的）。
+  ⚠ **历史 / 报告-only，本树不可复现**：剩下的缺口是 **14 档 PS 变体混合模式**
+  （`Overlay`..`Luminosity`）。WGSL 里的入口已写好，但**没接线**：wgpu 下「正在渲染的
+  附件」不能被采样（MSAA 更是根本不支持采样），接通需要「resolve 到中间纹理 → 拷贝 →
+  第二个通道」。旧文档称现状是照常画、退回 `SrcOver`，并计入
+  `RenderReport::unimplemented_blends`；本树无 winit + wgpu 呈现路径，无法复现。
+- **无 DComp 等价物（历史语境；本树无 winit + wgpu 呈现路径）**：Linux 的合成由合成器 /
+  wgpu surface 负责，本层不再单独提供一条呈现路径（Windows 那边的 `zephyra-dcomp`
+  是为了让 flip model 与 DirectComposition 两条路并存而拆出来的）。
 - **效果（blur / 投影 / 混合）的 GPU 执行**：三个后端都实现了
   「内容 → 模糊（乒乓）→ 合成」与 PSO 混合变体。`RenderReport` 保留
   `unimplemented_filters` / `unimplemented_blends` 两个计数器，它们的用途是
   **区分"没人用效果"与"效果被静默忽略"** —— 命令**照常画**，不 skip，所以症状
-  是"设了没反应"而不是"图元消失"。`zephyra-winit-vk` 上 `unimplemented_filters`
-  实测为 0（demo 的 3 条带滤镜命令全部走离屏），`unimplemented_blends` 为 2
-  （demo 里那两档 PS 变体模式，见上面「14 档」那条）。
+  是"设了没反应"而不是"图元消失"。
+  ⚠ **历史 / 报告-only，本树不可复现**：旧文档称 `zephyra-winit-vk` 上
+  `unimplemented_filters` 实测为 0（demo 的 3 条带滤镜命令全部走离屏）、
+  `unimplemented_blends` 为 2（demo 里那两档 PS 变体模式，见上面「14 档」那条）。
+  本树不存在 `zephyra-winit-vk` crate / 目录，也没有 winit + wgpu 呈现路径，
+  这两个数值无法在此复现，仅为历史报告值，不得当作本树实测结论。
   命令**照常画**（不 skip），所以症状是"设了 blur 没反应"，而不是"元素消失"。
   `demo --dump-cpu` 会打印这两个计数与 RT 规划。

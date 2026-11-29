@@ -161,10 +161,47 @@ pub fn touch_px(epx: f32, scale: f32) -> f32 {
 /// 否则返回 1 列，而那一列会比可用宽还宽 —— 内容被裁。调用方给的最小卡宽
 /// 应当小于最窄的可用宽度；`Small` 档下应当先降级到单列布局而不是硬挤。
 pub fn columns_for(available: f32, min_card: f32, gap: f32) -> usize {
-    if !(min_card.is_finite() && min_card > 0.0 && available.is_finite() && available > 0.0) {
+    if !(min_card.is_finite()
+        && min_card > 0.0
+        && available.is_finite()
+        && available > 0.0
+        && gap.is_finite())
+    {
         return 1;
     }
     let stride = min_card + gap;
-    let n = ((available + gap) / stride).floor() as isize;
-    n.max(1) as usize
+    // `gap == -min_card` ⇒ stride == 0；`available + gap` 也可能是 +∞
+    // （两个大有限 f32 相加溢出）。两者都会让 `as isize` 饱和到 isize::MAX，
+    // 于是调用方拿到一列数去分配 —— 退化输入应按现有约定回落为 1 列。
+    if !(stride.is_finite() && stride > 0.0) {
+        return 1;
+    }
+    let n = ((available + gap) / stride).floor();
+    if !n.is_finite() || n < 1.0 || n >= usize::MAX as f32 {
+        return 1;
+    }
+    n as usize
+}
+
+#[cfg(test)]
+mod columns_for_regression_tests {
+    use super::columns_for;
+
+    #[test]
+    fn zero_stride_from_negative_gap_does_not_saturate_to_isize_max() {
+        assert_eq!(columns_for(1000.0, 200.0, -200.0), 1);
+    }
+
+    #[test]
+    fn non_finite_gap_falls_back_to_one_column() {
+        assert_eq!(columns_for(1000.0, 200.0, f32::NAN), 1);
+        assert_eq!(columns_for(1000.0, 200.0, f32::INFINITY), 1);
+    }
+
+    #[test]
+    fn finite_inputs_keep_existing_results() {
+        assert_eq!(columns_for(1000.0, 200.0, 10.0), 4);
+        assert_eq!(columns_for(50.0, 200.0, 0.0), 1);
+        assert_eq!(columns_for(3.0e38, 1.0, 3.0e38), 1);
+    }
 }

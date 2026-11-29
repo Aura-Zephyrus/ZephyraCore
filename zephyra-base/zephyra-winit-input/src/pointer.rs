@@ -120,6 +120,16 @@ impl PointerTranslator {
     /// ⚠ `Cancelled` **不是** `Ended`：系统接管手势时应用收到取消，核心清按下态、
     /// **不提交点击**（否则用户还在按着就误触发一次点击）。
     ///
+    /// winit 0.30 没有捕获丢失相位，所以上表**不含** `CaptureLost`；那一路走
+    /// [`Self::capture_lost`]（桥 `capturelost <id>` / 未来的原生钩子）。
+    ///
+    /// # 保真度边界
+    ///
+    /// `contact_width` / `contact_height` 恒为 [`UNKNOWN_CONTACT_SIZE`]（0.0）：
+    /// winit 0.30 的 `Touch` 不暴露接触几何，宿主层**无法**提高这项保真度；
+    /// 掌面拒绝只能用多点 id 回退启发式。压力来自 `Touch::force`（旧 WM_TOUCH
+    /// 路径为 None → 默认 0.5），同样无法在这里补出 OS 未报告的真实值。
+    ///
     /// # 坐标单位
     ///
     /// `x` / `y` 是**物理像素**（与 core 里其它坐标同一套）。
@@ -153,6 +163,36 @@ impl PointerTranslator {
             pressure: pressure.clamp(0.0, 1.0),
             contact_width,
             contact_height,
+        }
+    }
+
+    /// 指针**捕获丢失**（A06）→ core `PointerPhase::CaptureLost`。
+    ///
+    /// # 为什么单独一个入口
+    ///
+    /// winit 0.30 的 `TouchPhase` 只有 Started / Moved / Ended / Cancelled，
+    /// **没有**捕获丢失相位，所以 [`Self::touch_with_details`] 无法翻译它。
+    /// 桥命令 `capturelost <id>`（G4）与未来的原生 `WM_POINTERCAPTURECHANGED`
+    /// 钩子（G3）直接调本方法，走 core 的专用通道：
+    ///
+    /// - 与 `Cancelled`（A19）一样回滚按下态、**不**合成 `Click`；
+    /// - 但 `capture_lost_count` 与 `RoutedEvent::CaptureLost` 独立计数 / 派发，
+    ///   不冒充一次「系统抢走手势」。
+    ///
+    /// 坐标取调用方给的最后一处指针位置（捕获丢失事件本身不带坐标）；压力与
+    /// 接触几何填 winit 能给的默认值，不伪造 OS 没有提供的测量值。
+    #[inline]
+    pub fn capture_lost(&self, id: u64, x: f32, y: f32) -> PointerEvent {
+        PointerEvent {
+            id,
+            x,
+            y,
+            phase: PointerPhase::CaptureLost,
+            source: PointerSource::Touch,
+            time_ms: self.now_ms(),
+            pressure: DEFAULT_POINTER_PRESSURE,
+            contact_width: UNKNOWN_CONTACT_SIZE,
+            contact_height: UNKNOWN_CONTACT_SIZE,
         }
     }
 

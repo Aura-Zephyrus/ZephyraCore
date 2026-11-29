@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::input::pointer::{PointerSource, DEFAULT_POINTER_PRESSURE, UNKNOWN_CONTACT_SIZE};
-use crate::test_support::{route, tree, two_buttons};
+use crate::test_support::{hitbox, route, tree, two_buttons};
 
 /// 造一个触控指针事件。
 fn touch(id: u64, x: f32, y: f32, phase: PointerPhase, t: u64) -> PointerEvent {
@@ -386,4 +386,307 @@ fn two_pressed_controls_are_both_reported() {
         vec!["b"],
         "抬起 a 之后应当只剩 b，实得 {pressed:?}"
     );
+}
+
+/// A06：捕获丢失按取消语义回滚按下态，但产出**独立**事件，且绝不点击。
+///
+/// MCP 的 `touch cancel` 是 A19（Cancel），不是本路径 —— 本测试只证明核心
+/// 收到 `CaptureLost` 时的行为。
+#[test]
+fn capture_lost_never_clicks() {
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    route(
+        &mut router,
+        &node,
+        touch(0, 10.0, 10.0, PointerPhase::Down, 0),
+    );
+    let evs = route(
+        &mut router,
+        &node,
+        touch(0, 10.0, 10.0, PointerPhase::CaptureLost, 16),
+    );
+
+    assert!(
+        !evs.iter().any(|e| matches!(e, RoutedEvent::Click(_))),
+        "捕获丢失不该产出点击：{evs:?}"
+    );
+    assert!(
+        !evs.iter().any(|e| matches!(e, RoutedEvent::Static(..))),
+        "捕获丢失不该产出轻点：{evs:?}"
+    );
+    assert!(
+        !evs.iter().any(|e| matches!(e, RoutedEvent::Release { .. })),
+        "捕获丢失是独立事件，不该伪装成 Release：{evs:?}"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, RoutedEvent::CaptureLost { .. })),
+        "应产出独立的 CaptureLost 事件：{evs:?}"
+    );
+    assert!(router.pressed().is_none());
+    assert_eq!(router.capture_lost_count(), 1);
+    assert_eq!(router.cancelled_count(), 0, "捕获丢失不能计入 cancel");
+}
+
+/// 双指同时轻点 ⇒ RightTap（路由层）。
+#[test]
+fn right_tap_on_two_finger_tap() {
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    route(
+        &mut router,
+        &node,
+        touch(12, 10.0, 10.0, PointerPhase::Down, 0),
+    );
+    route(
+        &mut router,
+        &node,
+        touch(13, 60.0, 10.0, PointerPhase::Down, 16),
+    );
+    route(
+        &mut router,
+        &node,
+        touch(13, 60.0, 10.0, PointerPhase::Up, 80),
+    );
+    let evs = route(
+        &mut router,
+        &node,
+        touch(12, 10.0, 10.0, PointerPhase::Up, 100),
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, RoutedEvent::Static(StaticGesture::RightTap, _))),
+        "双指轻点应产出 RightTap：{evs:?}"
+    );
+    assert_eq!(router.last_gesture(), Some(StaticGesture::RightTap));
+}
+
+/// C07：4 个紧挨着的触点判为掌面 ⇒ 低置信度，Tap / Click 全部抑制。
+#[test]
+fn four_close_contacts_are_rejected_as_palm() {
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    let xs = [10.0, 11.0, 12.0, 13.0];
+    for (i, x) in xs.into_iter().enumerate() {
+        route(
+            &mut router,
+            &node,
+            touch(i as u64, x, 10.0, PointerPhase::Down, i as u64 * 16),
+        );
+    }
+
+    assert!(router.palm_active(), "4 点跨度 3px 必须命中掌面");
+    assert_eq!(router.palm_rejected_count(), 4);
+    for i in 0..4 {
+        let meta = router.pointer_meta(i).expect("sidecar 应在册");
+        assert!(meta.is_low_confidence(), "掌面触点应低置信度：{meta:?}");
+        assert!(meta.is_primary == (i == 0));
+    }
+
+    // 抬起时不许合成点击 / 轻点。
+    for (i, x) in xs.into_iter().enumerate() {
+        let evs = route(
+            &mut router,
+            &node,
+            touch(i as u64, x, 10.0, PointerPhase::Up, 100 + i as u64),
+        );
+        assert!(
+            !evs.iter().any(|e| matches!(e, RoutedEvent::Click(_))),
+            "掌面不该合成点击：{evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| matches!(e, RoutedEvent::Static(..))),
+            "掌面不该合成轻点：{evs:?}"
+        );
+    }
+}
+
+/// `ManipulationEnded` 交接出可复用的 `InertiaState`（速度 px/秒）。
+#[test]
+fn inertia_state_after_manipulation_ended() {
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    route(
+        &mut router,
+        &node,
+        touch(0, 10.0, 10.0, PointerPhase::Down, 0),
+    );
+    route(
+        &mut router,
+        &node,
+        touch(0, 40.0, 10.0, PointerPhase::Move, 16),
+    );
+    let evs = route(
+        &mut router,
+        &node,
+        touch(0, 40.0, 10.0, PointerPhase::Up, 32),
+    );
+
+    assert!(
+        evs.iter().any(|e| matches!(e, RoutedEvent::Inertia(_))),
+        "应同时产出可复用惯性事件：{evs:?}"
+    );
+    let mut inertia = router.last_inertia().expect("抬手后应有惯性状态");
+    assert!(inertia.is_active());
+    assert!(inertia.velocity_x() > 0.0, "右移 ⇒ 速度为正");
+    assert!(inertia.tick(1.0 / 60.0).is_some(), "惯性应能推进内容");
+    // 可观测面给出的是真实交接速度，不是伪造的 (0, 0)。
+    let (vx, _) = router.observability().inertia_velocity().unwrap();
+    assert_eq!(vx, inertia.velocity_x());
+}
+
+/// A26：触控命中按 `responsive::touch_px` 扩到最小目标；鼠标不扩。
+#[test]
+fn touch_hit_uses_min_target_rect() {
+    // 20×20 的小控件：视觉矩形 0..20，触控热区扩到 40×40（-10..30）。
+    //
+    // ⚠ 必须是**子节点**：`layout()` 会把根按 bounds 铺满（layout.rs 的
+    // 「根节点最终仍由 arrange 铺满 bounds」），拿 hitbox 直接当根会得到
+    // 200×200 的视觉矩形 —— 那时鼠标本来就命中，测不出热区扩展的差别。
+    let node = tree(
+        &crate::element::Element::new(crate::id::NodeTag::Box)
+            .with_key("root")
+            .with(
+                &crate::props::DIRECTION,
+                crate::property::PropertyValue::direction(crate::layout::Direction::Horizontal),
+            )
+            .with(
+                &crate::props::SPACING,
+                crate::property::PropertyValue::float(0.0),
+            )
+            .with(
+                &crate::props::PADDING,
+                crate::property::PropertyValue::float(0.0),
+            )
+            .with_children([hitbox("small", 20.0, 20.0)]),
+    );
+    let probe = (25.0, 25.0); // 视觉矩形外、触控热区内
+
+    let mut touch_router = InputRouter::new();
+    let evs = route(
+        &mut touch_router,
+        &node,
+        touch(0, probe.0, probe.1, PointerPhase::Down, 0),
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, RoutedEvent::Press(k) if k.as_name() == Some("small"))),
+        "触控应命中扩大的热区：{evs:?}"
+    );
+
+    let mut mouse_router = InputRouter::new();
+    let evs = route(
+        &mut mouse_router,
+        &node,
+        mouse(0, probe.0, probe.1, PointerPhase::Down, 0),
+    );
+    assert!(
+        !evs.iter().any(|e| matches!(e, RoutedEvent::Press(_))),
+        "鼠标不该被扩大热区命中：{evs:?}"
+    );
+}
+
+/// Cancel（A19）与 CaptureLost（A06）分别计数，互不串台。
+#[test]
+fn cancel_and_capture_lost_are_counted_separately() {
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    route(
+        &mut router,
+        &node,
+        touch(0, 10.0, 10.0, PointerPhase::Down, 0),
+    );
+    route(
+        &mut router,
+        &node,
+        touch(0, 10.0, 10.0, PointerPhase::Cancel, 16),
+    );
+    assert_eq!(router.cancelled_count(), 1);
+    assert_eq!(router.capture_lost_count(), 0);
+
+    route(
+        &mut router,
+        &node,
+        touch(1, 60.0, 10.0, PointerPhase::Down, 32),
+    );
+    route(
+        &mut router,
+        &node,
+        touch(1, 60.0, 10.0, PointerPhase::CaptureLost, 48),
+    );
+    assert_eq!(router.cancelled_count(), 1);
+    assert_eq!(router.capture_lost_count(), 1);
+}
+
+/// sidecar 的主指针 / 帧号可观测，且 `active_pointers` 来自指针表。
+#[test]
+fn sidecar_primary_and_frame_ids_exposed_through_router() {
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    route(
+        &mut router,
+        &node,
+        touch(4, 10.0, 10.0, PointerPhase::Down, 0),
+    );
+    route(
+        &mut router,
+        &node,
+        touch(9, 60.0, 10.0, PointerPhase::Down, 16),
+    );
+
+    assert_eq!(router.active_pointers(), 2);
+    let a = router.pointer_meta(4).unwrap();
+    let b = router.pointer_meta(9).unwrap();
+    assert!(a.is_primary && !b.is_primary);
+    assert!(a.frame_id < b.frame_id);
+    assert_eq!(router.pointer_metas().count(), 2);
+
+    route(
+        &mut router,
+        &node,
+        touch(4, 10.0, 10.0, PointerPhase::Up, 32),
+    );
+    assert_eq!(router.active_pointers(), 1);
+    assert!(
+        router.pointer_meta(9).unwrap().is_primary,
+        "主指针抬起后应递补"
+    );
+}
+
+/// 可观测面里的操作与焦点是真实值，不是占位符。
+#[test]
+fn observability_exposes_real_manipulation_and_focus() {
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    assert_eq!(
+        router.observability().focused_key(),
+        None,
+        "未接线就是 None"
+    );
+
+    router.set_focused_key(Some(crate::id::ElementKey::Name("a")));
+    assert_eq!(
+        router.focused_key().map(|k| k.as_name().unwrap_or("")),
+        Some("a")
+    );
+
+    route(
+        &mut router,
+        &node,
+        touch(0, 10.0, 10.0, PointerPhase::Down, 0),
+    );
+    route(
+        &mut router,
+        &node,
+        touch(0, 40.0, 10.0, PointerPhase::Move, 16),
+    );
+    let delta = router.last_manipulation().expect("拖动应记录操作增量");
+    assert!(delta.translation_x > 0.0);
+    assert_eq!(router.observability().last_gesture, None, "拖动不是轻点");
+
+    router.reset();
+    assert_eq!(router.focused_key(), None);
+    assert!(router.last_inertia().is_none());
+    assert_eq!(router.cancelled_count(), 0, "累计计数在 reset 后仍保留初值");
 }

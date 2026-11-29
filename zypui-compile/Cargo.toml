@@ -28,6 +28,9 @@ publish = false
 zypui = { path = "../zypui" }
 # NodeTag（裸元素标签的合法性表）来自核心；与 zstylec 依赖 core 同一条理由。
 zephyra-core = { path = "../zephyra-core" }
+# WP-F: compile-time style baking needs the single `StyleSheet` IR (no second
+# semantics). `bake.rs` only reads it; it never re-parses CSS text.
+zephyra-style = { path = "../zephyra-style" }
 
 [lib]
 name = "zypui_compile"

@@ -2,7 +2,7 @@
 //!
 //! # 参考对象：浏览器（不是自己发明的规则）
 //!
-//! 出处（2026-10 查）：
+//! 出处：
 //! - `navigator.languages`：<https://developer.mozilla.org/en-US/docs/Web/API/Navigator/languages>
 //!   「returns an array of strings representing the user's preferred languages.
 //!   The language is described using a **BCP 47 language tag**. In the returned

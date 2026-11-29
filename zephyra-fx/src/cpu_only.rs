@@ -31,11 +31,16 @@
 //! 本机当前的状态恰恰是「CPU 图正确、GPU 图空白」。所以本模块给出的结论是
 //! 「顶点流是对的」，而不是「渲染是对的」。
 
+use std::rc::Rc;
+
 use zephyra_core::context::Context;
+use zephyra_core::core::Point;
 use zephyra_core::diff::DiffStats;
-use zephyra_core::frame::{Damage, FrameCache, FrameOutcome};
+use zephyra_core::filter::BlendMode;
+use zephyra_core::frame::{Damage, FrameCache, FrameOutcome, ParallelVertexExpander};
 use zephyra_core::input::InputRouter;
 use zephyra_core::paint::DisplayList;
+use zephyra_core::parallel::ParallelRuntime;
 use zephyra_core::theme::Theme;
 
 use crate::cpu_raster::{self, CpuCanvas};
@@ -48,6 +53,167 @@ use crate::{Frame, View};
 /// 复用而不另立别名，是因为两条路径必须跑同一套排版与栅格化代码；一旦分成两个类型，
 /// 它们迟早会各自演化，而「CPU 参考图对、GPU 图不对」就不再是有效证据。
 pub type CpuTextEngine = crate::TextEngine;
+
+// ── WP3-CORE 顶点展开接缝 ──────────────────────────────────────────────────
+//
+// core 只定义 `ParallelVertexExpander`，实现方在 fx。四个宿主共用这里的
+// `FxVertexExpander`：它把只读的 `is_registered` 谓词藏在结构体里，于是 core
+// 的 `expand_vertices_parallel` 不必再传这个参数。展开仍由 `quad::expand_parallel`
+// 在私有线程池上做，纹理绑定 / 图集上传留在主线程。
+
+/// `QuadBatch` 的 `Send` 镜像。
+///
+/// 核心接缝要求 `Batch: Send`，而 `QuadBatch` 的纹理名是 `Rc<str>`（不能跨线程）。
+/// 这里在工作线程边界上把名字降级成 `String`，回到主线程再用 `Rc::from` 驻留 ——
+/// 与 `quad::expand_parallel` 内部的 `RangeBatch → QuadBatch` 合并同一套路，
+/// 所以逐字节相同。
+#[derive(Debug, Clone)]
+pub struct SendQuadBatch {
+    pub solid: Vec<quad::Vertex>,
+    pub images: Vec<quad::Vertex>,
+    pub paths: Vec<quad::Vertex>,
+    pub batches: Vec<(String, u32)>,
+    pub runs: Vec<SendDrawRun>,
+    pub report: quad::RenderReport,
+}
+
+/// [`SendDrawRun`] 的一段。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendDrawRun {
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub texture: Option<String>,
+    pub blend: BlendMode,
+    pub commands: u32,
+}
+
+impl From<quad::QuadBatch> for SendQuadBatch {
+    fn from(batch: quad::QuadBatch) -> Self {
+        Self {
+            solid: batch.solid,
+            images: batch.images,
+            paths: batch.paths,
+            batches: batch
+                .batches
+                .into_iter()
+                .map(|(name, count)| (name.to_string(), count))
+                .collect(),
+            runs: batch
+                .runs
+                .into_iter()
+                .map(|run| SendDrawRun {
+                    first_vertex: run.first_vertex,
+                    vertex_count: run.vertex_count,
+                    texture: run.texture.map(|name| name.to_string()),
+                    blend: run.blend,
+                    commands: run.commands,
+                })
+                .collect(),
+            report: batch.report,
+        }
+    }
+}
+
+impl SendQuadBatch {
+    /// 回到主线程的 `QuadBatch`：重新驻留纹理名。
+    pub fn into_quad_batch(self) -> quad::QuadBatch {
+        quad::QuadBatch {
+            solid: self.solid,
+            images: self.images,
+            paths: self.paths,
+            batches: self
+                .batches
+                .into_iter()
+                .map(|(name, count)| (Rc::from(name), count))
+                .collect(),
+            runs: self
+                .runs
+                .into_iter()
+                .map(|run| quad::DrawRun {
+                    first_vertex: run.first_vertex,
+                    vertex_count: run.vertex_count,
+                    texture: run.texture.map(Rc::from),
+                    blend: run.blend,
+                    commands: run.commands,
+                })
+                .collect(),
+            report: self.report,
+        }
+    }
+}
+
+/// 把宿主纹理表在本帧会用到的名字快照成 `Sync` 谓词。
+///
+/// 有些后端纹理表里带 `Cell`（扩展纹理池指针），不满足 `Sync`，不能直接借给
+/// worker。展开只需要回答「这条 Image 命令的纹理注册过没有」，所以按本帧
+/// `DisplayList` 里出现的名字快照一份 `HashSet<String>` —— 对这份列表而言与
+/// 原谓词逐项等价，而且只读、可跨线程共享。
+pub fn sync_texture_predicate(
+    list: &DisplayList,
+    contains: &dyn Fn(&str) -> bool,
+) -> impl Fn(&str) -> bool + Sync {
+    use zephyra_core::paint::Command;
+    let names: std::collections::HashSet<String> = list
+        .iter()
+        .filter_map(|item| match &item.command {
+            Command::Image { texture, .. } => Some(texture.0.to_string()),
+            _ => None,
+        })
+        .filter(|name| contains(name))
+        .collect();
+    move |name: &str| names.contains(name)
+}
+
+/// 四个宿主共用的 `ParallelVertexExpander` 实现。
+///
+/// `expand_serial` 走权威串行入口 `quad::expand_translated`；`expand_parallel`
+/// 走 `quad::expand_parallel`（它自己按运行时开关 / `min_nodes` / 裁剪命令 /
+/// worker panic / 过期纪元回退串行）。二者都转成 `SendQuadBatch`，因此 core
+/// 的 debug oracle 能对同一份 `Debug` 快照逐字节对照。
+pub struct FxVertexExpander<F> {
+    is_registered: F,
+}
+
+impl<F> FxVertexExpander<F>
+where
+    F: Fn(&str) -> bool + Sync,
+{
+    pub fn new(is_registered: F) -> Self {
+        Self { is_registered }
+    }
+}
+
+impl<F> ParallelVertexExpander for FxVertexExpander<F>
+where
+    F: Fn(&str) -> bool + Sync,
+{
+    type Batch = SendQuadBatch;
+
+    fn expand_serial(&self, list: &DisplayList, size: (u32, u32), translate: Point) -> Self::Batch {
+        SendQuadBatch::from(quad::expand_translated(
+            list,
+            size,
+            &self.is_registered,
+            translate,
+        ))
+    }
+
+    fn expand_parallel(
+        &self,
+        list: &DisplayList,
+        size: (u32, u32),
+        translate: Point,
+        runtime: &ParallelRuntime,
+    ) -> Self::Batch {
+        SendQuadBatch::from(quad::expand_parallel(
+            list,
+            size,
+            &self.is_registered,
+            translate,
+            runtime,
+        ))
+    }
+}
 
 /// 一帧各阶段的耗时（微秒）。
 ///
@@ -134,8 +300,13 @@ pub struct CpuHost<V: View> {
     ///
     /// 稳态下它让 `quad::expand` 一帧**零分配** —— 展开要开六七个 `Vec`，每帧重建
     /// 就等于每帧付一串"从 0 增长"的分配与拷贝（实测 demo 一帧 302 次 / 172 KB，
-    /// 其中约 69% 出在这里）。
+    /// 其中约 69% 出在这里）。并行关闭时仍走这条零分配串行路径。
     scratch: quad::Scratch,
+    /// 最近一次由 core 接缝并行展开出的顶点流（`None` = 串行路径）。
+    ///
+    /// `frame_timed` 产出它，`batch()` / `render_cpu()` 消费它 —— 诊断图与
+    /// 计数走的是**同一份**并行产物，不会一边并行展开、一边串行重算。
+    parallel_batch: Option<SendQuadBatch>,
 }
 
 impl<V: View> CpuHost<V> {
@@ -146,17 +317,24 @@ impl<V: View> CpuHost<V> {
     pub fn new(view: V, size: (u32, u32)) -> Self {
         let (engine, note) = crate::create_text_engine();
         eprintln!("[zephyra:cpu] {note}");
+        // WP1-CONFIG: same config → core conversion as the three window hosts.
+        // No `parallel` section ⇒ disabled ⇒ the offline reference path stays
+        // serial, byte-for-byte the old behaviour.
+        let config = zephyra_app_config::load_from_current_dir();
+        let mut render_frame = FrameCache::new();
+        render_frame.set_parallel(config.parallel.to_core());
         Self {
             view,
             // `Theme` 是静态引用：`Box::leak` 让它活到进程结束。离线路径只活一帧，
             // 但保持与窗口版**同一个**取法，免得两条路径的主题悄悄不同。
             theme: Box::leak(Box::new(Theme::dark())),
-            cache: FrameCache::new(),
+            cache: render_frame,
             size,
             engine: std::cell::RefCell::new(engine),
             textures: TextureNames::new(),
             router: InputRouter::new(),
             scratch: quad::Scratch::new(),
+            parallel_batch: None,
         }
     }
 
@@ -273,12 +451,28 @@ impl<V: View> CpuHost<V> {
         // `Unchanged` 时仍然展开：CPU 参考光栅器是**离屏单帧**工具（`--dump-cpu`
         // 只跑一帧），它的产物要能从上一帧的列表复现。门控省的是 GPU 那条路，
         // 不是这里。
-        let render = quad::expand_into(
-            self.cache.list(),
-            self.size,
-            &|n| self.textures.contains(n),
-            &mut self.scratch,
-        );
+        //
+        // WP3-CORE：运行时开启时把展开交给 `quad::expand_parallel`（core 的
+        // `expand_vertices_parallel` 会复用同一个线程池），产物留作本帧权威顶点流；
+        // 关闭 / 小批次 / worker panic / 过期纪元一律回退原来的零分配串行路径。
+        let parallel = {
+            let expander = FxVertexExpander::new(|n: &str| self.textures.contains(n));
+            self.cache
+                .expand_vertices_parallel(&expander, self.size, Point::ZERO)
+        };
+        let render = match parallel {
+            Some(batch) => {
+                let report = batch.report;
+                self.parallel_batch = Some(batch);
+                report
+            }
+            None => quad::expand_into(
+                self.cache.list(),
+                self.size,
+                &|n| self.textures.contains(n),
+                &mut self.scratch,
+            ),
+        };
         t.expand_us = t4.elapsed().as_micros() as u32;
         t.total_us = t.sum();
 
@@ -308,6 +502,12 @@ impl<V: View> CpuHost<V> {
     /// `batch.solid.len()`。第一版 `--dump-cpu` 打印 `vertex_bytes = 0` 就以为
     /// 什么都没进去，而同一次调用里 `quads = 135`。
     pub fn batch(&self) -> quad::QuadBatch {
+        // 并行开启时直接返回本帧已展开的那份：诊断图与计数和 `frame()` 同源，
+        // 不会一边并行展开、一边在旁路串行重算。它按值返回，所以这里克隆一份；
+        // 旁路不在稳态路径上，这次拷贝无所谓。
+        if let Some(batch) = &self.parallel_batch {
+            return batch.clone().into_quad_batch();
+        }
         // 这里**不复用** [`Self::scratch`]：本方法签名是 `&self`，而复用要 `&mut`。
         // 它是给诊断用的旁路（数顶点、跑 CPU 光栅），不在稳态路径上 ——
         // 真要它也复用，得把签名改成 `&mut self`，而那会让只想读一下的调用点

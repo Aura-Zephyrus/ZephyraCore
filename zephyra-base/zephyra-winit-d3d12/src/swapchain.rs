@@ -81,6 +81,42 @@ fn device_removed_reason(device: &ID3D12Device) -> Option<u32> {
     }
 }
 
+/// `GetDeviceRemovedReason()` 码 → 官方名称的**唯一事实来源**。
+///
+/// 数值逐项核对过 Windows SDK `dxgi.h` / windows-rs 0.62 的
+/// `windows::Win32::Graphics::Dxgi::DXGI_ERROR_*` 常量：
+///
+/// | 码 | 官方名称 |
+/// |---|---|
+/// | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` |
+/// | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG`（真 TDR） |
+/// | `0x887A0007` | `DXGI_ERROR_DEVICE_RESET`（可恢复） |
+/// | `0x887A0020` | `DXGI_ERROR_DRIVER_INTERNAL_ERROR` |
+///
+/// 旧测试表把 `0x887A0007` 写成 `DRIVER_INTERNAL_ERROR`、把 `0x887A0004` /
+/// `0x887A000A` 写成 `DEVICE_HUNG`，全是漂移。**生产侧拥有这张表**，
+/// `tests/sweep.rs` 从这里取值并断言两边完全一致，不再各自硬编码。
+pub const DXGI_REMOVED_REASON_NAMES: &[(u32, &str)] = &[
+    (0x887A_0001, "DXGI_ERROR_INVALID_CALL"),
+    (0x887A_0003, "DXGI_ERROR_MORE_DATA"),
+    (0x887A_0004, "DXGI_ERROR_UNSUPPORTED"),
+    (0x887A_0005, "DXGI_ERROR_DEVICE_REMOVED"),
+    (0x887A_0006, "DXGI_ERROR_DEVICE_HUNG"),
+    (0x887A_0007, "DXGI_ERROR_DEVICE_RESET"),
+    (0x887A_000A, "DXGI_ERROR_WAS_STILL_DRAWING"),
+    (0x887A_000B, "DXGI_ERROR_FRAME_STATISTICS_DISJOINT"),
+    (0x887A_0020, "DXGI_ERROR_DRIVER_INTERNAL_ERROR"),
+];
+
+/// 查官方名称；未收录的码返回 `"UNKNOWN"`，调用方按 `{:#X}` 打印原码。
+pub fn dxgi_removed_reason_name(code: u32) -> &'static str {
+    DXGI_REMOVED_REASON_NAMES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, name)| *name)
+        .unwrap_or("UNKNOWN")
+}
+
 /// 后缓冲个数。flip model 下至少 2。
 pub const BUFFER_COUNT: u32 = 2;
 
@@ -408,7 +444,7 @@ impl Swapchain {
     /// The caller must invoke this after any MSAA resolve and before transitioning
     /// the back buffer to PRESENT, then submit and wait before mapping the staging buffer.
     ///
-    /// The CPU-visible buffer is cached in [`Self::readback`] and reused across
+    /// The CPU-visible buffer is cached in `Self::readback` and reused across
     /// captures; a new committed resource is created only when the viewport
     /// grows past what the cached buffer can hold. See the field docs for why
     /// allocating on every capture makes consecutive screenshots fail.
@@ -726,8 +762,10 @@ impl Swapchain {
     ///
     /// - `S_OK` ⇒ 设备其实**没坏**，这次 present 是别的原因失败的（队列满、
     ///   窗口刚最小化等）。**不能**据此判死 —— 那会把一次可恢复的抖动变成永久黑屏。
-    /// - `DXGI_ERROR_DEVICE_RESET`（0x887A0006）⇒ 设备重建中，可恢复，**重试**。
-    /// - `DXGI_ERROR_DEVICE_HUNG`（0x887A0007）⇒ 真的 TDR 了，得重建整个设备。
+    /// - `DXGI_ERROR_DEVICE_RESET`（0x887A0007）⇒ 设备重建中，可恢复，**重试**。
+    /// - `DXGI_ERROR_DEVICE_HUNG`（0x887A0006）⇒ 真的 TDR 了，得重建整个设备。
+    ///
+    /// 码与名称的对照只有一份，见 [`DXGI_REMOVED_REASON_NAMES`]。
     ///
     /// 本仓 `renderer.rs` 记过一次 `DEVICE_HUNG`：采样一块仍是 `RENDER_TARGET`
     /// 状态的纹理，**错报在帧尾**而不在那一步 —— 也就是这里的 `Present` 是唯一
@@ -838,7 +876,7 @@ impl Swapchain {
     ///
     /// 所以本仓**不靠 `ResizeBuffers`**，而是让链一直**比窗口大**：
     ///
-    /// - 窗口缩放 → 只改 [`Self::content`]（视口）→ 每帧照常按新尺寸排版并绘制 ⇒
+    /// - 窗口缩放 → 只改 `Self::content`（视口）→ 每帧照常按新尺寸排版并绘制 ⇒
     ///   **逐帧、清晰、无缩放**；
     /// - 窗口大到装不下时才**重建**整条链，且一次给 25% 余量
     ///   （`CAPACITY_HEADROOM`）⇒ 重建频率随窗口增长对数递减，而不是每帧一次。
@@ -904,7 +942,7 @@ impl Swapchain {
         (f(need.0), f(need.1))
     }
 
-    /// 内容尺寸（视口）。见 [`Self::content`]。
+    /// 内容尺寸（视口）。见 `Self::content`。
     pub fn content_size(&self) -> (u32, u32) {
         self.content
     }

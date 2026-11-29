@@ -28,7 +28,7 @@
 //!
 //! # 一个对象，什么接口都自己实现
 //!
-//! [`ElementProvider`] 一个 COM 对象，同时实现五个接口：
+//! `ElementProvider` 一个 COM 对象，同时实现五个接口：
 //!
 //! - `IRawElementProviderSimple` —— 属性（名字、角色、状态…）；
 //! - `IRawElementProviderFragment` —— 片段导航（父子兄弟、矩形、焦点）；
@@ -52,9 +52,9 @@
 //! 它自己。（Flutter 的 Windows 无障碍实现同款做法。）
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use windows::core::{implement, ComObject, ComObjectInterface, Error, IUnknown, Interface};
 use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
@@ -69,22 +69,28 @@ use windows::Win32::UI::Accessibility::{
     IInvokeProvider, IInvokeProvider_Impl, IRawElementProviderFragment,
     IRawElementProviderFragmentRoot, IRawElementProviderFragmentRoot_Impl,
     IRawElementProviderFragment_Impl, IRawElementProviderSimple, IRawElementProviderSimple_Impl,
-    ISelectionItemProvider, ISelectionItemProvider_Impl, IToggleProvider, IToggleProvider_Impl,
-    NavigateDirection, NavigateDirection_FirstChild, NavigateDirection_LastChild,
-    NavigateDirection_NextSibling, NavigateDirection_Parent, NavigateDirection_PreviousSibling,
-    ProviderOptions, ProviderOptions_RefuseNonClientSupport, ProviderOptions_ServerSideProvider,
-    ProviderOptions_UseComThreading, ToggleState as UiaToggleState, UIA_AutomationIdPropertyId,
+    IScrollProvider, IScrollProvider_Impl, ISelectionItemProvider, ISelectionItemProvider_Impl,
+    IToggleProvider, IToggleProvider_Impl, NavigateDirection, NavigateDirection_FirstChild,
+    NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
+    NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_RefuseNonClientSupport,
+    ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading, ScrollAmount,
+    ToggleState as UiaToggleState, UIA_AutomationFocusChangedEventId, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_FrameworkIdPropertyId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
-    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsInvokePatternAvailablePropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
+    UIA_ClassNamePropertyId, UIA_ClickablePointPropertyId, UIA_ControlTypePropertyId,
+    UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsScrollPatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
     UIA_IsTogglePatternAvailablePropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
     UIA_ProcessIdPropertyId, UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    UIA_ScrollHorizontalScrollPercentPropertyId, UIA_ScrollHorizontalViewSizePropertyId,
+    UIA_ScrollHorizontallyScrollablePropertyId, UIA_ScrollPatternId,
+    UIA_ScrollVerticalScrollPercentPropertyId, UIA_ScrollVerticalViewSizePropertyId,
+    UIA_ScrollVerticallyScrollablePropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_SelectionItem_ElementSelectedEventId, UIA_TogglePatternId,
     UIA_ToggleToggleStatePropertyId, UIA_WindowControlTypeId, UiaAppendRuntimeId,
-    UiaHostProviderFromHwnd, UiaRect,
+    UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRect,
 };
 
 use crate::model::{Element, Role, Snapshot, ToggleState};
@@ -206,7 +212,8 @@ fn class_name(role: Role) -> &'static str {
     IRawElementProviderFragmentRoot,
     IToggleProvider,
     IInvokeProvider,
-    ISelectionItemProvider
+    ISelectionItemProvider,
+    IScrollProvider
 )]
 struct ElementProvider {
     /// 元素身份：`None` = 窗口根，`Some(key)` = 按控件 key 认的那个元素。
@@ -286,6 +293,20 @@ fn fragment_for(key: Option<String>) -> IRawElementProviderFragment {
     element_fragment_provider(key)
 }
 
+/// 导航/命中/焦点返回的 key → 对应的片段提供者。
+///
+/// 空 key 只可能是**窗口根**（根的 key 永远是 `""`，而 `find_by_key("")` 现在
+/// 一律返回 `None`，见 `model.rs`）⇒ 交出缓存的片段根对象，而不是造一个
+/// `key=Some("")` 的对象（那个对象解析不到元素，属性查询会一路 E_FAIL）。
+fn fragment_for_key(key: String) -> IRawElementProviderFragment {
+    if key.is_empty() {
+        return fragment_root_for()
+            .cast::<IRawElementProviderFragment>()
+            .expect("根提供者同时实现 IRawElementProviderFragment");
+    }
+    fragment_for(Some(key))
+}
+
 /// 片段根提供者（窗口根）。
 ///
 /// **必须**是缓存里那**同一个** COM 对象 —— UIA 靠指针认出「这是同一个
@@ -297,13 +318,19 @@ fn fragment_root_for() -> IRawElementProviderFragmentRoot {
 }
 
 impl ElementProvider_Impl {
-    /// 本元素的 key（根元素没有 ⇒ `None`）。
+    /// 本元素的 key（根元素 / 无 key 控件 / 合成 key ⇒ `None`）。
+    ///
+    /// 这是动作的**守卫**：Toggle / Invoke / Select 都经它取 key。合成 key 是
+    /// 规则层为「无 key 控件」生成的树身份，应用侧不存在同名节点 —— 让它
+    /// 排进动作队列只会产生一个永远匹配不到节点的死动作。
     fn element_key(&self) -> Option<String> {
         let key = self.key.as_ref()?;
-        if key.is_empty() {
+        if key.is_empty() || crate::rules::is_synthetic_key(key) {
             return None;
         }
-        Some(key.clone())
+        // 撞上保留形状的真实 key 在入库时加了转义前缀，派动作前必须还原，
+        // 否则应用侧按原名找不到节点。
+        Some(crate::rules::unescape_real_key(key))
     }
 
     /// 本元素当前的开关状态（没有 Toggle 图案 ⇒ `None`）。
@@ -311,6 +338,88 @@ impl ElementProvider_Impl {
         let snapshot = crate::current()?;
         let key = self.key.as_ref()?;
         snapshot.find_by_key(key)?.toggle
+    }
+
+    /// 本元素当前的 Scroll 只读状态（**几何推导**，不引入模型字段）。
+    fn scroll_geometry(&self) -> Option<ScrollGeometry> {
+        let snapshot = crate::current()?;
+        self.with_element(|el| scroll_geometry(&snapshot, el))
+    }
+
+    /// 这个元素该不该交出 Scroll 图案。
+    ///
+    /// 只有内容确实溢出容器矩形的元素才算可滚动 —— 不可滚动却报 Scroll 图案，
+    /// 屏读器会念「可滚动」而用户根本滚不动它。
+    fn is_scrollable(&self) -> bool {
+        self.scroll_geometry()
+            .map(|g| g.horizontally_scrollable || g.vertically_scrollable)
+            .unwrap_or(false)
+    }
+}
+
+/// Scroll 图案的只读状态。
+///
+/// # 为什么从几何推，而不是加模型字段
+///
+/// `model::Element` 是平台中立的纯数据，宿主每帧从保留树派生它；无障碍层
+/// **不能**改模型（那会把「界面状态」塞进无障碍快照）。于是滚动能力只能从
+/// 已经摆在快照里的矩形推：容器的直接孩子超出了容器矩形 = 内容被裁切 =
+/// 可滚动。这是保守判定 —— 内容没溢出时一律不报 Scroll 图案。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollGeometry {
+    horizontally_scrollable: bool,
+    vertically_scrollable: bool,
+    horizontal_view_size: f64,
+    vertical_view_size: f64,
+}
+
+/// 从快照里某个元素及其直接孩子的矩形推出 [`ScrollGeometry`]。
+fn scroll_geometry(snapshot: &Snapshot, el: &Element) -> ScrollGeometry {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &id in &el.children {
+        let Some(child) = snapshot.get(id) else {
+            continue;
+        };
+        let r = child.rect;
+        min_x = min_x.min(r.x as f64);
+        min_y = min_y.min(r.y as f64);
+        max_x = max_x.max(r.x as f64 + r.width as f64);
+        max_y = max_y.max(r.y as f64 + r.height as f64);
+    }
+    let view_w = el.rect.width as f64;
+    let view_h = el.rect.height as f64;
+    let flat = ScrollGeometry {
+        horizontally_scrollable: false,
+        vertically_scrollable: false,
+        horizontal_view_size: 100.0,
+        vertical_view_size: 100.0,
+    };
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return flat;
+    }
+    // 1 epx 的容差：浮点布局在边界上差一点不算溢出（否则每个容器都「可滚动」）。
+    const EPS: f64 = 1.0;
+    let horizontally_scrollable =
+        max_x > el.rect.x as f64 + view_w + EPS || min_x < el.rect.x as f64 - EPS;
+    let vertically_scrollable =
+        max_y > el.rect.y as f64 + view_h + EPS || min_y < el.rect.y as f64 - EPS;
+    let content_w = (max_x - el.rect.x as f64).max(view_w);
+    let content_h = (max_y - el.rect.y as f64).max(view_h);
+    let view_size = |view: f64, content: f64| {
+        if content <= 0.0 {
+            100.0
+        } else {
+            (view / content * 100.0).clamp(0.0, 100.0)
+        }
+    };
+    ScrollGeometry {
+        horizontally_scrollable,
+        vertically_scrollable,
+        horizontal_view_size: view_size(view_w, content_w),
+        vertical_view_size: view_size(view_h, content_h),
     }
 }
 
@@ -405,6 +514,13 @@ impl IRawElementProviderSimple_Impl for ElementProvider_Impl {
                 ComObjectInterface::<ISelectionItemProvider>::as_interface_ref(self).to_owned();
             return pattern.cast::<IUnknown>();
         }
+        if patternid.0 == UIA_ScrollPatternId.0 {
+            if !self.is_scrollable() {
+                return Ok(null_interface::<IUnknown>());
+            }
+            let pattern = ComObjectInterface::<IScrollProvider>::as_interface_ref(self).to_owned();
+            return pattern.cast::<IUnknown>();
+        }
         // 不支持的图案 ⇒ 成功 + NULL（微软文档的写法：「this example returns a
         // null reference for all other control pattern identifiers」）。
         Ok(null_interface::<IUnknown>())
@@ -458,6 +574,45 @@ impl IRawElementProviderSimple_Impl for ElementProvider_Impl {
             x if x == UIA_IsInvokePatternAvailablePropertyId.0 => {
                 Ok(VARIANT::from(el.role == Role::Button))
             }
+            x if x == UIA_IsScrollPatternAvailablePropertyId.0 => {
+                let available = crate::current()
+                    .map(|s| scroll_geometry(&s, &el))
+                    .map(|g| g.horizontally_scrollable || g.vertically_scrollable)
+                    .unwrap_or(false);
+                Ok(VARIANT::from(available))
+            }
+            x if x == UIA_ScrollHorizontallyScrollablePropertyId.0 => {
+                let value = crate::current()
+                    .map(|s| scroll_geometry(&s, &el).horizontally_scrollable)
+                    .unwrap_or(false);
+                Ok(VARIANT::from(value))
+            }
+            x if x == UIA_ScrollVerticallyScrollablePropertyId.0 => {
+                let value = crate::current()
+                    .map(|s| scroll_geometry(&s, &el).vertically_scrollable)
+                    .unwrap_or(false);
+                Ok(VARIANT::from(value))
+            }
+            x if x == UIA_ScrollHorizontalViewSizePropertyId.0 => {
+                let value = crate::current()
+                    .map(|s| scroll_geometry(&s, &el).horizontal_view_size)
+                    .unwrap_or(100.0);
+                Ok(VARIANT::from(value))
+            }
+            x if x == UIA_ScrollVerticalViewSizePropertyId.0 => {
+                let value = crate::current()
+                    .map(|s| scroll_geometry(&s, &el).vertical_view_size)
+                    .unwrap_or(100.0);
+                Ok(VARIANT::from(value))
+            }
+            // 滚动位置：模型里没有 scroll offset，只读形状保守报 0。
+            // 真实位置要等宿主把 offset 写进快照（PENDING，见文件末说明）。
+            x if x == UIA_ScrollHorizontalScrollPercentPropertyId.0 => Ok(VARIANT::from(0.0f64)),
+            x if x == UIA_ScrollVerticalScrollPercentPropertyId.0 => Ok(VARIANT::from(0.0f64)),
+            // 可点击点 = 矩形中心。UIA 原始提供者用 VT_R8|VT_ARRAY 表达 POINT
+            // 这类坐标（与 BoundingRectangle 同款），客户端 GetClickablePoint
+            // 读的就是这一条属性；离屏元素仍报中心，离屏状态由 IsOffscreen 表达。
+            x if x == UIA_ClickablePointPropertyId.0 => Ok(clickable_point_variant(&el)),
             // 这两个决定元素进不进「控件树 / 内容树」。
             //
             // 我们暴露出来的都是**用户能看见、能操作**的东西 ⇒ 两个都报 true。
@@ -481,7 +636,14 @@ impl IRawElementProviderSimple_Impl for ElementProvider_Impl {
             }
             x if x == UIA_ProcessIdPropertyId.0 => Ok(VARIANT::from(std::process::id() as i32)),
             x if x == UIA_ClassNamePropertyId.0 => Ok(VARIANT::from(class_name(el.role))),
-            x if x == UIA_IsKeyboardFocusablePropertyId.0 => Ok(VARIANT::from(true)),
+            // 必须与 `SetFocus` 的守卫一致：窗口根可聚焦；真实 key 的可交互
+            // 元素可聚焦；合成 key（规则层为无 key 控件造的树身份）在应用侧
+            // 没有点击路由，`SetFocus` 会拒它，这里就不能宣称它可聚焦。
+            x if x == UIA_IsKeyboardFocusablePropertyId.0 => {
+                let focusable =
+                    el.key.is_empty() || (el.enabled && !crate::rules::is_synthetic_key(&el.key));
+                Ok(VARIANT::from(focusable))
+            }
             x if x == UIA_ToggleToggleStatePropertyId.0 => match el.toggle {
                 Some(t) => Ok(VARIANT::from(t.uia_value())),
                 None => Err(Error::from_hresult(E_FAIL)),
@@ -546,7 +708,7 @@ impl IRawElementProviderFragment_Impl for ElementProvider_Impl {
             direction.0,
             self.key
         );
-        Ok(fragment_for(Some(key)))
+        Ok(fragment_for_key(key))
     }
 
     fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
@@ -598,10 +760,11 @@ impl IRawElementProviderFragment_Impl for ElementProvider_Impl {
         let Some(key) = self.with_element(|el| el.key.clone()) else {
             return Err(Error::from_hresult(E_FAIL));
         };
-        if key.is_empty() {
+        if key.is_empty() || crate::rules::is_synthetic_key(&key) {
             return Err(Error::from_hresult(E_FAIL));
         }
-        crate::push_action(crate::Action::Focus(key));
+        // 与 Toggle/Invoke/Select 同一条转义规则：树里的 key 可能带保留前缀。
+        crate::push_action(crate::Action::Focus(crate::rules::unescape_real_key(&key)));
         Ok(())
     }
 
@@ -637,7 +800,7 @@ impl IRawElementProviderFragmentRoot_Impl for ElementProvider_Impl {
             // 点上什么都没有 ⇒ 成功 + NULL。
             return Ok(null_interface::<IRawElementProviderFragment>());
         };
-        Ok(fragment_for(Some(key)))
+        Ok(fragment_for_key(key))
     }
 
     fn GetFocus(&self) -> windows::core::Result<IRawElementProviderFragment> {
@@ -649,7 +812,7 @@ impl IRawElementProviderFragmentRoot_Impl for ElementProvider_Impl {
         let Some(key) = focused else {
             return Ok(null_interface::<IRawElementProviderFragment>());
         };
-        Ok(fragment_for(Some(key)))
+        Ok(fragment_for_key(key))
     }
 }
 
@@ -685,11 +848,8 @@ impl IToggleProvider_Impl for ElementProvider_Impl {
             return Err(Error::from_hresult(E_FAIL));
         };
         trace!("ToggleState -> {state:?}");
-        Ok(match state {
-            ToggleState::Off => UiaToggleState(0),
-            ToggleState::On => UiaToggleState(1),
-            ToggleState::Indeterminate => UiaToggleState(2),
-        })
+        // 数值只在 `ToggleState::uia_value` 一处定义；这里不再手写第二份映射。
+        Ok(UiaToggleState(state.uia_value()))
     }
 }
 
@@ -771,6 +931,149 @@ impl ISelectionItemProvider_Impl for ElementProvider_Impl {
             Some(key) => Ok(provider_for(Some(key))),
             None => Ok(null_interface::<IRawElementProviderSimple>()),
         }
+    }
+}
+
+/// Scroll 图案 —— 和可滚动容器的其它图案一样，由元素对象自己实现。
+///
+/// # 只读形状来自几何，动作形状进队列
+///
+/// `HorizontallyScrollable` / `*ViewSize` 从快照矩形算（见 [`scroll_geometry`]）；
+/// `Scroll` / `SetScrollPercent` 不直接改应用状态 —— 与 Toggle/Invoke 同理，
+/// 状态住在应用里，无障碍层只记「有人要求滚动」，由宿主每帧取走。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScrollRequest {
+    /// `ScrollAmount` 的 UIA 数值（`ScrollAmount_SmallIncrement` = 4 …）。
+    ByAmount {
+        key: String,
+        horizontal: i32,
+        vertical: i32,
+    },
+    /// 目标百分比（0.0–100.0）。
+    ToPercent {
+        key: String,
+        horizontal: f64,
+        vertical: f64,
+    },
+}
+
+impl ScrollRequest {
+    /// 请求针对的控件 key（与 `Action::key()` 同款）。
+    pub fn key(&self) -> &str {
+        match self {
+            Self::ByAmount { key, .. } | Self::ToPercent { key, .. } => key,
+        }
+    }
+}
+
+/// 每个窗口一条滚动请求队列（与快照/动作队列一样按窗口隔离）。
+static SCROLL_REQUESTS: LazyLock<RwLock<HashMap<isize, VecDeque<ScrollRequest>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn push_scroll_request(request: ScrollRequest) {
+    let hwnd = crate::active_hwnd();
+    let mut table = SCROLL_REQUESTS.write().unwrap_or_else(|e| e.into_inner());
+    table.entry(hwnd).or_default().push_back(request);
+}
+
+/// 取走当前活动窗口排队的滚动请求（返回并清空）。
+///
+/// 宿主应当每帧调一次，像 `take_actions()` 那样把请求交给滚动控件。
+/// **本改动没有宿主接线**（宿主文件不在本组所有权内）——见报告 PENDING。
+pub fn take_scroll_requests() -> Vec<ScrollRequest> {
+    take_scroll_requests_for(crate::active_hwnd())
+}
+
+/// `take_scroll_requests` 的按窗口版本。
+pub fn take_scroll_requests_for(hwnd: isize) -> Vec<ScrollRequest> {
+    let mut table = SCROLL_REQUESTS.write().unwrap_or_else(|e| e.into_inner());
+    table
+        .get_mut(&hwnd)
+        .map(|q| std::mem::take(q).into())
+        .unwrap_or_default()
+}
+
+/// 当前活动窗口排队中的滚动请求数（诊断用）。
+pub fn pending_scroll_requests() -> usize {
+    let table = SCROLL_REQUESTS.read().unwrap_or_else(|e| e.into_inner());
+    table.get(&crate::active_hwnd()).map_or(0, VecDeque::len)
+}
+
+impl IScrollProvider_Impl for ElementProvider_Impl {
+    fn Scroll(
+        &self,
+        horizontalamount: ScrollAmount,
+        verticalamount: ScrollAmount,
+    ) -> windows::core::Result<()> {
+        let Some(key) = self.element_key() else {
+            return Err(Error::from_hresult(E_FAIL));
+        };
+        if !self.is_scrollable() {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        push_scroll_request(ScrollRequest::ByAmount {
+            key,
+            horizontal: horizontalamount.0,
+            vertical: verticalamount.0,
+        });
+        Ok(())
+    }
+
+    fn SetScrollPercent(
+        &self,
+        horizontalpercent: f64,
+        verticalpercent: f64,
+    ) -> windows::core::Result<()> {
+        let Some(key) = self.element_key() else {
+            return Err(Error::from_hresult(E_FAIL));
+        };
+        if !self.is_scrollable() {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        push_scroll_request(ScrollRequest::ToPercent {
+            key,
+            horizontal: horizontalpercent,
+            vertical: verticalpercent,
+        });
+        Ok(())
+    }
+
+    fn HorizontalScrollPercent(&self) -> windows::core::Result<f64> {
+        Ok(0.0)
+    }
+
+    fn VerticalScrollPercent(&self) -> windows::core::Result<f64> {
+        Ok(0.0)
+    }
+
+    fn HorizontalViewSize(&self) -> windows::core::Result<f64> {
+        Ok(self
+            .scroll_geometry()
+            .map(|g| g.horizontal_view_size)
+            .unwrap_or(100.0))
+    }
+
+    fn VerticalViewSize(&self) -> windows::core::Result<f64> {
+        Ok(self
+            .scroll_geometry()
+            .map(|g| g.vertical_view_size)
+            .unwrap_or(100.0))
+    }
+
+    fn HorizontallyScrollable(&self) -> windows::core::Result<windows::core::BOOL> {
+        Ok(windows::core::BOOL::from(
+            self.scroll_geometry()
+                .map(|g| g.horizontally_scrollable)
+                .unwrap_or(false),
+        ))
+    }
+
+    fn VerticallyScrollable(&self) -> windows::core::Result<windows::core::BOOL> {
+        Ok(windows::core::BOOL::from(
+            self.scroll_geometry()
+                .map(|g| g.vertically_scrollable)
+                .unwrap_or(false),
+        ))
     }
 }
 
@@ -877,36 +1180,57 @@ fn contains(el: &Element, x: f64, y: f64) -> bool {
     x >= r.x as f64 && x < (r.x + r.width) as f64 && y >= r.y as f64 && y < (r.y + r.height) as f64
 }
 
-/// 稳定的运行时 id —— 按 key 登记，第一次见到时分配。
+/// 稳定的运行时 id —— 按 **(窗口, key)** 登记，第一次见到时分配。
 ///
 /// # 为什么不能直接用快照下标
 ///
 /// 快照每帧重造，下标会随树结构变化而移位（换页、加一个控件）。runtime id
 /// 是 UIA 用来**跨调用认出同一个元素**的凭据 —— 它一变，客户端就会以为
 /// 「换了一个元素」，于是重新念一遍。
+///
+/// # 为什么 key 之外还要带窗口
+///
+/// 两个窗口完全可能有同名控件（两个「Enable feature」复选框）。只按 key 登记
+/// 时它们会拿到**同一个** runtime id，UIA 就把两个窗口的同名控件认成一个元素。
+/// 提供者回调不带 hwnd，但总在拥有那个窗口的 UI 线程上跑 —— 用本线程的
+/// [`crate::active_hwnd`] 当窗口作用域即可。
 fn runtime_id_for(key: &str) -> i32 {
-    static REGISTRY: std::sync::LazyLock<Mutex<HashMap<String, i32>>> =
+    static REGISTRY: std::sync::LazyLock<Mutex<HashMap<(isize, String), i32>>> =
         std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     static NEXT: AtomicI32 = AtomicI32::new(1);
+    // keyless 元素没有稳定身份，沿用历史行为 0。
     if key.is_empty() {
         return 0;
     }
+    let scope = crate::active_hwnd();
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(id) = reg.get(key) {
+    let reg_key = (scope, key.to_string());
+    if let Some(id) = reg.get(&reg_key) {
         return *id;
     }
     // 登记表封顶：key 是动态生成的（列表项之类）时不会无限涨。
-    // 撞上上限就退化成「按 key 哈希」—— 不保证唯一，但比没有强。
+    // 撞上上限就退化成「按 (窗口, key) 哈希」—— 不保证唯一，但比没有强。
     if reg.len() >= 4096 {
-        let mut h: i32 = 0;
-        for b in key.bytes() {
-            h = h.wrapping_mul(31).wrapping_add(b as i32);
-        }
-        return h & 0x7fff_ffff;
+        return fallback_runtime_id(scope, key);
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    reg.insert(key.to_string(), id);
+    reg.insert(reg_key, id);
     id
+}
+
+/// 登记表封顶时的退化哈希。
+///
+/// 常量必须写成 u32：`0x9e37_79b9` 超出 i32 范围（deny-by-default
+/// `overflowing_literals`）。先在 u32 上做 wrapping 乘法再转回 i32，得到的
+/// 低 32 位与原先「i32 wrapping 乘常量截断值」逐位相同 —— 窗口作用域照样
+/// 混进哈希，同 key 的跨窗口 id 仍不同。
+fn fallback_runtime_id(scope: isize, key: &str) -> i32 {
+    let mut h: i32 = 0;
+    for b in key.bytes() {
+        h = h.wrapping_mul(31).wrapping_add(b as i32);
+    }
+    let mixed = (scope as u32).wrapping_mul(0x9e37_79b9u32);
+    h.wrapping_add(mixed as i32) & 0x7fff_ffff
 }
 
 /// 整数数组（runtime id、子元素 id 都用它）。
@@ -933,14 +1257,8 @@ unsafe fn int_array(values: &[i32]) -> *mut SAFEARRAY {
     psa
 }
 
-/// `BoundingRectangle` 属性 —— 四个 double 的数组（left / top / width / height）。
-fn bounding_rect_variant(el: &Element) -> VARIANT {
-    let values = [
-        el.rect.x as f64,
-        el.rect.y as f64,
-        el.rect.width as f64,
-        el.rect.height as f64,
-    ];
+/// 把一组 double 装成 `VT_R8 | VT_ARRAY`，供 POINT / RECT 类属性复用。
+fn double_array_variant(values: &[f64]) -> VARIANT {
     unsafe {
         let psa = SafeArrayCreateVector(VT_R8, 0, values.len() as u32);
         if psa.is_null() {
@@ -960,15 +1278,67 @@ fn bounding_rect_variant(el: &Element) -> VARIANT {
     }
 }
 
-/// 抛「开关状态变了」事件。
+/// `BoundingRectangle` 属性 —— 四个 double 的数组（left / top / width / height）。
+fn bounding_rect_variant(el: &Element) -> VARIANT {
+    double_array_variant(&[
+        el.rect.x as f64,
+        el.rect.y as f64,
+        el.rect.width as f64,
+        el.rect.height as f64,
+    ])
+}
+
+/// `ClickablePoint` 属性 —— 两个 double 的数组（x, y）= 元素矩形中心。
+///
+/// 与 `BoundingRectangle` 同款 `VT_R8 | VT_ARRAY`：UIA 原始提供者用这个形状
+/// 表达 POINT 类属性，客户端的 `IUIAutomationElement::GetClickablePoint` 读它。
+/// 触屏的点按落点即元素中心，不必为触摸另造 UIA 图案（C17：没有 TouchPattern）。
+fn clickable_point_variant(el: &Element) -> VARIANT {
+    double_array_variant(&[
+        el.rect.x as f64 + el.rect.width as f64 / 2.0,
+        el.rect.y as f64 + el.rect.height as f64 / 2.0,
+    ])
+}
+
+/// 抛「状态变了」事件。
 ///
 /// UIA 没有独立的 Toggle 事件 —— 客户端听的是 `AutomationPropertyChanged`，
-/// 属性是 `ToggleToggleState`。这里把新旧值都报上去，客户端才知道是
-/// 「勾上了」还是「半选了」。
+/// 属性是 `ToggleToggleState`（单选钮则是 `SelectionItem.IsSelected`）。这里把
+/// 新旧值都报上去，客户端才知道是「勾上了」还是「半选了」。
+///
+/// 具体抛哪些事件由 [`toggle_change_events`] 决定（纯决策，便于单测断言，
+/// 不依赖 COM）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleChangeEvent {
+    /// 复选框 / 开关：`ToggleToggleState` 属性变更。
+    ToggleState,
+    /// 单选钮：`SelectionItem.IsSelected` 属性变更。
+    SelectionItemIsSelected,
+    /// 单选钮新选中时额外抛的 `ElementSelected` 事件。
+    SelectionItemElementSelected,
+}
+
+fn toggle_change_events(el: &Element, new: ToggleState) -> Vec<ToggleChangeEvent> {
+    if el.role == Role::RadioButton {
+        let mut events = vec![ToggleChangeEvent::SelectionItemIsSelected];
+        if new == ToggleState::On {
+            events.push(ToggleChangeEvent::SelectionItemElementSelected);
+        }
+        events
+    } else {
+        vec![ToggleChangeEvent::ToggleState]
+    }
+}
+
 pub(crate) fn raise_toggle_state_changed(key: &str, old: ToggleState, new: ToggleState) -> bool {
     let Some(snapshot) = crate::current() else {
         return false;
     };
+    // 无 key / 合成 key 的元素不是动作目标，也不该给客户端抛「状态变了」
+    // （key 为 "" 时 find_by_key 一律返回 None；合成 key 这里显式挡掉）。
+    if crate::rules::is_synthetic_key(key) {
+        return false;
+    }
     let Some(el) = snapshot.find_by_key(key) else {
         return false;
     };
@@ -976,7 +1346,8 @@ pub(crate) fn raise_toggle_state_changed(key: &str, old: ToggleState, new: Toggl
     // ⚠ 单选钮的「选中」在 UIA 里**不是** ToggleToggleState，而是
     // SelectionItem.IsSelected（一个 BOOL）。报错属性时客户端收不到
     // 它在听的那条事件 —— 屏读器于是永远不念「已选中」。
-    let (property, old, new) = if el.role == Role::RadioButton {
+    let events = toggle_change_events(el, new);
+    let (property, old, new) = if events.contains(&ToggleChangeEvent::SelectionItemIsSelected) {
         (
             UIA_SelectionItemIsSelectedPropertyId,
             VARIANT::from(old == ToggleState::On),
@@ -989,12 +1360,64 @@ pub(crate) fn raise_toggle_state_changed(key: &str, old: ToggleState, new: Toggl
             VARIANT::from(new.uia_value()),
         )
     };
-    unsafe {
+    let raised = unsafe {
         windows::Win32::UI::Accessibility::UiaRaiseAutomationPropertyChangedEvent(
             &provider, property, &old, &new,
         )
     }
+    .is_ok();
+    // 单选钮被选中还要抛 ElementSelected —— 屏读器靠它念「已选中」，
+    // 只报 IsSelected 属性变更时它在某些客户端里不会被重新朗读。
+    if events.contains(&ToggleChangeEvent::SelectionItemElementSelected) {
+        let _ =
+            unsafe { UiaRaiseAutomationEvent(&provider, UIA_SelectionItem_ElementSelectedEventId) };
+    }
+    raised
+}
+
+/// 抛一条任意属性变更事件（焦点 / 启用态 / 滚动位置等后续接线用）。
+///
+/// 返回是否真的抛了：元素不在树上、无 key、合成 key 都直接 `false`（不惊动 UIA）。
+/// 这里只负责把事件送进 UIA 服务端，**不**声称客户端/屏读器已经收到或朗读 ——
+/// 那只能在真机上用 Inspect / 屏幕阅读器人工核对（见报告 PENDING）。
+pub fn raise_property_changed_for(
+    key: &str,
+    property: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+    old: &VARIANT,
+    new: &VARIANT,
+) -> bool {
+    if !event_target_exists(key) {
+        return false;
+    }
+    let provider = provider_for(Some(key.to_string()));
+    unsafe {
+        windows::Win32::UI::Accessibility::UiaRaiseAutomationPropertyChangedEvent(
+            &provider, property, old, new,
+        )
+    }
     .is_ok()
+}
+
+/// 抛 `AutomationFocusChanged`（`SetFocus` 移动焦点之后由宿主调用）。
+///
+/// 与属性变更分开：焦点变化在 UIA 里是**事件**而不是属性变更。
+/// 宿主接线不在本组所有权内 —— 见报告 PENDING。
+pub fn raise_focus_changed(key: &str) -> bool {
+    if !event_target_exists(key) {
+        return false;
+    }
+    let provider = provider_for(Some(key.to_string()));
+    unsafe { UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId) }.is_ok()
+}
+
+/// 事件目标是否存在且可路由（与 `element_key` / `SetFocus` 同一套守卫）。
+fn event_target_exists(key: &str) -> bool {
+    if key.is_empty() || crate::rules::is_synthetic_key(key) {
+        return false;
+    }
+    crate::current()
+        .map(|s| s.find_by_key(key).is_some())
+        .unwrap_or(false)
 }
 
 // ------------------------------------------------------------------- 测试
@@ -1265,6 +1688,51 @@ mod tests {
         assert_eq!(actions[0], crate::Action::Toggle("check:alpha".into()));
     }
 
+    /// Toggle 图案的三个状态必须走 `ToggleState::uia_value` 那一份映射。
+    #[test]
+    fn toggle_pattern_maps_all_states_through_the_shared_helper() {
+        let _g = crate::test_lock::guard();
+        for state in [
+            ToggleState::Off,
+            ToggleState::On,
+            ToggleState::Indeterminate,
+        ] {
+            crate::publish(sample_snapshot(state));
+            let p = provider_for(Some("check:alpha".to_string()));
+            let unknown = unsafe { p.GetPatternProvider(UIA_TogglePatternId) }
+                .expect("复选框应当有 Toggle 图案");
+            let toggle = unknown
+                .cast::<IToggleProvider>()
+                .expect("QI 到 Toggle 图案接口");
+            let got = unsafe { toggle.ToggleState() }.expect("当前状态");
+            assert_eq!(got.0, state.uia_value(), "{state:?} 的 UIA 数值不对");
+        }
+    }
+
+    /// 撞上保留 key 形状的真实控件：动作必须用应用原来的 key 派发。
+    #[test]
+    fn actions_from_escaped_keys_reach_the_original_key() {
+        let _g = crate::test_lock::guard();
+        let mut snap = sample_snapshot(ToggleState::Off);
+        let raw = "__uia_synth_7";
+        let escaped = crate::rules::escape_real_key(raw);
+        snap.elements[2].key = escaped.clone();
+        crate::publish(snap);
+        let _ = crate::take_actions();
+
+        let p = provider_for(Some(escaped));
+        let unknown =
+            unsafe { p.GetPatternProvider(UIA_TogglePatternId) }.expect("应当有 Toggle 图案");
+        let toggle = unknown
+            .cast::<IToggleProvider>()
+            .expect("QI 到 Toggle 图案接口");
+        unsafe { toggle.Toggle() }.expect("真实控件不该因 key 撞保留形状被拒");
+        assert_eq!(
+            crate::take_actions(),
+            vec![crate::Action::Toggle(raw.into())]
+        );
+    }
+
     /// 不支持某个图案的元素，要交出 **成功 + NULL**。
     ///
     /// 微软文档（`GetPatternProvider`）：
@@ -1299,6 +1767,41 @@ mod tests {
         assert_eq!(a, b, "runtime id 必须跨帧稳定");
         assert_eq!(a.len(), 2, "runtime id = 前缀 + 我们分配的稳定 id");
         assert_eq!(a[0], UiaAppendRuntimeId as i32);
+    }
+
+    /// 两个窗口的同名控件必须拿到**不同**的 runtime id。
+    ///
+    /// 只按 key 登记时两个「check:alpha」会共用同一个 id，UIA 会把两个窗口
+    /// 的控件认成同一个元素（屏读器念错窗口）。作用域是本线程的活动窗口。
+    #[test]
+    fn runtime_ids_are_scoped_per_window() {
+        let _g = crate::test_lock::guard();
+        const A: isize = 931;
+        const B: isize = 932;
+        crate::publish_for(A, sample_snapshot(ToggleState::Off));
+        crate::publish_for(B, sample_snapshot(ToggleState::Off));
+
+        crate::set_active_hwnd(A);
+        let a = runtime_id_of(&fragment_for(Some("check:alpha".to_string())));
+        crate::set_active_hwnd(B);
+        let b = runtime_id_of(&fragment_for(Some("check:alpha".to_string())));
+        crate::set_active_hwnd(0);
+
+        assert_eq!(a[0], UiaAppendRuntimeId as i32);
+        assert_eq!(b[0], UiaAppendRuntimeId as i32);
+        assert_ne!(a[1], b[1], "两个窗口的同名控件 runtime id 必须不同");
+    }
+
+    /// 封顶退化分支的哈希也必须带窗口作用域：同 key、不同窗口 id 不同。
+    #[test]
+    fn runtime_id_fallback_hash_is_scoped_per_window() {
+        const A: isize = 931;
+        const B: isize = 932;
+        let a = fallback_runtime_id(A, "check:alpha");
+        let b = fallback_runtime_id(B, "check:alpha");
+        assert_ne!(a, b, "退化哈希也不能让两个窗口的同名控件撞 id");
+        assert!(a >= 0 && b >= 0, "返回值必须落在非负区间");
+        assert_eq!(fallback_runtime_id(A, "check:alpha"), a, "同一窗口必须稳定");
     }
 
     #[test]
@@ -1479,5 +1982,383 @@ mod tests {
         let err = unsafe { p.GetPropertyValue(UIA_ItemStatusPropertyId) }
             .expect_err("未实现的属性应报错");
         assert_eq!(err.code().0, E_NOTIMPL.0);
+    }
+
+    /// 合成 key 能正常解析元素（导航/属性），但**不接受动作** —— 原来的
+    /// 空 key 守卫语义必须保留：无 key 控件在应用侧没有点击路由。
+    #[test]
+    fn synthetic_keys_cannot_queue_actions() {
+        let _g = crate::test_lock::guard();
+        crate::publish(sample_snapshot(ToggleState::Off));
+        let _ = crate::take_actions();
+
+        let synthetic = format!("{}7", crate::rules::SYNTHETIC_KEY_PREFIX);
+        let p = provider_for(Some(synthetic.clone()));
+        let toggle = p
+            .cast::<IToggleProvider>()
+            .expect("元素对象自己实现 IToggleProvider");
+        // SAFETY：COM 调用。
+        assert!(
+            unsafe { toggle.Toggle() }.is_err(),
+            "合成 key 不该能排 Toggle"
+        );
+        let f = fragment_for(Some(synthetic));
+        // SAFETY：COM 调用。
+        assert!(unsafe { f.SetFocus() }.is_err(), "合成 key 不该能排 Focus");
+        assert!(
+            crate::take_actions().is_empty(),
+            "守卫之后动作队列必须仍然是空的"
+        );
+    }
+
+    // ------------------------------------------------------- Group 6：新图案
+
+    use windows::Win32::UI::Accessibility::{ScrollAmount_NoAmount, ScrollAmount_SmallIncrement};
+
+    /// 按钮 + 单选钮 + 内容溢出的分组：一次覆盖 Invoke / SelectionItem / Scroll。
+    fn pattern_snapshot() -> Snapshot {
+        let mut snap = Snapshot::default();
+        snap.elements.push(Element {
+            id: 0,
+            parent: None,
+            key: String::new(),
+            name: "Test Window".into(),
+            role: Role::Window,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: Rect::new(0.0, 0.0, 800.0, 600.0),
+            children: vec![1],
+        });
+        snap.elements.push(Element {
+            id: 1,
+            parent: Some(0),
+            key: "group:scroll".into(),
+            name: "List".into(),
+            role: Role::Group,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: Rect::new(0.0, 0.0, 60.0, 40.0),
+            children: vec![2, 3],
+        });
+        snap.elements.push(Element {
+            id: 2,
+            parent: Some(1),
+            key: "button:ok".into(),
+            name: "OK".into(),
+            role: Role::Button,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+            children: vec![],
+        });
+        snap.elements.push(Element {
+            id: 3,
+            parent: Some(1),
+            key: "radio:a".into(),
+            name: "A".into(),
+            role: Role::RadioButton,
+            toggle: Some(ToggleState::On),
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: Rect::new(10.0, 60.0, 20.0, 20.0),
+            children: vec![],
+        });
+        snap
+    }
+
+    /// 读一个 double 属性。
+    fn f64_of(p: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> f64 {
+        let v = prop(p, id);
+        f64::try_from(&v).expect("该属性应当是 VT_R8")
+    }
+
+    /// 读一个 `VT_R8 | VT_ARRAY` 属性（ClickablePoint = 两个 double）。
+    fn f64_array_of(p: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> Vec<f64> {
+        let v = prop(p, id);
+        // SAFETY：属性由本 crate 造的 SAFEARRAY，`v` 活着时数据有效。
+        unsafe {
+            let arr = v.Anonymous.Anonymous.Anonymous.parray;
+            assert!(!arr.is_null(), "该属性应当是 SAFEARRAY");
+            let lb = SafeArrayGetLBound(arr, 1).expect("下界");
+            let ub = SafeArrayGetUBound(arr, 1).expect("上界");
+            let n = (ub - lb + 1) as usize;
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            assert!(SafeArrayAccessData(arr, &mut data).is_ok(), "取数据指针");
+            assert!(!data.is_null());
+            let out = std::slice::from_raw_parts(data as *const f64, n).to_vec();
+            let _ = SafeArrayUnaccessData(arr);
+            // 不销毁 arr：`v` 析构时会 VariantClear。
+            out
+        }
+    }
+
+    #[test]
+    fn invoke_and_selection_item_peers_are_exposed_for_tappable_controls() {
+        let _g = crate::test_lock::guard();
+        crate::publish(pattern_snapshot());
+        let _ = crate::take_actions();
+
+        let button = provider_for(Some("button:ok".to_string()));
+        let invoke = unsafe { button.GetPatternProvider(UIA_InvokePatternId) }
+            .expect("按钮应当有 Invoke 图案")
+            .cast::<IInvokeProvider>()
+            .expect("QI 到 Invoke 图案接口");
+        // SAFETY：COM 调用。
+        unsafe { invoke.Invoke() }.expect("Invoke 应当成功");
+        assert_eq!(
+            crate::take_actions(),
+            vec![crate::Action::Invoke("button:ok".into())]
+        );
+
+        let radio = provider_for(Some("radio:a".to_string()));
+        let selection = unsafe { radio.GetPatternProvider(UIA_SelectionItemPatternId) }
+            .expect("单选钮应当有 SelectionItem 图案")
+            .cast::<ISelectionItemProvider>()
+            .expect("QI 到 SelectionItem 图案接口");
+        // SAFETY：COM 调用。
+        assert!(unsafe { selection.IsSelected() }
+            .expect("应当有选中态")
+            .as_bool());
+        // SAFETY：COM 调用。
+        unsafe { selection.Select() }.expect("Select 应当成功");
+        assert_eq!(
+            crate::take_actions(),
+            vec![crate::Action::Select("radio:a".into())]
+        );
+
+        // 两套图案不能串台：按钮没有 SelectionItem，单选钮没有 Invoke。
+        let (hr, out) = get_pattern_provider_raw(&button, UIA_SelectionItemPatternId);
+        assert_no_element(hr, out);
+        let (hr, out) = get_pattern_provider_raw(&radio, UIA_InvokePatternId);
+        assert_no_element(hr, out);
+
+        assert!(bool_of(&button, UIA_IsInvokePatternAvailablePropertyId));
+        assert!(bool_of(
+            &radio,
+            UIA_IsSelectionItemPatternAvailablePropertyId
+        ));
+    }
+
+    #[test]
+    fn scroll_peer_is_exposed_only_on_overflowing_containers() {
+        let _g = crate::test_lock::guard();
+        crate::publish(pattern_snapshot());
+
+        let group = provider_for(Some("group:scroll".to_string()));
+        let scroll = unsafe { group.GetPatternProvider(UIA_ScrollPatternId) }
+            .expect("内容溢出的容器应当有 Scroll 图案")
+            .cast::<IScrollProvider>()
+            .expect("QI 到 Scroll 图案接口");
+        // SAFETY：COM 调用。
+        assert!(unsafe { scroll.VerticallyScrollable() }
+            .expect("应当可读")
+            .as_bool());
+        // SAFETY：COM 调用。
+        assert!(!unsafe { scroll.HorizontallyScrollable() }
+            .expect("应当可读")
+            .as_bool());
+
+        // 内容没溢出的按钮 ⇒ 成功 + NULL，不能报「可滚动」。
+        let button = provider_for(Some("button:ok".to_string()));
+        let (hr, out) = get_pattern_provider_raw(&button, UIA_ScrollPatternId);
+        assert_no_element(hr, out);
+    }
+
+    #[test]
+    fn scroll_pattern_properties_report_viewport_geometry() {
+        let _g = crate::test_lock::guard();
+        crate::publish(pattern_snapshot());
+        let group = provider_for(Some("group:scroll".to_string()));
+
+        assert!(bool_of(&group, UIA_IsScrollPatternAvailablePropertyId));
+        assert!(bool_of(&group, UIA_ScrollVerticallyScrollablePropertyId));
+        assert!(!bool_of(&group, UIA_ScrollHorizontallyScrollablePropertyId));
+        // 容器高 40、内容高 80（孩子到 y=80） ⇒ 可视比例 50%。
+        assert_eq!(f64_of(&group, UIA_ScrollVerticalViewSizePropertyId), 50.0);
+        assert_eq!(
+            f64_of(&group, UIA_ScrollHorizontalViewSizePropertyId),
+            100.0
+        );
+        assert_eq!(
+            f64_of(&group, UIA_ScrollVerticalScrollPercentPropertyId),
+            0.0
+        );
+    }
+
+    #[test]
+    fn scroll_actions_queue_requests_for_the_host() {
+        let _g = crate::test_lock::guard();
+        crate::publish(pattern_snapshot());
+        let group = provider_for(Some("group:scroll".to_string()));
+        let scroll = unsafe { group.GetPatternProvider(UIA_ScrollPatternId) }
+            .expect("应当有 Scroll 图案")
+            .cast::<IScrollProvider>()
+            .expect("QI 到 Scroll 图案接口");
+        let _ = take_scroll_requests();
+
+        // SAFETY：COM 调用。
+        unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallIncrement) }
+            .expect("Scroll 应当成功");
+        assert_eq!(pending_scroll_requests(), 1);
+        assert_eq!(
+            take_scroll_requests(),
+            vec![ScrollRequest::ByAmount {
+                key: "group:scroll".into(),
+                horizontal: ScrollAmount_NoAmount.0,
+                vertical: ScrollAmount_SmallIncrement.0,
+            }]
+        );
+        assert!(take_scroll_requests().is_empty(), "取走即清空");
+
+        // SAFETY：COM 调用。
+        unsafe { scroll.SetScrollPercent(-1.0, 50.0) }.expect("SetScrollPercent 应当成功");
+        assert_eq!(
+            take_scroll_requests(),
+            vec![ScrollRequest::ToPercent {
+                key: "group:scroll".into(),
+                horizontal: -1.0,
+                vertical: 50.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn synthetic_keys_cannot_queue_scroll_requests() {
+        let _g = crate::test_lock::guard();
+        crate::publish(pattern_snapshot());
+        let synthetic = format!("{}7", crate::rules::SYNTHETIC_KEY_PREFIX);
+        let p = provider_for(Some(synthetic));
+        let scroll = p
+            .cast::<IScrollProvider>()
+            .expect("元素对象自己实现 IScrollProvider");
+        let _ = take_scroll_requests();
+
+        // SAFETY：COM 调用。
+        assert!(
+            unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount) }.is_err(),
+            "合成 key 不该能排滚动请求"
+        );
+        // SAFETY：COM 调用。
+        assert!(
+            unsafe { scroll.SetScrollPercent(0.0, 0.0) }.is_err(),
+            "合成 key 不该能排滚动请求"
+        );
+        assert!(take_scroll_requests().is_empty());
+    }
+
+    #[test]
+    fn keyboard_focusable_matches_the_set_focus_guard() {
+        let _g = crate::test_lock::guard();
+        crate::publish(pattern_snapshot());
+        assert!(bool_of(
+            &provider_for(Some("button:ok".to_string())),
+            UIA_IsKeyboardFocusablePropertyId
+        ));
+        // 窗口根也该报可聚焦（宿主是 HWND 窗口）。
+        assert!(bool_of(
+            &provider_for(None),
+            UIA_IsKeyboardFocusablePropertyId
+        ));
+
+        // 合成 key 在 SetFocus 里被拒 ⇒ 这里也不能宣称可聚焦。
+        let mut snap = pattern_snapshot();
+        let synthetic = format!("{}7", crate::rules::SYNTHETIC_KEY_PREFIX);
+        snap.elements[2].key = synthetic.clone();
+        crate::publish(snap);
+        assert!(!bool_of(
+            &provider_for(Some(synthetic)),
+            UIA_IsKeyboardFocusablePropertyId
+        ));
+    }
+
+    #[test]
+    fn clickable_point_is_the_center_of_the_element_rect() {
+        let _g = crate::test_lock::guard();
+        crate::publish(sample_snapshot(ToggleState::Off));
+        let p = provider_for(Some("check:alpha".to_string()));
+        // 矩形 (10,20)-(32,42) ⇒ 中心 (21,31)。
+        assert_eq!(
+            f64_array_of(&p, UIA_ClickablePointPropertyId),
+            vec![21.0, 31.0]
+        );
+    }
+
+    #[test]
+    fn toggle_change_events_pick_the_right_uia_event() {
+        let snap = sample_snapshot(ToggleState::Off);
+        assert_eq!(
+            toggle_change_events(&snap.elements[2], ToggleState::On),
+            vec![ToggleChangeEvent::ToggleState],
+            "复选框走 ToggleToggleState"
+        );
+
+        let mut radio = snap.elements[2].clone();
+        radio.role = Role::RadioButton;
+        assert_eq!(
+            toggle_change_events(&radio, ToggleState::Off),
+            vec![ToggleChangeEvent::SelectionItemIsSelected]
+        );
+        assert_eq!(
+            toggle_change_events(&radio, ToggleState::On),
+            vec![
+                ToggleChangeEvent::SelectionItemIsSelected,
+                ToggleChangeEvent::SelectionItemElementSelected
+            ],
+            "单选钮新选中要额外抛 ElementSelected"
+        );
+    }
+
+    #[test]
+    fn property_change_event_raises_are_scoped_to_live_keys() {
+        let _g = crate::test_lock::guard();
+        let mut snap = pattern_snapshot();
+        let synthetic = format!("{}7", crate::rules::SYNTHETIC_KEY_PREFIX);
+        snap.elements.push(Element {
+            id: 4,
+            parent: Some(1),
+            key: synthetic.clone(),
+            name: "synth".into(),
+            role: Role::Button,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: Rect::new(0.0, 0.0, 5.0, 5.0),
+            children: vec![],
+        });
+        crate::publish(snap);
+
+        let property = windows::Win32::UI::Accessibility::UIA_IsEnabledPropertyId;
+        let old = VARIANT::from(true);
+        let new = VARIANT::from(false);
+        assert!(!raise_property_changed_for(
+            "check:gone",
+            property,
+            &old,
+            &new
+        ));
+        assert!(!raise_property_changed_for(
+            &synthetic, property, &old, &new
+        ));
+        assert!(!raise_focus_changed("check:gone"));
+        assert!(!raise_focus_changed(&synthetic));
+        assert!(!raise_toggle_state_changed(
+            "check:gone",
+            ToggleState::Off,
+            ToggleState::On
+        ));
+
+        // 存在的 key：走完整 COM 抛出路径。这里只要求不 panic，
+        // 不声称客户端/屏读器已经收到（那需要真机人工验证）。
+        let _ = raise_property_changed_for("button:ok", property, &old, &new);
+        let _ = raise_focus_changed("button:ok");
+        let _ = raise_toggle_state_changed("radio:a", ToggleState::Off, ToggleState::On);
     }
 }

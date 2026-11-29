@@ -39,7 +39,7 @@
 //! ⚠️ 阈值是**物理像素**。指南的「接触几何」一节指出：指尖的接触区域
 //! 大于单一 x-y 坐标 —— 所以容差就是那圈「手指比针尖粗」的补偿。
 
-use super::pointer::{PointerEvent, PointerPhase};
+use super::pointer::{PointerEvent, PointerPhase, PointerSource};
 
 /// 轻点位移容差（物理 px）。
 pub const TAP_SLOP_PX: f32 = 10.0;
@@ -56,6 +56,13 @@ pub const DOUBLE_TAP_INTERVAL_MS: u64 = 300;
 /// 双击两次落点之间的最大距离（px）。
 pub const DOUBLE_TAP_SLOP_PX: f32 = 24.0;
 
+/// 双指轻点（RightTap）两次抬起之间的最大间隔（ms）。
+///
+/// 两根手指要几乎是「同时抬」才算一次右键，而不是两次独立的轻点。100 ms
+/// 比 [`DOUBLE_TAP_INTERVAL_MS`] 更紧：前者是**同一时刻的两根手指**，后者是
+/// **先后两次点击**。
+pub const RIGHT_TAP_MAX_GAP_MS: u64 = 100;
+
 /// 一次静态手势的产出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticGesture {
@@ -63,6 +70,10 @@ pub enum StaticGesture {
     Tapped,
     /// 双击（两次轻点，间隔与距离都在窗口内）。
     DoubleTapped,
+    /// 双指轻点（两根手指同时按下、几乎同时干净抬起）—— 触控版的右键。
+    ///
+    /// 与单指轻点互斥：构成 RightTap 的两根手指**都不**产出 `Tapped`。
+    RightTap,
     /// 长按（按住超过 [`HOLD_DURATION_MS`] 且没挪动）。
     Holding,
 }
@@ -72,6 +83,11 @@ pub enum StaticGesture {
 pub(crate) struct StaticGestures {
     /// 主指针按下时的状态。
     active: Option<Active>,
+    /// 第二根**同时按下**的手指（仅触摸来源）。它让「两根手指一起轻点」
+    /// 成为 RightTap 候选；不参与单指轻点判据。
+    secondary: Option<Active>,
+    /// 一根已干净抬起、等待另一根抬起以判定 RightTap。
+    right: Option<RightTapCandidate>,
     /// 上一次轻点（用于双击判定）。
     last_tap: Option<TapRecord>,
     /// 本次按下已经报过长按（长按只报一次）。
@@ -95,6 +111,15 @@ struct TapRecord {
     up_ms: u64,
 }
 
+/// 双指轻点的「先抬一根、等后一根」状态。
+#[derive(Clone, Copy)]
+struct RightTapCandidate {
+    /// 先抬起那一根的落点与时刻。
+    first: TapRecord,
+    /// 仍在下的那一根；它的 Move 仍要能毁掉这次轻点。
+    remaining: Active,
+}
+
 impl StaticGestures {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -115,30 +140,99 @@ impl StaticGestures {
                         down_ms: ev.time_ms,
                         moved: false,
                     });
+                } else if self.secondary.is_none()
+                    && ev.source == PointerSource::Touch
+                    && self.active.map(|a| a.id != ev.id).unwrap_or(false)
+                {
+                    // 第二根**同时按下**的触摸手指 ⇒ RightTap 候选。
+                    // 单指轻点策略（本文件头的「不按手指数区分操作」）不变：
+                    // 只有构成一个干净的双指轻点时才会产出新变体。
+                    self.secondary = Some(Active {
+                        id: ev.id,
+                        x: ev.x,
+                        y: ev.y,
+                        down_ms: ev.time_ms,
+                        moved: false,
+                    });
                 }
                 self.held_reported = false;
                 None
             }
             PointerPhase::Move => {
                 if let Some(active) = self.active.as_mut() {
-                    if active.id == ev.id && !active.moved {
-                        let dx = ev.x - active.x;
-                        let dy = ev.y - active.y;
-                        if (dx * dx + dy * dy).sqrt() > TAP_SLOP_PX {
-                            active.moved = true;
-                        }
-                    }
+                    mark_moved(active, ev);
+                }
+                if let Some(sec) = self.secondary.as_mut() {
+                    mark_moved(sec, ev);
+                }
+                if let Some(right) = self.right.as_mut() {
+                    mark_moved(&mut right.remaining, ev);
                 }
                 None
             }
             PointerPhase::Up => {
+                // 候选已成形：等待中的那根抬起 ⇒ 判定 RightTap。
+                if let Some(right) = self.right.take() {
+                    if right.remaining.id == ev.id {
+                        let gap = ev.time_ms.saturating_sub(right.first.up_ms);
+                        let clean = !right.remaining.moved
+                            && ev.time_ms.saturating_sub(right.remaining.down_ms)
+                                <= TAP_MAX_DURATION_MS
+                            && gap <= RIGHT_TAP_MAX_GAP_MS;
+                        // 双指轻点不喂单指双击窗口。
+                        self.last_tap = None;
+                        return if clean {
+                            Some(StaticGesture::RightTap)
+                        } else {
+                            None
+                        };
+                    }
+                    // 不是等待中的手指：恢复候选，别把它弄丢。
+                    self.right = Some(right);
+                }
+
                 let active = self.active.take()?;
                 if active.id != ev.id {
-                    // 不是主指针抬起（多指场景）：主指针还在，别动它。
+                    // **第二根先抬**：主键还在，交给 RightTap 候选收口。
+                    if let Some(sec) = self.secondary.take() {
+                        if sec.id == ev.id {
+                            if both_clean(&active, &sec, ev.time_ms) {
+                                self.right = Some(RightTapCandidate {
+                                    first: TapRecord {
+                                        x: ev.x,
+                                        y: ev.y,
+                                        up_ms: ev.time_ms,
+                                    },
+                                    remaining: active,
+                                });
+                            } else {
+                                self.last_tap = None;
+                                self.active = Some(active);
+                            }
+                            return None;
+                        }
+                        self.secondary = Some(sec);
+                    }
                     self.active = Some(active);
                     return None;
                 }
-                // 取消/长按都不算轻点。
+                // **主指针先抬**：第二根还在，同样交给 RightTap 候选。
+                if let Some(sec) = self.secondary.take() {
+                    if both_clean(&active, &sec, ev.time_ms) {
+                        self.right = Some(RightTapCandidate {
+                            first: TapRecord {
+                                x: ev.x,
+                                y: ev.y,
+                                up_ms: ev.time_ms,
+                            },
+                            remaining: sec,
+                        });
+                    } else {
+                        self.last_tap = None;
+                    }
+                    return None;
+                }
+                // 单指策略（保持不变）。
                 if active.moved {
                     self.last_tap = None;
                     return None;
@@ -173,17 +267,33 @@ impl StaticGestures {
                     Some(StaticGesture::Tapped)
                 }
             }
-            PointerPhase::Cancel => {
-                // 取消 ⇒ 这一下**不算数**：清掉轻点窗口（用户是被系统抢走的，
-                // 后续的轻点与它无关）。
-                if self.active.map(|a| a.id == ev.id).unwrap_or(false) {
+            PointerPhase::Cancel | PointerPhase::CaptureLost => {
+                // 取消 / 捕获丢失 ⇒ 这一下**不算数**：清掉轻点窗口（用户是被
+                // 系统抢走的，后续的轻点与它无关）。两者都按 Cancel 语义回滚，
+                // 但路由层会给出不同的事件（见 RoutedEvent::CaptureLost）。
+                let tracked = self.active.map(|a| a.id == ev.id).unwrap_or(false)
+                    || self.secondary.map(|a| a.id == ev.id).unwrap_or(false)
+                    || self.right.map(|r| r.remaining.id == ev.id).unwrap_or(false);
+                if tracked {
                     self.active = None;
+                    self.secondary = None;
+                    self.right = None;
                     self.held_reported = false;
                     self.last_tap = None;
                 }
                 None
             }
         }
+    }
+
+    /// 掌面命中时清掉全部轻点状态：这一轮接触**一律不算** Tap / DoubleTap。
+    pub(crate) fn clear_tap_state(&mut self) {
+        self.active = None;
+        self.secondary = None;
+        self.right = None;
+        self.last_tap = None;
+        // 防止掌面按住不动时 tick 报出长按。
+        self.held_reported = true;
     }
 
     /// 每帧调用：检查主指针是否已经按住够久，够久则报一次长按。
@@ -198,6 +308,10 @@ impl StaticGestures {
         if self.held_reported {
             return None;
         }
+        // 两根手指同时按着是 RightTap 候选（或一次操作），不是长按。
+        if self.secondary.is_some() || self.right.is_some() {
+            return None;
+        }
         let active = self.active.as_ref()?;
         if active.moved {
             return None;
@@ -208,6 +322,26 @@ impl StaticGestures {
         self.held_reported = true;
         Some(StaticGesture::Holding)
     }
+}
+
+/// 位移超出轻点容差 ⇒ 这根手指不再是轻点候选。
+fn mark_moved(active: &mut Active, ev: PointerEvent) {
+    if active.id != ev.id || active.moved {
+        return;
+    }
+    let dx = ev.x - active.x;
+    let dy = ev.y - active.y;
+    if (dx * dx + dy * dy).sqrt() > TAP_SLOP_PX {
+        active.moved = true;
+    }
+}
+
+/// 两根手指都干净地按下/停留 ⇒ 可以进入 RightTap 候选。
+fn both_clean(a: &Active, b: &Active, up_ms: u64) -> bool {
+    !a.moved
+        && !b.moved
+        && up_ms.saturating_sub(a.down_ms) <= TAP_MAX_DURATION_MS
+        && up_ms.saturating_sub(b.down_ms) <= TAP_MAX_DURATION_MS
 }
 
 #[cfg(test)]

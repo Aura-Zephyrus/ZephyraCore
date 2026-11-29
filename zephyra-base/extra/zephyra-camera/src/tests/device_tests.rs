@@ -439,6 +439,35 @@ fn adaptive_selection_scales_with_utilization() {
 }
 
 #[test]
+fn adaptive_selection_sanitizes_non_finite_utilization() {
+    let list = formats(&[
+        (640, 480, PixelFormat::Nv12, 15),
+        (1280, 720, PixelFormat::Nv12, 30),
+        (1920, 1080, PixelFormat::Nv12, 30),
+    ]);
+    let policy = AdaptivePolicy {
+        min_fps: 15,
+        max_fps: 30,
+        min_pixels: 0,
+        max_pixels: 0,
+        scale_up_below: 0.5,
+        scale_down_above: 1.0,
+        cooldown_frames: 10,
+        exploration_frames: 5,
+        scale_up_proving_frames: 10,
+        prefer_nv12: true,
+    };
+    let highest = select_adaptive_format(&list, &policy, 0.0).expect("idle picks highest tier");
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let chosen = select_adaptive_format(&list, &policy, value).expect("sanitized");
+        assert_eq!(
+            chosen, highest,
+            "non-finite utilization must not silently pick the lowest tier"
+        );
+    }
+}
+
+#[test]
 fn device_index_default_and_equality() {
     assert_eq!(DeviceIndex::default(), DeviceIndex::Index(0));
     assert_eq!(DeviceIndex::from(3u32), DeviceIndex::Index(3));

@@ -25,6 +25,76 @@ pub struct AppConfig {
     /// That is what makes a named definition a *delta* rather than a complete
     /// copy — adding one new knob does not force every profile to restate it.
     pub windows: HashMap<String, WindowProfile>,
+    /// Parallel-runtime settings (WP1-CONFIG). Missing section ⇒ disabled, so
+    /// projects written before this field keep the exact serial behaviour.
+    pub parallel: ParallelConfig,
+}
+
+/// Parallel-runtime settings — the config-side mirror of
+/// [`zephyra_core::parallel::ParallelOptions`].
+///
+/// Defaults are deliberately conservative: **off**, worker count unresolved,
+/// threshold 64. A project that never writes a `parallel` section therefore
+/// gets byte-for-byte the old frame behaviour.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ParallelConfig {
+    /// Start the worker pool. `false` (default) keeps every core API serial.
+    pub enabled: bool,
+    /// Worker count. `None` (default) = `max(1, available_parallelism() - 1)`
+    /// as resolved by [`zephyra_core::parallel::ParallelOptions::effective_workers`].
+    pub workers: Option<usize>,
+    /// Suggested node-count threshold for "worth parallelising" (default 64).
+    /// The scheduler never reads it; callers decide before submitting work.
+    pub min_nodes: usize,
+}
+
+impl Default for ParallelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            workers: None,
+            min_nodes: 64,
+        }
+    }
+}
+
+impl ParallelConfig {
+    /// Convert config → core options, field for field (base → core direction).
+    ///
+    /// Debug builds honour `ZEPHYRA_PARALLEL=0|1` over the file value; release
+    /// builds compile the override away, so a shipped app cannot be flipped by
+    /// a stray environment variable (same contract as `ZEPHYRA_FRAMELESS`).
+    pub fn to_core(&self) -> zephyra_core::parallel::ParallelOptions {
+        #[allow(unused_mut)]
+        let mut options = zephyra_core::parallel::ParallelOptions {
+            enabled: self.enabled,
+            workers: self.workers,
+            min_nodes: self.min_nodes,
+        };
+        #[cfg(debug_assertions)]
+        apply_parallel_override(
+            &mut options,
+            std::env::var("ZEPHYRA_PARALLEL").ok().as_deref(),
+        );
+        options
+    }
+}
+
+/// Debug-only `ZEPHYRA_PARALLEL` override of [`ParallelConfig::to_core`].
+///
+/// Split out so the override is testable without mutating process-global
+/// environment (env-var tests race when the harness runs in parallel).
+#[cfg(debug_assertions)]
+fn apply_parallel_override(
+    options: &mut zephyra_core::parallel::ParallelOptions,
+    value: Option<&str>,
+) {
+    match value {
+        Some("1") => options.enabled = true,
+        Some("0") => options.enabled = false,
+        _ => {}
+    }
 }
 
 /// Window creation settings.

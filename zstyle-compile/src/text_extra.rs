@@ -13,10 +13,12 @@
 //!   single `Option<String>`. The full ordered list + generic fallback is kept
 //!   here so core can adopt it when multi-family fallback lands (manifest
 //!   item: promote this type to `zephyra-core/src/text_extra.rs`).
-//! * `FontStyle`, `FontStretch`, `TextTransform`, `WhiteSpace`, `TextStroke`
-//!   and `TextEmphasis` are stored with `PropertyValue::custom`. They are
-//!   deliberately renderer-pending (🔴): syntax and data land now, the shaper
-//!   fields that consume them do not exist yet.
+//! * `FontStyle`, `TextTransform` and `TextStroke` are **re-exported from
+//!   `zephyra_core::text`** (the canonical types in `zephyra-vector`). The same
+//!   `TypeId` is essential: `Node::text_style` reads them with `prop::<T>` and a
+//!   compiler-local mirror type would silently downcast to `None`.
+//! * `FontStretch`, `WhiteSpace` and `TextEmphasis` are still parser-local;
+//!   their renderer hooks are not part of this round.
 //! * `FontWeight`, `line-height`, `text-indent`, `tab-size`, `font-size-adjust`
 //!   reuse `Float`; `font-optical-sizing` and `text-decoration-color` reuse
 //!   `Bool` / `Color` / `Resource`; `text-decoration-line` and
@@ -24,34 +26,13 @@
 //!   through `PropertyValue::custom`.
 
 use cssparser::{Parser, Token};
-use zephyra_core::core::Color;
-use zephyra_core::property::PropertyValue;
 
-/// A colour literal or a theme-token reference.
-///
-/// `PropertyValue` already has one variant for each half; this type is used
-/// only inside the structured 🔴 values below, which need to keep the colour
-/// as a field.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ColorOrToken {
-    Color(Color),
-    Token(String),
-}
-
-impl ColorOrToken {
-    /// Turn the field back into a top-level property value.
-    pub fn into_value(self) -> PropertyValue {
-        match self {
-            ColorOrToken::Color(c) => PropertyValue::color(c),
-            ColorOrToken::Token(k) => PropertyValue::Resource(k.into()),
-        }
-    }
-
-    /// A fully transparent colour, used by `none` spellings.
-    pub fn transparent() -> Self {
-        ColorOrToken::Color(Color::rgba(0.0, 0.0, 0.0, 0.0))
-    }
-}
+/// Canonical payload types live in `zephyra-vector::text` (re-exported by core).
+/// Re-exporting instead of mirroring keeps `PropertyValue::custom`'s `TypeId`
+/// identical to the one `Node::text_style` downcasts to.
+pub use zephyra_core::text::{
+    FontStyle, TextStroke, TextStrokeColor as ColorOrToken, TextTransform,
+};
 
 /// The CSS generic-family keywords zstyle understands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,14 +168,6 @@ impl FontFamily {
     }
 }
 
-/// `font-style`. 🔴 needs a shaper field before it changes glyphs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontStyle {
-    Normal,
-    Italic,
-    Oblique,
-}
-
 /// `font-stretch`. Inventory family 12 (not a numbered gap). 🔴 variable-font
 /// width axis is not consumed by the shaper yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,15 +203,6 @@ impl FontStretch {
     }
 }
 
-/// `text-transform`. 🔴 needs a shaping pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextTransform {
-    None,
-    Capitalize,
-    Uppercase,
-    Lowercase,
-}
-
 /// `white-space`. 🔴 needs a layout wrapping/collapse pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhiteSpace {
@@ -248,13 +212,6 @@ pub enum WhiteSpace {
     PreWrap,
     PreLine,
     BreakSpaces,
-}
-
-/// `-webkit-text-stroke` / `text-stroke`. 🔴 needs glyph outline rasterization.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TextStroke {
-    pub width: f32,
-    pub color: ColorOrToken,
 }
 
 /// `text-emphasis` style half. 🔴 needs a shaper pass.

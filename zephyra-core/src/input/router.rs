@@ -22,25 +22,25 @@
 
 use crate::context::Context;
 use crate::core::Point;
-use crate::hit::{hit_test, HitResult, HitTestRequest};
+use crate::hit::{hit_test_with_min_target, HitResult, HitTestRequest};
 use crate::id::ElementKey;
 use crate::input::gesture::StaticGesture;
 use crate::input::manipulation::ManipulationDelta;
-use crate::input::pointer::{PointerEvent, PointerPhase};
+use crate::input::momentum::InertiaState;
+use crate::input::pointer::{PointerEvent, PointerMeta, PointerPhase, PointerSource};
 use crate::input::recognizer::{Gesture, Recognizer};
+use crate::input::state::InputObservability;
 
-/// 单个输入事件最多产出的路由事件数。
+/// 路由事件缓冲容量。
 ///
-/// 推导：一次 `Up` 至多产生
+/// 单个 `Up` 至多产出 4 条：`Release`、`Click`、一个静态手势、
+/// `ManipulationEnded`。但合成点击的批量路径（`on_pointer_batch`，
+/// Move+Down+Up 同帧喂入）会把三个相位的事件**累积到同一个缓冲**：
+/// `Press`(1) + `Up` 的 4 条 = 5，再留捏合手势余量，取 8。
 ///
-/// 1. `Release`（按下与抬起配对，恒有）；
-/// 2. `Click`（抬起落在按下那一节点上）；
-/// 3. 静态手势之一（`Tapped` / `DoubleTapped` / `Holding`）—— 互斥，至多一个；
-/// 4. 操作结束（`Manipulation` 的「结束」变体）。
-///
-/// 取 4 是**刚好够**：宁可多留一个空位，也不要在热路径上做长度检查后
-/// 静默丢弃事件（那会让一次点击消失且无从排查）。
-pub const MAX_EVENTS_PER_INPUT: usize = 4;
+/// 宁可多留空位，也不要在热路径上做长度检查后静默丢弃事件
+/// （那会让一次点击消失且无从排查）。
+pub const MAX_EVENTS_PER_INPUT: usize = 8;
 
 /// 一条路由结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +57,15 @@ pub enum RoutedEvent {
     },
     /// 点击：按下与抬起落在**同一**节点上。
     Click(ElementKey),
+    /// 捕获丢失（A06）：这根指针的捕获被系统/别的窗口接管。
+    ///
+    /// 与 `Release` **不同的路由事件**：它同样回滚按下态（`pressed` 被取走），
+    /// 但**不**合成 `Click`，也不会被误当成「用户松手」。宿主若要清拖拽预览，
+    /// 请单独监听本变体。
+    CaptureLost {
+        /// 丢失捕获时仍记在按下态里的节点。
+        pressed: ElementKey,
+    },
     /// 手势（捏合增量）。
     Gesture(Gesture),
     /// 静态手势（官方指南的「静态手势事件」一档）。
@@ -77,6 +86,10 @@ pub enum RoutedEvent {
         /// 平移速度（px/秒）。
         velocity_y: f32,
     },
+    /// 与 `ManipulationEnded` 同源产出的**可复用惯性状态**（框架半）。
+    ///
+    /// 宿主收到它即可每帧 `tick(dt)` 推进内容；边界/弹性由视图层负责。
+    Inertia(InertiaState),
 }
 
 /// 固定容量的事件缓冲。
@@ -124,7 +137,7 @@ impl RoutedEvents {
             debug_assert!(
                 false,
                 "路由事件超出 MAX_EVENTS_PER_INPUT={MAX_EVENTS_PER_INPUT}；\
-                 单个输入事件最多产生 1 条，出现 3 条说明状态机有 bug"
+                 批量点击最多产生 5 条，超出说明状态机有 bug"
             );
             return;
         }
@@ -172,6 +185,8 @@ pub struct InputRouter {
     revision: u64,
     /// 复用的命中测试结果，避免每次指针移动重新分配。
     hit: HitResult,
+    /// G4 桥字段的**真实**数据源；在事件路径上与按下态同步更新。
+    observability: InputObservability,
 }
 
 impl Default for InputRouter {
@@ -190,6 +205,7 @@ impl InputRouter {
             pressed_by_pointer: std::array::from_fn(|_| None),
             revision: 0,
             hit: HitResult::default(),
+            observability: InputObservability::new(),
         }
     }
 
@@ -287,9 +303,111 @@ impl InputRouter {
         self.recognizer.pointer_count()
     }
 
+    // ── 可观测状态（G4 桥字段的真实数据源）─────────────────────────
+
+    /// 只读的可观测快照。宿主把它逐字段抄进 `InputState`，桥再读 `InputState`。
+    #[inline]
+    pub fn observability(&self) -> &InputObservability {
+        &self.observability
+    }
+
+    /// 活跃指针数（8 槽指针表）。
+    #[inline]
+    pub fn active_pointers(&self) -> usize {
+        self.observability.active_pointers
+    }
+
+    /// `Cancel` 累计数（A19），与捕获丢失分开。
+    #[inline]
+    pub fn cancelled_count(&self) -> usize {
+        self.observability.cancelled_count
+    }
+
+    /// 终态 `CaptureLost` 累计数（A06）。
+    #[inline]
+    pub fn capture_lost_count(&self) -> usize {
+        self.observability.capture_lost_count
+    }
+
+    /// 掌面启发式压掉的接触点数。
+    #[inline]
+    pub fn palm_rejected_count(&self) -> usize {
+        self.observability.palm_rejected_count
+    }
+
+    /// 最近一次静态手势。
+    #[inline]
+    pub fn last_gesture(&self) -> Option<StaticGesture> {
+        self.observability.last_gesture
+    }
+
+    /// 最近一次非空闲操作增量。
+    #[inline]
+    pub fn last_manipulation(&self) -> Option<ManipulationDelta> {
+        self.observability.last_manipulation
+    }
+
+    /// 最近一次操作结束交接出的惯性（含速度 px/秒）。
+    #[inline]
+    pub fn last_inertia(&self) -> Option<InertiaState> {
+        self.observability.last_inertia
+    }
+
+    /// 行为焦点 key（由 Group 2 宿主写入）。
+    #[inline]
+    pub fn focused_key(&self) -> Option<&ElementKey> {
+        self.observability.focused_key.as_ref()
+    }
+
+    /// 宿主在焦点变化时写入行为焦点 key。核心不猜测焦点 —— `None` 一直保持
+    /// `None`，桥据此报 `null` 而不是假值。
+    #[inline]
+    pub fn set_focused_key(&mut self, key: Option<ElementKey>) {
+        self.observability.focused_key = key;
+    }
+
+    /// 某根指针的元数据（sidecar；不占 `PointerEvent` 的 40 字节）。
+    #[inline]
+    pub fn pointer_meta(&self, id: u64) -> Option<PointerMeta> {
+        self.recognizer.pointer_meta(id)
+    }
+
+    /// 全部活跃指针的元数据（零分配迭代）。
+    #[inline]
+    pub fn pointer_metas(&self) -> impl Iterator<Item = PointerMeta> + '_ {
+        self.recognizer.pointer_metas()
+    }
+
+    /// 掌面拒绝是否仍在锁存。
+    #[inline]
+    pub fn palm_active(&self) -> bool {
+        self.recognizer.palm_active()
+    }
+
     /// 最近一次命中测试的结果（复用缓冲，勿长期持有）。
     pub fn last_hit(&self) -> &HitResult {
         &self.hit
+    }
+
+    /// 快速路径命中测试：若目标 key 与上一次悬停/命中的 key 一致，直接返回缓存的 HitResult。
+    /// 用于合成点击等已知目标的场景，避免全树 walk。
+    pub fn hit_test_key(
+        &self,
+        key: &ElementKey,
+        _root: &crate::node::Node,
+        _ctx: Context<'_>,
+    ) -> Option<HitResult> {
+        if self.hovered.as_ref() == Some(key) {
+            // 缓存命中：上一次悬停就是目标，直接复用 hit 结果
+            return Some(self.hit.clone());
+        }
+        if let Some(pressed) = self.pressed.as_ref() {
+            if pressed == key {
+                // 按下态捕获的 key，也直接复用
+                return Some(self.hit.clone());
+            }
+        }
+        None // 缓存未命中，调用方需回退到完整 hit_test
     }
 
     /// 全量复位（窗口失焦等异常恢复路径）。
@@ -303,6 +421,8 @@ impl InputRouter {
         self.pressed_by_pointer = std::array::from_fn(|_| None);
         self.revision += 1;
         self.hit.clear();
+        // 累计计数器保留（诊断量），瞬时状态清空。
+        self.observability.reset_transient();
     }
 
     /// 处理一个指针事件，产出路由结果。
@@ -318,26 +438,105 @@ impl InputRouter {
     ) {
         out.clear();
         let gesture = self.recognizer.on_pointer(ev);
+        self.update_observability(ev, &gesture);
+        let target = Self::hit_target(root, ev, ctx, &mut self.hit);
+        self.apply_phase(ev, target, gesture, out);
+    }
 
+    /// 合成点击快路径：同一坐标上的多个指针事件共用**一次**全树命中测试。
+    ///
+    /// 宿主的 `inject_click` 会把 Move / Down / Up 三个事件在同一坐标连续喂进来。
+    /// 逐条走 `on_pointer` 意味着三次 `hit_test` 全树 walk；这三个事件的命中目标
+    /// 必然相同（同一帧、同一坐标、树没变），所以这里只走一次 walk，随后把每个
+    /// 相位喂给同一个命中结果。手势识别器仍按事件逐条调用，行为与逐条调用一致。
+    pub fn on_pointer_batch<const N: usize>(
+        &mut self,
+        root: &crate::node::Node,
+        events: [PointerEvent; N],
+        ctx: Context<'_>,
+        out: &mut RoutedEvents,
+    ) {
+        out.clear();
+        // 所有事件同坐标 ⇒ 命中结果一致；用第一个事件的点做唯一一次 walk。
+        let target = Self::hit_target(root, events[0], ctx, &mut self.hit);
+        for ev in events {
+            let gesture = self.recognizer.on_pointer(ev);
+            self.update_observability(ev, &gesture);
+            self.apply_phase(ev, target.clone(), gesture, out);
+        }
+    }
+
+    /// 把识别结果落成真实计数器 / 状态（与按下态同一事件路径）。
+    fn update_observability(&mut self, ev: PointerEvent, g: &Gesture) {
+        // 先取指针数，避免同时借用 self.recognizer 与 self.observability。
+        let pointers = self.recognizer.pointer_count();
+        let o = &mut self.observability;
+        o.active_pointers = pointers;
+        match ev.phase {
+            PointerPhase::Cancel => o.cancelled_count += 1,
+            PointerPhase::CaptureLost => o.capture_lost_count += 1,
+            _ => {}
+        }
+        if let Some(sg) = g.static_gesture {
+            o.last_gesture = Some(sg);
+        }
+        if let Some(delta) = g.manipulation {
+            if !delta.is_idle() {
+                o.last_manipulation = Some(delta);
+            }
+        }
+        if let Some((vx, vy)) = g.manipulation_ended {
+            o.last_inertia = Some(InertiaState::from_manipulation_end(vx, vy));
+        }
+        if g.palm_rejected_contacts > 0 {
+            o.palm_rejected_count += g.palm_rejected_contacts as usize;
+        }
+    }
+
+    fn hit_target(
+        root: &crate::node::Node,
+        ev: PointerEvent,
+        ctx: Context<'_>,
+        hit: &mut HitResult,
+    ) -> Option<(ElementKey, crate::core::Rect)> {
         // 命中测试对三相位都需要：Down 要找按下目标，Move 要更新悬停，
         // Up 要知道松开了没有（可能已在控件外）。指针离开窗口时位置可能无意义，
         // 但 Move 事件一定带位置，Down/Up 也带，所以这里不需要额外的存在性判断。
-        let hit_any = hit_test(
+        // A26：触控命中热区按「最小可触摸目标」扩大，鼠标/笔维持视觉矩形。
+        // 当前核心布局单位 = 物理像素，故 scale 记 1.0；宿主 scale 接线属于
+        // 后续分组，接口在这里已经留出（touch_px(epx, scale)）。
+        let min_target = if ev.source == PointerSource::Touch {
+            Some(crate::responsive::touch_px(
+                crate::responsive::TOUCH_MIN_EPX,
+                1.0,
+            ))
+        } else {
+            None
+        };
+        let hit_any = hit_test_with_min_target(
             root,
             HitTestRequest {
                 point: Point::new(ev.x, ev.y),
             },
             ctx,
-            &mut self.hit,
+            hit,
+            min_target,
         );
-        let target = if hit_any {
-            self.hit
-                .target()
+        if hit_any {
+            hit.target()
                 .and_then(|n| n.id.clone().map(|id| (id, n.rect)))
         } else {
             None
-        };
+        }
+    }
 
+    fn apply_phase(
+        &mut self,
+        ev: PointerEvent,
+        target: Option<(ElementKey, crate::core::Rect)>,
+        gesture: Gesture,
+        out: &mut RoutedEvents,
+    ) {
         match ev.phase {
             PointerPhase::Down => {
                 if let Some((id, _)) = &target {
@@ -380,7 +579,9 @@ impl InputRouter {
                         pressed: pressed.clone(),
                         released: released.clone(),
                     });
-                    if same {
+                    // ⚠ 掌面拒绝：接触被判低置信度时**不**合成点击。
+                    // Release 仍然要发（否则控件卡在按下态），只是这「一下」不算。
+                    if same && !gesture.low_confidence {
                         out.push(RoutedEvent::Click(pressed.clone()));
                     }
                     // 静态手势：轻点 / 双击 / 长按（官方指南的「静态手势事件」）。
@@ -388,8 +589,12 @@ impl InputRouter {
                     // ⚠ 判据里已经含了「位移容差」与「时长上限」—— 所以在按钮上
                     // 按住不动 800 ms 再松开：产出 `Click`（按下抬起同节点），
                     // 但**不**产出 `Tapped`（超时了）。这正是指南要的区分。
-                    if let (Some(gesture), Some((id, _))) = (gesture.static_gesture, &target) {
-                        out.push(RoutedEvent::Static(gesture, id.clone()));
+                    if !gesture.low_confidence {
+                        if let (Some(static_gesture), Some((id, _))) =
+                            (gesture.static_gesture, &target)
+                        {
+                            out.push(RoutedEvent::Static(static_gesture, id.clone()));
+                        }
                     }
                     // ⚠️ `pressed` 被清空同样要 `revision++`。
                     //
@@ -436,6 +641,20 @@ impl InputRouter {
                     self.revision += 1;
                 }
             }
+            PointerPhase::CaptureLost => {
+                // ⚠ 捕获丢失与取消**不同**：同样回滚按下态，但产出的是独立事件。
+                // 绝不产出 Click / Static —— 那会把「窗口接管了这根指针」
+                // 误判成用户完成了一次点击。MCP 的 `touch cancel` 走的是上面的
+                // Cancel 分支（A19），不是这里。
+                if let Some(pressed) = self.take_pressed_for(ev.id) {
+                    out.push(RoutedEvent::CaptureLost { pressed });
+                    self.revision += 1;
+                }
+                if !ev.source.can_hover() && self.hovered.is_some() {
+                    self.hovered = None;
+                    self.revision += 1;
+                }
+            }
         }
 
         // 手势与 hover/press 是两条正交通道：捏合时也要出悬停变化，
@@ -455,6 +674,11 @@ impl InputRouter {
                 velocity_x: vx,
                 velocity_y: vy,
             });
+            // 同一交接点产出可复用惯性状态：宿主不必再自己换算 px/秒 → px/帧。
+            // 这是框架的那一半；边界弹性留给视图/OS。
+            let inertia = InertiaState::from_manipulation_end(vx, vy);
+            self.observability.last_inertia = Some(inertia);
+            out.push(RoutedEvent::Inertia(inertia));
         }
     }
 
@@ -469,6 +693,7 @@ impl InputRouter {
     /// 位置可能已经因为抖动偏了几像素。
     pub fn tick(&mut self, time_ms: u64) -> Option<(StaticGesture, ElementKey)> {
         let gesture = self.recognizer.tick(time_ms)?;
+        self.observability.last_gesture = Some(gesture);
         let pressed = self.pressed.clone()?;
         Some((gesture, pressed))
     }

@@ -22,7 +22,7 @@
 
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::Once;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use windows::core::PCWSTR;
@@ -204,15 +204,71 @@ pub struct DxDevice {
     com_initialized: bool,
 }
 
-pub(crate) static MF_INIT: Once = Once::new();
+/// Media Foundation 初始化状态。
+///
+/// 旧的 `Once` + `let _ = MFStartup(...)` 会永久吞掉初始化失败：一旦 MFStartup
+/// 失败，后续所有 `DxDevice::new` 都在错误前提下继续。这里缓存成功结果，
+/// 失败只记录最近一次错误并允许下一次调用重试；错误从 `DxDevice::new` 传播。
+pub(crate) struct MfInitState {
+    state: Mutex<Option<std::result::Result<(), String>>>,
+}
+
+impl MfInitState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+        }
+    }
+
+    /// 可注入初始化器的核心逻辑（便于单测失败、重试与成功缓存）。
+    fn ensure_with<F>(&self, init: F) -> Result<()>
+    where
+        F: FnOnce() -> windows::core::Result<()>,
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| CameraError::Dx("MF init state lock is poisoned".to_owned()))?;
+        if matches!(guard.as_ref(), Some(Ok(()))) {
+            return Ok(());
+        }
+        match init() {
+            Ok(()) => {
+                *guard = Some(Ok(()));
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                // 记录失败用于诊断，但绝不把它当成永久成功状态缓存。
+                *guard = Some(Err(message.clone()));
+                Err(CameraError::Dx(format!("MFStartup: {message}")))
+            }
+        }
+    }
+
+    pub(crate) fn ensure(&self) -> Result<()> {
+        self.ensure_with(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) })
+    }
+
+    #[cfg(test)]
+    fn last_failure(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| match guard.as_ref() {
+                Some(Err(message)) => Some(message.clone()),
+                _ => None,
+            })
+    }
+}
+
+pub(crate) static MF_INIT: MfInitState = MfInitState::new();
 
 impl DxDevice {
     /// 创建 D3D11 视频设备并注册给 Media Foundation。
     /// `with_dx12 = true` 时同时创建 D3D12 设备，供 `DxFrame::import_to_dx12` 使用。
     pub fn new(with_dx12: bool) -> Result<Self> {
-        MF_INIT.call_once(|| {
-            let _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) };
-        });
+        MF_INIT.ensure()?;
         let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
 
         let mut device = None;
@@ -630,6 +686,43 @@ impl DxCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn mf_init_propagates_failure_and_retries_next_call() {
+        let state = MfInitState::new();
+        let calls = Cell::new(0u32);
+        let synthetic = || {
+            windows::core::Error::new(
+                windows::core::HRESULT(0x8007_0005u32 as i32),
+                "synthetic MFStartup failure",
+            )
+        };
+
+        let first = state.ensure_with(|| {
+            calls.set(calls.get() + 1);
+            Err(synthetic())
+        });
+        assert!(matches!(first, Err(CameraError::Dx(message)) if message.contains("MFStartup")));
+        assert!(state.last_failure().is_some());
+
+        // 失败不会被 Once 永久缓存：下一次调用重新尝试并可成功。
+        let second = state.ensure_with(|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(second.is_ok());
+        assert_eq!(calls.get(), 2);
+
+        // 成功后缓存，不再重复初始化。
+        assert!(state
+            .ensure_with(|| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+            .is_ok());
+        assert_eq!(calls.get(), 2);
+    }
 
     #[test]
     fn unpacks_mf_frame_size_and_rate() {

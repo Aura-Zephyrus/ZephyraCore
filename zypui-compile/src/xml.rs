@@ -21,6 +21,12 @@
 //!
 //! 每条错误带行号列号。解析器唯一的工作就是把「第几行哪个字符写错了」
 //! 说清楚，剩下的判断交给 build 阶段。
+//!
+//! # 深度上限
+//!
+//! `element()` 递归受 `MAX_XML_DEPTH`（64 层）约束。超限时记一条 `error`
+//! 诊断并返回 `None`，避免深层嵌套的 `.zypui` 源码把编译器栈打爆；
+//! 与二进制侧的 `MAX_DEPTH` 保持同一量级。
 
 /// 一条解析/校验诊断。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +75,10 @@ impl Diag {
         )
     }
 }
+
+/// XML 元素最大嵌套层数：根元素为第 0 层，`depth >= MAX_XML_DEPTH`
+/// 记为一条诊断并停止下钻。64 层远超正常 UI 结构，远低于栈溢出阈值。
+pub const MAX_XML_DEPTH: u32 = 64;
 
 /// 解析出的 XML 元素。
 #[derive(Debug, Clone)]
@@ -215,7 +225,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            match self.element() {
+            match self.element(0) {
                 Some(el) => roots.push(el),
                 // element() 内部已报错；保证前进，避免死循环。
                 None => {
@@ -227,8 +237,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// 解析一个元素。返回 `None` = 当前 `<` 不是元素开头（或语法坏死）。
-    fn element(&mut self) -> Option<XEl> {
+    /// 解析一个元素。返回 `None` = 当前 `<` 不是元素开头、语法坏死，
+    /// 或嵌套深度已达 `MAX_XML_DEPTH`（此时已记一条诊断）。
+    fn element(&mut self, depth: u32) -> Option<XEl> {
+        if depth >= MAX_XML_DEPTH {
+            let (l, c) = self.pos();
+            self.error(l, c, format!("元素嵌套深度超过上限 {MAX_XML_DEPTH}"));
+            return None;
+        }
         let (line, col) = self.pos();
         debug_assert_eq!(self.s[self.i], b'<');
         self.i += 1;
@@ -311,7 +327,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 // 子元素语法坏死：返回 None 让上层报错后前进，避免雪崩。
-                children.push(XNode::El(self.element()?));
+                children.push(XNode::El(self.element(depth + 1)?));
             } else {
                 // 文本段（到下一个 `<`）。
                 let (l, c) = self.pos();
@@ -509,5 +525,37 @@ mod tests {
         assert_eq!(el.attr("class"), Some(""));
         assert_eq!(el.attr("missing"), None);
         assert_eq!(el.attr("Key"), None);
+    }
+
+    #[test]
+    fn xml_element_depth_limit_rejects_deep_nesting() {
+        let mut src = String::new();
+        for _ in 0..(MAX_XML_DEPTH + 16) {
+            src.push_str("<box>");
+        }
+        for _ in 0..(MAX_XML_DEPTH + 16) {
+            src.push_str("</box>");
+        }
+        let (_roots, diags) = parse_xml(&src, "deep.zypui");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.level == Level::Error && d.msg.contains("嵌套深度超过上限")),
+            "应有深度诊断，实际：{diags:?}"
+        );
+    }
+
+    #[test]
+    fn xml_element_depth_limit_accepts_max_depth() {
+        let mut src = String::new();
+        for _ in 0..MAX_XML_DEPTH {
+            src.push_str("<box>");
+        }
+        for _ in 0..MAX_XML_DEPTH {
+            src.push_str("</box>");
+        }
+        let (roots, diags) = parse_xml(&src, "ok.zypui");
+        assert!(diags.is_empty(), "恰好 MAX_XML_DEPTH 层应无诊断：{diags:?}");
+        assert_eq!(roots.len(), 1);
     }
 }

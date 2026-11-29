@@ -8,9 +8,9 @@
 //! # 提供能力
 //!
 //! - [`adapter_identity_from_wgpu`]：从 `wgpu::Adapter`/`AdapterInfo` 提取
-//!   [`zephyra_render_ext::AdapterIdentity`]（尽力映射 vendor/device/backend；UUID/LUID
+//!   [`zephyra_render_ext::types::AdapterIdentity`]（尽力映射 vendor/device/backend；UUID/LUID
 //!   在公共 API 不可用时为 `None`）。
-//! - [`backend_from_wgpu`]：映射 `wgpu::Backend` → [`zephyra_render_ext::SourceBackend`]。
+//! - [`backend_from_wgpu`]：映射 `wgpu::Backend` → [`zephyra_render_ext::types::SourceBackend`]。
 //!
 //! # 用法
 //!

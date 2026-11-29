@@ -1002,6 +1002,7 @@ impl Default for AdaptivePolicy {
 ///
 /// 把可用格式按 (像素数, 帧率) 升序排成"档位阶梯"：负载越高档位越低，
 /// 负载越低档位越高；再在目标档位上挑最优像素格式。
+/// 非有限负载（NaN / ±inf）按 0 处理，明确选最高档，不会退化为隐蔽的索引 0。
 #[must_use]
 pub fn select_adaptive_format(
     formats: &[FormatInfo],
@@ -1019,6 +1020,14 @@ pub fn select_adaptive_format(
     if candidates.is_empty() {
         return None;
     }
+    // NaN / ±inf 会让下面两个比较同时为假，落入插值分支后 `as usize`
+    // 饱和成 0，悄悄选到最低档。显式净化为非负有限值：非有限输入按 0
+    // （"无负载"）处理，于是走 `scale_up_below` 分支选最高档，行为可预测。
+    let utilization = if utilization.is_finite() {
+        utilization.max(0.0)
+    } else {
+        0.0
+    };
     // 档位阶梯：按 (像素数, 帧率) 升序，去重。
     let mut tiers: Vec<(u64, u32)> = candidates
         .iter()

@@ -59,6 +59,9 @@ use zephyra_style::state::{StateFlags, StructuralState};
 ///
 /// 一次只报一个错的话，开发者要反复「改一处→编译→再报下一处」，比没有编译器还慢。
 /// cssparser 的迭代器会在每条 `;` 后继续，所以一次报完是它的自然形态。
+// `Default` 供 `ParallelRuntime::par_map_ordered` 在 panic 回退时填槽；
+// 正常路径每个槽都会被解析结果覆盖，空值不会被观察到。
+#[derive(Clone, Default)]
 pub struct ParseResult {
     pub sheet: StyleSheet,
     pub errors: Vec<Error>,
@@ -155,13 +158,29 @@ pub(crate) struct ZstyleParser<'a> {
     pending_extended: Option<ExtendedRule>,
 }
 
+/// 组合器尾链上每一节复合选择器的附加要求，按链序（外层 → 内层）与 `chain` 对齐。
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // 下游 IR 尚未消费；折叠层与单元测试现在就保留这些信息。
+struct TailRequirements {
+    require: StateFlags,
+    exclude: StateFlags,
+    excluded_names: Vec<String>,
+    structural: Vec<StructuralState>,
+}
+
 /// P1: 从扩展选择器 AST 折叠出来的规则附加信息。
 #[derive(Clone)]
 struct ExtendedRule {
     require: StateFlags,
     exclude: StateFlags,
+    /// 头部 `:not(.x)` 的类名排除（`:not(:state)` 仍走 `exclude` 位）。
+    #[allow(dead_code)]
+    excluded_names: Vec<String>,
     structural: Vec<StructuralState>,
     chain: Vec<(Combinator, Selector)>,
+    /// 尾链每一节的状态 / 结构化 / 类名要求；不再是全丢的空位。
+    #[allow(dead_code)]
+    chain_requirements: Vec<TailRequirements>,
 }
 
 /// 测试专用的最小构造器：让同 crate 的单元测试能直接驱动 `value.rs` 里的
@@ -645,18 +664,23 @@ fn prelude_needs_extension(input: &mut Parser<'_, '_>) -> bool {
 
 /// 把扩展选择器 AST 折叠成 IR 的 `Selector` + 规则附加信息。
 ///
-/// `:not(:state)` 折叠成排除位；`:is()` / `:where()` 与类选择器上的 `:not(.x)`
-/// 需要完整逻辑 AST，本轮只提供语法层支持（在 `selector_ext` 中），并在此
-/// 明确报错，绝不静默退化成错误匹配。
+/// `:not(:state)` 折叠成排除位，`:not(.x)` 折叠成类名排除列表（见
+/// `CompoundSelector::excluded_names`）；`:is()` / `:where()` 仍需完整逻辑 AST，
+/// 本轮只在语法层支持，故在此明确报错。组合器尾部每一节的状态 / 结构化 /
+/// `:not` 要求按链序完整保留，不再静默丢弃。
 fn fold_selector_ast(ast: selector_ext::SelectorAst) -> Result<(Selector, ExtendedRule), String> {
     if ast.list.len() != 1 {
         return Err("selector lists (comma) are not supported in rules yet.".into());
     }
     let mut complex = ast.list.into_iter().next().unwrap();
     let head = fold_compound(&complex.head)?;
+    let head_excluded_names = complex.head.excluded_names();
     let mut chain = Vec::new();
+    let mut chain_requirements = Vec::new();
     for (combinator, compound) in complex.tail.drain(..) {
-        let (selector, _, _, _) = fold_compound(&compound)?;
+        // 四个分量一个都不能丢：尾链的选择器决定命中哪一节，其余三个决定
+        // 这一节上的 `:hover` / `:first-child` / `:not(...)` 是否成立。
+        let (selector, require, exclude, structural) = fold_compound(&compound)?;
         chain.push((
             match combinator {
                 selector_ext::Combinator::Descendant => Combinator::Descendant,
@@ -664,14 +688,22 @@ fn fold_selector_ast(ast: selector_ext::SelectorAst) -> Result<(Selector, Extend
             },
             selector,
         ));
+        chain_requirements.push(TailRequirements {
+            require,
+            exclude,
+            excluded_names: compound.excluded_names(),
+            structural,
+        });
     }
     Ok((
         head.0.clone(),
         ExtendedRule {
             require: head.1,
             exclude: head.2,
+            excluded_names: head_excluded_names,
             structural: head.3,
             chain,
+            chain_requirements,
         },
     ))
 }
@@ -707,6 +739,63 @@ fn fold_compound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cssparser::{Parser, ParserInput};
+
+    fn fold(src: &str) -> (Selector, ExtendedRule) {
+        let mut input = ParserInput::new(src);
+        let mut parser = Parser::new(&mut input);
+        let ast = selector_ext::parse_selector_ast(&mut parser)
+            .unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        fold_selector_ast(ast).unwrap_or_else(|e| panic!("{src}: {e}"))
+    }
+
+    #[test]
+    fn fold_not_class_keeps_name_exclusion_without_touching_state_exclusion() {
+        let (selector, ext) = fold("control.button:not(.danger)");
+        assert_eq!(selector.tag, Some(NodeTag::Control));
+        assert_eq!(selector.names, vec!["button"]);
+        assert_eq!(ext.excluded_names, vec!["danger"]);
+        assert_eq!(ext.exclude, StateFlags::EMPTY);
+        assert!(ext.require.is_empty());
+        assert!(ext.chain_requirements.is_empty());
+    }
+
+    #[test]
+    fn fold_not_state_still_folds_into_state_exclusion() {
+        let (_, ext) = fold("control:not(:disabled)");
+        assert_eq!(ext.exclude, StateFlags::DISABLED);
+        assert!(ext.excluded_names.is_empty());
+    }
+
+    #[test]
+    fn fold_preserves_tail_state_structural_and_not_requirements() {
+        let (selector, ext) = fold("box.parent > control.button:hover:first-child:not(.danger)");
+        assert_eq!(selector.names, vec!["parent"]);
+        assert_eq!(ext.chain.len(), 1);
+        assert_eq!(ext.chain[0].0, Combinator::Child);
+        assert_eq!(ext.chain[0].1.names, vec!["button"]);
+
+        let tail = &ext.chain_requirements[0];
+        assert_eq!(tail.require, StateFlags::HOVERED);
+        assert_eq!(tail.structural, vec![StructuralState::FirstChild]);
+        assert_eq!(tail.excluded_names, vec!["danger"]);
+        assert_eq!(tail.exclude, StateFlags::EMPTY);
+        // 尾部要求不得泄漏到头部。
+        assert!(ext.require.is_empty());
+        assert!(ext.structural.is_empty());
+    }
+
+    #[test]
+    fn fold_keeps_multiple_tail_links_in_order() {
+        let (_, ext) = fold("box.a > control.b:hover text.c:focused");
+        assert_eq!(
+            ext.chain.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![Combinator::Child, Combinator::Descendant]
+        );
+        assert_eq!(ext.chain_requirements.len(), 2);
+        assert_eq!(ext.chain_requirements[0].require, StateFlags::HOVERED);
+        assert_eq!(ext.chain_requirements[1].require, StateFlags::FOCUSED);
+    }
 
     #[test]
     fn tag_by_name_recognizes_only_the_closed_four_lowercase_names() {

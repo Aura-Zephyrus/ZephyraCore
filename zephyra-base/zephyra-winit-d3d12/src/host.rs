@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
 use winit::event::WindowEvent as WEvent;
-use winit::event::{ElementState, MouseScrollDelta};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
@@ -37,7 +37,7 @@ use zephyra_core::context::Context;
 use zephyra_core::diff::DiffStats;
 use zephyra_core::frame::{Damage, FrameCache, FrameOutcome};
 use zephyra_core::id::ElementKey;
-use zephyra_core::input::{InputRouter, PointerPhase, RoutedEvent, RoutedEvents};
+use zephyra_core::input::{FocusState, InputRouter, PointerPhase, RoutedEvent, RoutedEvents};
 use zephyra_core::node::Node;
 use zephyra_core::theme::Theme;
 
@@ -112,6 +112,10 @@ pub struct HostWindow<V: View> {
     /// `node` / `list` / `needs_layout` 里，而数据全在 core，于是本 crate 要自己
     /// 编排「要不要重排 / 要不要重绘」—— 那正是 base 层第二条契约禁止的。
     cache: FrameCache,
+    /// 最近一帧由 core 接缝并行展开出的顶点流（`None` = 并行关闭 / 串行回退）。
+    ///
+    /// `Renderer` 仍单线程提交 GPU 命令；本批次是同一帧 CPU 侧的权威展开产物。
+    parallel_batch: Option<zephyra_fx::cpu_only::SendQuadBatch>,
     router: InputRouter,
     pointer: Option<u32>,
     /// 桥注入的「主指针按住」状态。断连收尾靠它判断要不要补一次抬起
@@ -393,7 +397,7 @@ fn drain_debug_shared(shared: &Shared) {
 /// [`HostWindow::new_lenient_sized`]。
 pub const DEFAULT_WINDOW_SIZE: (u32, u32) = (1100, 700);
 
-/// [`HostWindow::sync_swapchain`] 的结果：这一帧交换链与客户区的关系。
+/// `HostWindow::sync_swapchain` 的结果：这一帧交换链与客户区的关系。
 ///
 /// # 为什么要三个值而不是原来的 `bool`
 ///
@@ -583,7 +587,12 @@ impl<V: View> HostWindow<V> {
         opts: zephyra_app_config::WindowOpts,
     ) -> Self {
         let config = zephyra_app_config::load_from_current_dir();
+        // WP1-CONFIG: config → core conversion lives in the base layer
+        // (`ParallelConfig::to_core`); `zephyra-core` never sees config files.
+        // No `parallel` section ⇒ disabled ⇒ old projects stay serial.
+        let parallel = config.parallel.to_core();
         let transparent = opts.resolve_transparent(&config);
+
         let frameless = opts.resolve_frameless(&config);
         let resizable = opts.resolve_resizable(&config);
         let title = opts
@@ -704,6 +713,8 @@ impl<V: View> HostWindow<V> {
         }
 
         let theme: &'static Theme = Box::leak(Box::new(Theme::dark()));
+        let mut render_frame = FrameCache::new();
+        render_frame.set_parallel(parallel);
         Self {
             chain,
             compositor,
@@ -716,7 +727,8 @@ impl<V: View> HostWindow<V> {
             view,
             theme,
             icons: None,
-            cache: FrameCache::new(),
+            cache: render_frame,
+            parallel_batch: None,
             router: InputRouter::new(),
             pointer: None,
             #[cfg(debug_assertions)]
@@ -1323,12 +1335,40 @@ impl<V: View> HostWindow<V> {
     /// 「先上传、等一帧、再画」会在中间那帧读到**已销毁**的纹理资源。
     ///
     /// 因此这里把两件事记进**同一条命令列表**：要么都成，要么都不成。
+    /// 本帧的并行展开产物（`None` = 运行时关闭或走了串行回退）。
+    pub fn parallel_batch(&self) -> Option<&zephyra_fx::cpu_only::SendQuadBatch> {
+        self.parallel_batch.as_ref()
+    }
+
+    /// 在记录 GPU 命令之前展开本帧 `DisplayList`。
+    ///
+    /// 共享纹理表只是只读谓词，worker 不碰设备 / 命令列表；下面的
+    /// `Renderer::record_with` 与 present 全程单线程。运行时关闭时 core 返回
+    /// `None`，原串行路径不受影响。
+    fn expand_vertices_parallel(&mut self, shared: &Shared, size: (u32, u32)) {
+        if self.cache.parallel_runtime().is_none() {
+            self.parallel_batch = None;
+            return;
+        }
+        // `Shared` 含 `WindowTargets::scratch`（`Rc<str>`），整体不是 `Sync`；
+        // 只把本帧用到的纹理名快照成只读谓词交给 worker。
+        let list = self.cache.list();
+        let predicate = zephyra_fx::cpu_only::sync_texture_predicate(list, &|name: &str| {
+            shared.textures.contains(name)
+        });
+        let expander = zephyra_fx::cpu_only::FxVertexExpander::new(predicate);
+        self.parallel_batch =
+            self.cache
+                .expand_vertices_parallel(&expander, size, zephyra_core::core::Point::ZERO);
+    }
+
     fn render_pass(
         &mut self,
         shared: &mut Shared,
         damage: Damage,
         capture: bool,
     ) -> (RenderReport, Result<Option<Vec<u8>>, String>) {
+        self.expand_vertices_parallel(shared, self.client_size());
         // # 「只重画脏区」的前提：脏区之外的上一帧画面**还在渲染目标里**
         //
         // flip model（`CreateSwapChainForComposition` 恒为 FLIP_SEQUENTIAL）的
@@ -1636,16 +1676,29 @@ impl<V: View> HostWindow<V> {
                 // 整个包装白写，编译直接报 E0277。
                 // 把整个 `me` 重新绑一次，捕获的就变成 `me` 本身。
                 let me = &me;
-                // SAFETY：见上面「SAFETY」三条。这三段是同一个不变量的三个侧面。
-                let host = unsafe { &mut *me.0 };
-                host.dirty = false;
-                let f = host.frame();
-                if f.redrawn {
-                    host.present();
+                // 与平台层同一套守卫：重入直接跳过；panic 被下面的 catch_unwind
+                // 收住，RenderHookGuard 在 unwind 里复位本线程标记，平台层的
+                // InHookGuard 复位 `in_hook` —— 两处都不会留在「正在渲染」上。
+                if RENDER_HOOK_BUSY.replace(true) {
+                    return false;
                 }
-                // 返回 `true` = 这一帧确实画了。没画也无所谓 —— 调用方只看
-                // 「有没有跳过」，那由 `IN_HOOK` 决定，不是这里。
-                true
+                let _guard = RenderHookGuard;
+                // panic 绝不能穿过 `extern "system"` 的窗口过程。`AssertUnwindSafe`
+                // 是必要的：`HostPtr` 的裸指针不是 `UnwindSafe`，但这里的三条
+                // 不变量（地址稳定 / 不并发 / 不重入）已由调用处与守卫保证。
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // SAFETY：见上面「SAFETY」三条。这三段是同一个不变量的三个侧面。
+                    let host = unsafe { &mut *me.0 };
+                    host.dirty = false;
+                    let f = host.frame();
+                    if f.redrawn {
+                        host.present();
+                    }
+                    // 返回 `true` = 这一帧确实画了。没画也无所谓 —— 调用方只看
+                    // 「有没有跳过」，那由 `IN_HOOK` 决定，不是这里。
+                    true
+                }))
+                .unwrap_or(false)
             }),
         );
         zephyra_platform_win::install_live_resize(hwnd)
@@ -1819,23 +1872,23 @@ impl<V: View> HostWindow<V> {
         }
         self.reported_device_dead = true;
         let code = self.chain.device_dead_reason();
-        let (name, advice) = match code {
-            // 官方四个常量，按「该怎么办」分组而不是按名字排。
-            Some(0x887A_0007) => (
-                "DXGI_ERROR_DEVICE_HUNG",
-                "GPU 挂了（TDR）。本宿主会按间隔重建整条 GPU 栈并自动恢复",
-            ),
-            Some(0x887A_0006) => (
-                "DXGI_ERROR_DEVICE_RESET",
-                "设备正在重建，可恢复 —— 本宿主会按间隔重建整条 GPU 栈并自动恢复",
-            ),
-            Some(0x887A_0005) => (
-                "DXGI_ERROR_DEVICE_REMOVED",
+        // 官方名称只从生产侧唯一事实来源取，这里不再维护第二张表（旧表把
+        // HUNG/RESET 的码写反了）。未收录的码与拿不到原因码都显示「未知」。
+        let name = code
+            .map(crate::swapchain::dxgi_removed_reason_name)
+            .filter(|n| *n != "UNKNOWN")
+            .unwrap_or("未知");
+        // 后续动作按码分组：0x887A0006 = HUNG（真 TDR），
+        // 0x887A0007 = RESET（可恢复），不要再把两者对调。
+        let advice = match code {
+            Some(0x887A_0006) => "GPU 挂了（TDR）。本宿主会按间隔重建整条 GPU 栈并自动恢复",
+            Some(0x887A_0007) => "设备正在重建，可恢复 —— 本宿主会按间隔重建整条 GPU 栈并自动恢复",
+            Some(0x887A_0005) => {
                 "设备被移除（通常是驱动更新/显卡复位）。GetDeviceRemovedReason \
-                 给出了通用码，真实原因见上面两者之一",
-            ),
+                 给出了通用码，真实原因见上面两者之一"
+            }
             // 未知原因码：不能沉默 —— 静默的黑屏比响一声的黑屏难查得多。
-            _other => ("未知", "GetDeviceRemovedReason 的返回值不在预期集合里"),
+            _other => "GetDeviceRemovedReason 的返回值不在预期集合里",
         };
         if let Some(c) = code {
             eprintln!(
@@ -1892,19 +1945,30 @@ impl<V: View> HostWindow<V> {
             crate::swapchain::msaa_samples(),
         )
         .map_err(|e| format!("创建 composition swapchain: {e}"))?;
-        let (compositor, visual) = match hwnd_of(self.window.as_ref()) {
+        // DComp 建树失败时**不能**把 compositor/visual 换成 None：那会丢掉唯一
+        // 的视觉树（白屏），还会让 reported_device_dead 被假成功清成 false。
+        // 在任何 self 字段被改动之前退出，保留旧栈，下一轮恢复还可以重试。
+        let attached = match hwnd_of(self.window.as_ref()) {
             Some(h) => match attach_visual(HWND(h as *mut _), &gpu, &chain) {
-                Ok((c, v)) => (Some(c), Some(v)),
+                Ok(pair) => Some(pair),
                 Err(e) => {
-                    eprintln!("[zephyra-d3d12] ⚠ DComp 建树失败（{e}）");
-                    (None, None)
+                    eprintln!("[zephyra-d3d12] ⚠ DComp 建树失败（{e}）：保留旧 GPU 栈，等待重试");
+                    None
                 }
             },
             None => {
-                eprintln!("[zephyra-d3d12] ⚠ 取不到 HWND，无法建立 DComp target");
-                (None, None)
+                eprintln!(
+                    "[zephyra-d3d12] ⚠ 取不到 HWND，无法建立 DComp target：保留旧 GPU 栈，等待重试"
+                );
+                None
             }
         };
+        if attached.is_none() {
+            // 旧设备可能已经死了，但 reported_device_dead 保持 true：恢复逻辑
+            // 会按间隔再试，而不是被这里的一次失败重置成「一切正常」。
+            return Err("DComp 建树失败，旧 compositor / GPU 栈保持原样".into());
+        }
+        let (compositor, visual) = attached.expect("attach result checked above");
         let renderer = Renderer::new(
             &gpu.device,
             zephyra_core::text::atlas::ATLAS_SIZE,
@@ -1928,8 +1992,8 @@ impl<V: View> HostWindow<V> {
         self.atlas_upload_failed_rev = None;
         // 代次 +1：其它窗口在自己的下一帧看到它，就会重建各自的交换链。
         shared.generation = shared.generation.wrapping_add(1);
-        self.compositor = compositor;
-        self.visual = visual;
+        self.compositor = Some(compositor);
+        self.visual = Some(visual);
         self.chain = chain;
         self.targets = targets;
         self.seen_generation = shared.generation;
@@ -1959,26 +2023,45 @@ impl<V: View> HostWindow<V> {
             crate::swapchain::msaa_samples(),
         )
         .map_err(|e| format!("重建 composition swapchain: {e}"))?;
-        let (compositor, visual) = match hwnd_of(self.window.as_ref()) {
+        // 建树失败时一个 self 字段都不能改：旧 compositor / visual 还挂在旧链上，
+        // 换成 (None, None) 就是拆掉唯一的视觉树 ⇒ 白屏；推进 seen_generation
+        // 则再也不会重试。失败在这里整体退出，下一帧因代次不一致继续重建。
+        let attached = match hwnd_of(self.window.as_ref()) {
             Some(h) => match attach_visual(HWND(h as *mut _), &shared.gpu, &chain) {
-                Ok((c, v)) => (Some(c), Some(v)),
+                Ok(pair) => Some(pair),
                 Err(e) => {
-                    eprintln!("[zephyra-d3d12] ⚠ DComp 建树失败（{e}）");
-                    (None, None)
+                    eprintln!("[zephyra-d3d12] ⚠ DComp 建树失败（{e}）：保留旧视觉树，下一帧重试");
+                    None
                 }
             },
-            None => (None, None),
+            None => {
+                eprintln!("[zephyra-d3d12] ⚠ 取不到 HWND：保留旧视觉树，下一帧重试");
+                None
+            }
         };
+        let mut state = DcompRebuildState {
+            has_visual_tree: self.compositor.is_some() && self.visual.is_some(),
+            reported_device_dead: self.reported_device_dead,
+            seen_generation: self.seen_generation,
+        };
+        if !state.apply_attach(attached.is_some(), shared.generation) {
+            return Err("DComp 建树失败，旧 compositor / visual / 链保持原样".into());
+        }
+        let (compositor, visual) = attached.expect("attach result checked above");
         let mut targets = WindowTargets::new(&shared.gpu.device)
             .map_err(|e| format!("重建本窗口渲染目标: {e}"))?;
         targets.window_id = self.window_key.as_u64();
-        self.compositor = compositor;
-        self.visual = visual;
+        let had_tree = state.has_visual_tree;
+        self.compositor = Some(compositor);
+        self.visual = Some(visual);
         self.chain = chain;
         self.targets = targets;
-        self.seen_generation = shared.generation;
+        self.seen_generation = state.seen_generation;
         self.cache = FrameCache::new();
-        self.reported_device_dead = false;
+        self.reported_device_dead = state.reported_device_dead;
+        if !had_tree {
+            eprintln!("[zephyra-d3d12] DComp 视觉树已重建");
+        }
         self.dirty = true;
         Ok(())
     }
@@ -2120,9 +2203,11 @@ impl<V: View> HostWindow<V> {
     /// `ui/gl/dc_layer_tree.cc:626`）。Commit 失败 ⇒ 视觉树仍是旧内容。
     fn rebind_visual(&mut self) -> bool {
         let (Some(comp), Some(vis)) = (self.compositor.as_ref(), self.visual.as_ref()) else {
-            // 没有合成器/visual（窗口已销毁、或平台层说不支持）—— 无可挂，
-            // 但也**没有别人在用旧链**，所以旧链可以安全释放。
-            return true;
+            // ⚠ 旧代码在这里 `return true`（「可以释放旧链」）。这正是白屏 /
+            // use-after-free 的来源：上一次 DComp 建树失败时旧 visual 仍挂在旧链上。
+            // 没有新树就没有「已经切过去」这回事 —— 拒绝放行，留住旧链等重建。
+            eprintln!("[zephyra-d3d12] ⚠ 没有 DComp 视觉树，保留旧交换链等待重建");
+            return false;
         };
         if let Err(e) = comp.set_content_swapchain(vis, self.chain.as_swap_chain1()) {
             eprintln!("[zephyra-d3d12] 重新挂 visual 失败: {e}");
@@ -2360,20 +2445,39 @@ impl<V: View> HostWindow<V> {
         let theme = self.theme;
         let (changed, out) =
             self.route(|router, node, out| router.on_pointer(node, ev, Context::new(theme), out));
-        // 点击设焦点：`RoutedEvent::Click` 是「按下 + 抬起在同一节点」。
-        // 焦点设给被点到的那个 key —— 文本框点进去获得键盘焦点。
-        // `route` 内部拿 `&Node`，焦点要 `&mut Node`，所以借用结束后在这里做。
-        if let Some(target) = out.iter().find_map(|e| match e {
-            RoutedEvent::Click(key) => Some(key.clone()),
-            _ => None,
-        }) {
-            if let Some(node) = self.cache.node_mut() {
-                if self.focus.focus(node, Some(&target), Context::new(theme)) {
-                    self.dirty = true;
-                }
-            }
+        // 点击设焦点：鼠标与触摸共用同一份实现（C11）。
+        self.apply_click_focus(&out, theme, false);
+        changed
+    }
+
+    /// 把 `RoutedEvent::Click` 的目标写成行为焦点（鼠标 / 触摸共用，C11）。
+    fn apply_click_focus(&mut self, out: &RoutedEvents, theme: &Theme, from_touch: bool) -> bool {
+        let Some(target) = click_target(out) else {
+            return false;
+        };
+        let is_text = self
+            .cache
+            .node()
+            .map(|root| touch_focus_is_text(root, &target, theme))
+            .unwrap_or(false);
+        let Some(node) = self.cache.node_mut() else {
+            return false;
+        };
+        let changed = apply_click_focus_to(&mut self.focus, &mut self.router, node, out, theme);
+        self.dirty = true;
+        // 重复点同一个输入框也要给钩子一次机会（平台可能已收起面板）。
+        if from_touch && is_text {
+            self.request_touch_keyboard();
         }
         changed
+    }
+
+    /// 触摸点中可聚焦文本输入后的宿主钩子（桌面默认空实现，见 D3D11 同名方法）。
+    ///
+    /// 不声称会弹 `InputPane`：软键盘显示是平台相关行为（C12），Win32 宿主
+    /// 可在自己的封装层替换本实现。
+    pub fn request_touch_keyboard(&mut self) {
+        // 默认空实现。
     }
 
     /// 处理一次**触摸**事件（多点触控的主入口）。
@@ -2424,27 +2528,48 @@ impl<V: View> HostWindow<V> {
             contact_height,
         );
         let fx_phase = match ev.phase {
-            PointerPhase::Down => zephyra_fx::PointerInputPhase::Down,
-            PointerPhase::Move => zephyra_fx::PointerInputPhase::Move,
-            PointerPhase::Up => zephyra_fx::PointerInputPhase::Up,
-            PointerPhase::Cancel => zephyra_fx::PointerInputPhase::Cancel,
+            PointerPhase::Down => Some(zephyra_fx::PointerInputPhase::Down),
+            PointerPhase::Move => Some(zephyra_fx::PointerInputPhase::Move),
+            PointerPhase::Up => Some(zephyra_fx::PointerInputPhase::Up),
+            PointerPhase::Cancel => Some(zephyra_fx::PointerInputPhase::Cancel),
+            // 捕获丢失走 core 的专用通道 / 计数器，不塞进 fx 的 pointer_events：
+            // 塞成 Cancel 会把 A06 冒充成 A19。
+            PointerPhase::CaptureLost => None,
         };
-        self.pending_pointer_events.push(zephyra_fx::PointerInput {
-            id: ev.id,
-            x,
-            y,
-            phase: fx_phase,
-            source: ev.source,
-            pressure: ev.pressure,
-            contact_width: ev.contact_width,
-            contact_height: ev.contact_height,
-        });
+        if let Some(fx_phase) = fx_phase {
+            self.pending_pointer_events.push(zephyra_fx::PointerInput {
+                id: ev.id,
+                x,
+                y,
+                phase: fx_phase,
+                source: ev.source,
+                pressure: ev.pressure,
+                contact_width: ev.contact_width,
+                contact_height: ev.contact_height,
+            });
+        }
         if trace_enabled() {
             eprintln!("[trace] Touch {:?} id={} ({x:.1}, {y:.1})", ev.phase, ev.id);
         }
         // 触控也要更新「指针当前位置」—— IME 插入点用它当代理，
         // 而用户在输入框里点的那一下正是触摸。
         self.pointer_pos = (x, y);
+        let theme = self.theme;
+        let (changed, out) =
+            self.route(|router, node, out| router.on_pointer(node, ev, Context::new(theme), out));
+        // C11：触摸 Click 与鼠标 Click 共享焦点写入；软键盘钩子只在文本节点触发。
+        self.apply_click_focus(&out, theme, true);
+        changed
+    }
+
+    /// `capturelost <id>`：与 `touch ... cancel` 分开的终态通道（A06）。
+    ///
+    /// 坐标取最后一次指针位置；捕获丢失事件本身不带坐标。压力 / 接触几何沿用
+    /// winit 能给的默认值，不伪造测量值。这里**不**调 `apply_click_focus`。
+    pub fn on_capture_lost(&mut self, id: u64) -> bool {
+        self.mark_input();
+        let (x, y) = self.pointer_pos;
+        let ev = self.pointer_translator.capture_lost(id, x, y);
         let theme = self.theme;
         self.route(|router, node, out| router.on_pointer(node, ev, Context::new(theme), out))
             .0
@@ -2520,6 +2645,30 @@ fn trace_enabled() -> bool {
     })
 }
 
+/// DComp 建树结果能否提交到宿主状态。可在没有 GPU / 窗口的测试里单测。
+///
+/// 失败时一个字段都不改：旧 compositor / visual 仍挂在旧链上（保住画面），
+/// `reported_device_dead` 保持原值（可能是 true），代次不推进 ⇒ 下一帧重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DcompRebuildState {
+    has_visual_tree: bool,
+    reported_device_dead: bool,
+    seen_generation: u64,
+}
+
+impl DcompRebuildState {
+    /// 返回 `false` = 建树失败，调用方必须原样保留旧状态并重试。
+    fn apply_attach(&mut self, attached: bool, generation: u64) -> bool {
+        if !attached {
+            return false;
+        }
+        self.has_visual_tree = true;
+        self.reported_device_dead = false;
+        self.seen_generation = generation;
+        true
+    }
+}
+
 /// 建 DComp target / visual 并把交换链挂上去。
 fn attach_visual(
     hwnd: HWND,
@@ -2568,6 +2717,32 @@ unsafe impl<V: View> Send for HostPtr<V> {}
 // SAFETY：同上（回调可被并发调用的面由平台层的 `IN_HOOK` 原子位挡住）。
 unsafe impl<V: View> Sync for HostPtr<V> {}
 
+// 渲染钩子的**本线程**重入标记 —— 平台层 `HookEntry.in_hook` 之外的第二道闸。
+//
+// 两道闸都要在 panic 时复位：平台层那道由 `live_resize` 的 catch_unwind +
+// `InHookGuard` 复位；这一道由下面的 [`RenderHookGuard`] 复位。少了任何一道，
+// 某次回调 panic 之后这个窗口的 `WM_SIZE` 就会被永久跳过，画面冻住。
+thread_local! {
+    static RENDER_HOOK_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 与 [`RENDER_HOOK_BUSY`] 配对的 RAII 守卫：正常返回与 unwind 都复位。
+struct RenderHookGuard;
+
+impl Drop for RenderHookGuard {
+    fn drop(&mut self) {
+        RENDER_HOOK_BUSY.set(false);
+    }
+}
+
+/// 只有左键是主点击键。
+///
+/// 判据与 D3D11 后端（`zephyra-winit`）的 `WindowEvent::MouseInput` 匹配臂一致：
+/// 右键 / 中键 / 侧键都不走「按下 → 松开 = 一次点击」那条路。
+fn primary_mouse_button(button: MouseButton) -> bool {
+    matches!(button, MouseButton::Left)
+}
+
 /// 从 winit 窗口取裸 HWND。失败返回 `None`（非 Win32 平台）。
 fn hwnd_of<W: raw_window_handle::HasWindowHandle>(window: &W) -> Option<isize> {
     use raw_window_handle::RawWindowHandle;
@@ -2614,6 +2789,33 @@ impl<V: View + 'static> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
     /// 布局树根节点：桥侧按 key / path 定位元素靠它。
     fn root(&self) -> Option<&zephyra_core::node::Node> {
         self.cache.node()
+    }
+
+    /// 快速路径：按 key 找中心点。
+    /// 优先用 router 的缓存命中测试结果（上一次悬停/按下的元素），避免全树查找。
+    fn center_by_key(&self, key: &str) -> Option<(f32, f32)> {
+        let root = self.root()?;
+        let ctx = zephyra_core::context::Context::new(self.theme);
+
+        // 尝试用 router 的缓存快速命中 - 直接用 key 字符串查找
+        // hit_test_key 内部会比较 hovered/pressed 的 as_name() 与 key
+        let element_key =
+            zephyra_core::id::ElementKey::Name(Box::leak(key.to_string().into_boxed_str()));
+
+        if let Some(hit) = self.router.hit_test_key(&element_key, root, ctx) {
+            if let Some(target) = hit.target() {
+                if let Some(id) = &target.id {
+                    if id.as_name() == Some(key) {
+                        let r = target.rect;
+                        return Some((r.x + r.width / 2.0, r.y + r.height / 2.0));
+                    }
+                }
+            }
+        }
+        // 回退到默认实现：按名字遍历树查找
+        use zephyra_fx::bridge::{node_center, nodes_by_key_name};
+        let node = nodes_by_key_name(root, key).into_iter().next()?;
+        Some(node_center(node))
     }
 
     /// 渲染过的帧数（`wait_frames` 按它算）。
@@ -2667,13 +2869,56 @@ impl<V: View + 'static> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
     }
 
     fn inject_click(&mut self, x: f32, y: f32) {
-        // Keep each edge visible to views that derive clicks from pressed-state changes.
-        self.on_cursor_moved(x, y);
-        self.sync_input();
-        self.on_pointer_down();
-        self.dirty = true;
-        self.sync_input();
-        self.on_pointer_up();
+        // Coalesce Move+Down+Up into ONE hit-test walk and ONE sync_input pass.
+        // The three events share the same coordinates (and the tree cannot change
+        // between them inside one bridge poll), so `on_pointer_batch` reuses one
+        // HitResult instead of walking the whole retained tree three times.
+        self.pointer_pos = (x, y);
+        let move_ev = self.pointer_translator.mouse_move(x, y);
+        let down_ev = self.pointer_translator.mouse_button(true, x, y);
+        let up_ev = self.pointer_translator.mouse_button(false, x, y);
+        // Up leaves the host with no active pointer (net effect of the old sequence).
+        self.pointer = None;
+
+        // The view still sees the same three PointerInputs as with the old
+        // three separate route() calls.
+        let mut push = |ev: &zephyra_core::input::pointer::PointerEvent,
+                        phase: zephyra_fx::PointerInputPhase| {
+            self.pending_pointer_events.push(zephyra_fx::PointerInput {
+                id: ev.id,
+                x,
+                y,
+                phase,
+                source: ev.source,
+                pressure: ev.pressure,
+                contact_width: ev.contact_width,
+                contact_height: ev.contact_height,
+            });
+        };
+        push(&move_ev, zephyra_fx::PointerInputPhase::Move);
+        push(&down_ev, zephyra_fx::PointerInputPhase::Down);
+        push(&up_ev, zephyra_fx::PointerInputPhase::Up);
+
+        // `mark_input` 记的是**最后一个**输入事件到达的时刻（旧代码里是 Up 那次
+        // on_pointer_up）。批量路径把三事件的路由合成一次，所以在这里补记，
+        // 保证 `latency_us` 的口径与逐条调用一致。
+        self.mark_input();
+        let theme = self.theme;
+        let (_, out) = self.route(|router, node, out| {
+            router.on_pointer_batch(node, [move_ev, down_ev, up_ev], Context::new(theme), out)
+        });
+        // Click → focus. `route` borrows `&Node`; focus needs `&mut Node`, so do it
+        // here after the borrow ends (same as the old `on_pointer_up`).
+        if let Some(target) = out.iter().find_map(|e| match e {
+            RoutedEvent::Click(key) => Some(key.clone()),
+            _ => None,
+        }) {
+            if let Some(node) = self.cache.node_mut() {
+                if self.focus.focus(node, Some(&target), Context::new(theme)) {
+                    self.dirty = true;
+                }
+            }
+        }
         self.dirty = true;
         self.sync_input();
     }
@@ -2775,6 +3020,19 @@ impl<V: View + 'static> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
         self.dirty = true;
         self.sync_input();
         Ok(())
+    }
+
+    /// 桥 `capturelost <id>`：走 core `CaptureLost`（A06），与 `Cancel` 分开。
+    fn inject_capture_lost(&mut self, id: u64) -> Result<(), String> {
+        self.on_capture_lost(id);
+        self.dirty = true;
+        self.sync_input();
+        Ok(())
+    }
+
+    /// `stats` 八项触控可观测字段（数据源：`InputRouter::observability()`）。
+    fn pointer_observability(&self) -> Option<zephyra_fx::PointerObservability> {
+        Some(pointer_observability_of(&self.router))
     }
 
     fn screenshot(&mut self, opts: zephyra_fx::bridge::ShotOptions) -> Option<Vec<u8>> {
@@ -2889,23 +3147,29 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                 // 但没有任何一帧被泵起，视图永远看不到 Move（慢速拖动「卡住」）。
                 self.dirty = true;
             }
-            WEvent::MouseInput { state, .. } => {
-                match state {
-                    ElementState::Pressed => {
-                        // frameless 标题栏拖动 / 边缘缩放先于普通点击分派。
-                        // 位置取 pointer_pos（由紧邻的 CursorMoved 维护）——
-                        // winit 0.30 的 MouseInput 事件本身不带坐标。
-                        let (x, y) = self.pointer_pos;
-                        let consumed = self.try_window_interaction(x, y);
-                        if !consumed {
-                            self.on_pointer_down();
+            WEvent::MouseInput { state, button, .. } => {
+                // 只有左键是主点击键 —— 与 `zephyra-winit`（D3D11）后端逐字一致。
+                // 旧实现把 button 字段整个丢掉：右键按下也会闩住 `pressed`、
+                // 右键松开也能凑出一次 click，屏上任何地方右击一下都会触发
+                // 焦点控件的激活。右/中键既不按下也不松开，直接忽略。
+                if primary_mouse_button(button) {
+                    match state {
+                        ElementState::Pressed => {
+                            // frameless 标题栏拖动 / 边缘缩放先于普通点击分派。
+                            // 位置取 pointer_pos（由紧邻的 CursorMoved 维护）——
+                            // winit 0.30 的 MouseInput 事件本身不带坐标。
+                            let (x, y) = self.pointer_pos;
+                            let consumed = self.try_window_interaction(x, y);
+                            if !consumed {
+                                self.on_pointer_down();
+                            }
+                        }
+                        ElementState::Released => {
+                            self.on_pointer_up();
                         }
                     }
-                    ElementState::Released => {
-                        self.on_pointer_up();
-                    }
+                    self.dirty = true;
                 }
-                self.dirty = true;
             }
             WEvent::Touch(touch) => {
                 // ⚠ 触控**必须**接：winit 在 Windows 上 `RegisterTouchWindow`，
@@ -2958,6 +3222,7 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                         let shift = self.translator.modifiers().shift();
                         if let Some(node) = self.cache.node_mut() {
                             if self.focus.tab(node, shift, Context::new(self.theme)) {
+                                self.router.set_focused_key(self.focus.focused().cloned());
                                 self.dirty = true;
                             }
                         }
@@ -2980,6 +3245,7 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                     // 激活闩也清（与 D3D11 / Vulkan 宿主一致）。
                     if let Some(node) = self.cache.node_mut() {
                         self.focus.clear(Some(node));
+                        self.router.set_focused_key(None);
                         self.dirty = true;
                     }
                     self.activation.clear();
@@ -3234,6 +3500,13 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         if let Some(hwnd) = hwnd_of(self.window.as_ref()) {
             zephyra_platform_win::restore_live_resize(hwnd);
         }
+        // UIA 也必须摘：否则 UIA 的提供者映射一直攥着我们的对象，窗口
+        // 过程链里也还留着 uia_proc。`take()` 让重复调用只卸一次。
+        if self.uia.take().is_some() {
+            if let Some(hwnd) = hwnd_of(self.window.as_ref()) {
+                zephyra_uia::uninstall(hwnd);
+            }
+        }
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -3346,5 +3619,141 @@ fn refresh_interval(window: &winit::window::Window) -> std::time::Duration {
 pub fn run_with<V: View + 'static>(app: HostWindow<V>) -> Result<(), winit::error::EventLoopError> {
     let mut app = app;
     let el: EventLoop<()> = EventLoop::new()?;
-    el.run_app(&mut app)
+    let result = el.run_app(&mut app);
+    // 单窗口兼容路径不经过 `WindowSet::remove`（此前 teardown 不可达），
+    // 显式收尾 UIA / 窗口过程子类。
+    app.teardown();
+    result
+}
+
+/// 从路由结果里取 `Click` 目标（按下 + 抬起落在同一节点）。
+fn click_target(out: &RoutedEvents) -> Option<ElementKey> {
+    out.iter().find_map(|e| match e {
+        RoutedEvent::Click(key) => Some(key.clone()),
+        _ => None,
+    })
+}
+
+/// 焦点写入的纯函数（宿主方法与测试共用）。
+fn apply_click_focus_to(
+    focus: &mut FocusState,
+    router: &mut InputRouter,
+    root: &mut Node,
+    out: &RoutedEvents,
+    theme: &Theme,
+) -> bool {
+    let Some(target) = click_target(out) else {
+        return false;
+    };
+    let changed = focus.focus(root, Some(&target), Context::new(theme));
+    router.set_focused_key(focus.focused().cloned());
+    changed
+}
+
+/// 目标是不是可聚焦文本输入（保留树里有 `cursor` 子节点，与 `ime_caret()` 同判据）。
+fn touch_focus_is_text(root: &Node, target: &ElementKey, theme: &Theme) -> bool {
+    let Some(field) = root.find(target) else {
+        return false;
+    };
+    field.is_focusable(Context::new(theme)) && field.find(&ElementKey::Name("cursor")).is_some()
+}
+
+/// core `InputObservability` → 桥 `PointerObservability`，逐字段抄、不造值。
+fn pointer_observability_of(router: &InputRouter) -> zephyra_fx::PointerObservability {
+    let o = router.observability();
+    zephyra_fx::PointerObservability {
+        active_pointers: Some(o.active_pointers),
+        cancelled_count: Some(o.cancelled_count),
+        capture_lost_count: Some(o.capture_lost_count),
+        last_gesture: o.last_gesture.map(|g| format!("{g:?}")),
+        last_manipulation: o.last_manipulation.map(|m| format!("{m:?}")),
+        last_inertia: o.inertia_velocity(),
+        focused_key: o.focused_key.as_ref().map(|k| k.to_string()),
+        palm_rejected_count: Some(o.palm_rejected_count),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 与 D3D11 后端一致：只有左键把 `pressed` 闩上，右/中键不能凑出点击。
+    #[test]
+    fn only_the_left_button_is_primary() {
+        assert!(primary_mouse_button(MouseButton::Left));
+        assert!(!primary_mouse_button(MouseButton::Right));
+        assert!(!primary_mouse_button(MouseButton::Middle));
+    }
+
+    /// 渲染钩子的守卫在 panic 之后必须复位本线程标记。
+    #[test]
+    fn render_hook_guard_resets_on_panic() {
+        let before = RENDER_HOOK_BUSY.get();
+        assert!(!before);
+        let result = std::panic::catch_unwind(|| {
+            assert!(!RENDER_HOOK_BUSY.replace(true));
+            let _guard = RenderHookGuard;
+            panic!("模拟渲染钩子 panic");
+        });
+        assert!(result.is_err());
+        assert!(
+            !RENDER_HOOK_BUSY.get(),
+            "unwind 之后标记必须复位，否则后续 WM_SIZE 全被跳过"
+        );
+    }
+
+    /// DComp 建树失败：旧视觉树、已报告标志、代次一个都不能变，
+    /// 这样 `reported_device_dead` 仍为 true 且下一帧会因代次不一致重试。
+    #[test]
+    fn dcomp_attach_failure_preserves_old_state_for_retry() {
+        let mut state = DcompRebuildState {
+            has_visual_tree: true,
+            reported_device_dead: true,
+            seen_generation: 41,
+        };
+        assert!(!state.apply_attach(false, 42));
+        assert_eq!(
+            state,
+            DcompRebuildState {
+                has_visual_tree: true,
+                reported_device_dead: true,
+                seen_generation: 41,
+            }
+        );
+    }
+
+    #[test]
+    fn dcomp_attach_success_commits_generation_and_clears_reported_flag() {
+        let mut state = DcompRebuildState {
+            has_visual_tree: false,
+            reported_device_dead: true,
+            seen_generation: 7,
+        };
+        assert!(state.apply_attach(true, 8));
+        assert_eq!(
+            state,
+            DcompRebuildState {
+                has_visual_tree: true,
+                reported_device_dead: false,
+                seen_generation: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn dcomp_attach_retries_after_failure_then_succeeds() {
+        let mut state = DcompRebuildState {
+            has_visual_tree: true,
+            reported_device_dead: true,
+            seen_generation: 3,
+        };
+        for generation in 4..6 {
+            assert!(!state.apply_attach(false, generation));
+            assert_eq!(state.seen_generation, 3, "失败不能推进代次，否则不再重试");
+            assert!(state.reported_device_dead, "失败不能把已报告标志清成 false");
+        }
+        assert!(state.apply_attach(true, 6));
+        assert_eq!(state.seen_generation, 6);
+        assert!(!state.reported_device_dead);
+    }
 }

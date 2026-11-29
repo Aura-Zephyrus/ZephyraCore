@@ -125,6 +125,32 @@ pub enum ControlRange {
     None,
 }
 
+/// 归一化整数边界：`min > max` 时交换，避免 `clamp` 因非法区间 panic。
+fn normalized_i64_bounds(min: Option<i64>, max: Option<i64>) -> (i64, i64) {
+    let mut low = min.unwrap_or(i64::MIN);
+    let mut high = max.unwrap_or(i64::MAX);
+    if low > high {
+        std::mem::swap(&mut low, &mut high);
+    }
+    (low, high)
+}
+
+/// 归一化浮点边界：NaN / 非有限值视为无界，`min > max` 时交换。
+fn normalized_f64_bounds(min: Option<f64>, max: Option<f64>) -> (f64, f64) {
+    let mut low = match min {
+        Some(value) if value.is_finite() => value,
+        _ => f64::NEG_INFINITY,
+    };
+    let mut high = match max {
+        Some(value) if value.is_finite() => value,
+        _ => f64::INFINITY,
+    };
+    if low > high {
+        std::mem::swap(&mut low, &mut high);
+    }
+    (low, high)
+}
+
 impl ControlRange {
     #[must_use]
     pub fn value(&self) -> ControlValue {
@@ -138,22 +164,30 @@ impl ControlRange {
     }
 
     /// 把设置值钳制到设备声明范围；类型不匹配时原样返回（由后端决定拒绝）。
+    ///
+    /// 公开输入绝不会导致 panic：非法区间（`min > max`）会被交换，NaN / 非有限
+    /// 边界视为无界，枚举距离用 `i128` 计算避免 `i64::MIN` 溢出。
     #[must_use]
     pub fn clamp(&self, value: ControlValue) -> ControlValue {
         match (self, value) {
             (Self::Integer { min, max, .. }, ControlValue::Integer(v)) => {
-                ControlValue::Integer(v.clamp(min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX)))
+                let (low, high) = normalized_i64_bounds(*min, *max);
+                ControlValue::Integer(v.clamp(low, high))
             }
             (Self::Float { min, max, .. }, ControlValue::Float(v)) => {
-                let low = min.unwrap_or(f64::NEG_INFINITY);
-                let high = max.unwrap_or(f64::INFINITY);
-                ControlValue::Float(v.clamp(low, high))
+                let (low, high) = normalized_f64_bounds(*min, *max);
+                if v.is_nan() {
+                    // NaN 无法比较大小，原样交给后端拒绝。
+                    ControlValue::Float(v)
+                } else {
+                    ControlValue::Float(v.clamp(low, high))
+                }
             }
             (Self::Enum { possible, .. }, ControlValue::Enum(v)) if !possible.is_empty() => {
                 let nearest = possible
                     .iter()
                     .copied()
-                    .min_by_key(|candidate| (candidate - v).abs())
+                    .min_by_key(|candidate| (i128::from(*candidate) - i128::from(v)).unsigned_abs())
                     .expect("possible 非空");
                 ControlValue::Enum(nearest)
             }
@@ -181,9 +215,11 @@ pub struct ControlFlags {
 }
 
 impl ControlFlags {
+    /// 对应 `matches!(access, ReadWrite | WriteOnly)`：write-only 控制依然可写，
+    /// 只是不可读；只有 `read_only`（只读）或 `disabled` 才拒绝写入。
     #[must_use]
     pub const fn can_write(&self) -> bool {
-        !self.read_only && !self.disabled && !self.write_only
+        !self.disabled && !self.read_only
     }
 
     #[must_use]

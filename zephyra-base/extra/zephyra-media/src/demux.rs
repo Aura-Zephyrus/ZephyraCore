@@ -26,12 +26,95 @@ fn to_us(tb: TimeBase, ts: u64) -> i64 {
     (t.seconds as f64 * 1_000_000.0 + t.frac * 1_000_000.0) as i64
 }
 
-/// 在 MP4 字节流里找 `avcC` box，返回其配置内容。
+/// 解复用循环里只有「流结束」是正常终止；其它错误必须向上传播，
+/// 否则截断 / 损坏的流会被当成完整文件成功返回。
+fn is_demux_eof(err: &symphonia::core::errors::Error) -> bool {
+    matches!(err, symphonia::core::errors::Error::IoError(e)
+        if e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
+/// 反复取包直到正常 EOF；中途任何其它错误都原样返回给调用方。
+fn collect_until_eof<T, E, F>(
+    mut next: F,
+    is_eof: impl Fn(&E) -> bool,
+) -> std::result::Result<Vec<T>, E>
+where
+    F: FnMut() -> std::result::Result<T, E>,
+{
+    let mut out = Vec::new();
+    loop {
+        match next() {
+            Ok(item) => out.push(item),
+            Err(e) if is_eof(&e) => return Ok(out),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 在 MP4 字节流里找 **stsd → avc1/avc3 → avcC** 链路上的配置内容。
+/// 不做无界的 `windows(b"avcC")` 子串搜索：码流里随机的 `avcC` 字节会把后面的
+/// 数据当成 SPS 喂进去；每个 box 都必须先通过 8 字节头里的长度校验。
 fn find_avcc(data: &[u8]) -> Option<&[u8]> {
-    let tag = b"avcC";
-    data.windows(tag.len())
-        .position(|w| w == tag)
-        .map(|i| &data[i + tag.len()..])
+    const MAX_DEPTH: usize = 16;
+    const CONTAINERS: &[&[u8]] = &[
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1", b"avc3", b"mvex", b"moof",
+        b"traf", b"dinf",
+    ];
+
+    fn walk(data: &[u8], depth: usize, in_stsd: bool, in_avc1: bool) -> Option<&[u8]> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            let typ = &data[pos + 4..pos + 8];
+            let child_stsd = in_stsd || typ == b"stsd";
+            let child_avc1 = in_avc1 || (in_stsd && (typ == b"avc1" || typ == b"avc3"));
+            // stsd 前有 version/flags + entry_count；VisualSampleEntry 有 78 字节头。
+            let skip = if typ == b"stsd" {
+                8
+            } else if typ == b"avc1" || typ == b"avc3" {
+                78
+            } else {
+                0
+            };
+
+            if size == 0 {
+                // size==0：box 延伸到父容器末尾。
+                let body = data.get(pos + 8..)?;
+                return walk(
+                    body.get(skip..).unwrap_or_default(),
+                    depth + 1,
+                    child_stsd,
+                    child_avc1,
+                );
+            }
+            if size < 8 || size > data.len() - pos {
+                // 长度字段和剩余数据不符 → 整段不可信，绝不继续往后扫。
+                return None;
+            }
+            let body = &data[pos + 8..pos + size];
+            if typ == b"avcC" {
+                if in_stsd && in_avc1 {
+                    return Some(body);
+                }
+            } else if CONTAINERS.contains(&typ) {
+                if let Some(found) = walk(
+                    body.get(skip..).unwrap_or_default(),
+                    depth + 1,
+                    child_stsd,
+                    child_avc1,
+                ) {
+                    return Some(found);
+                }
+            }
+            pos += size;
+        }
+        None
+    }
+
+    walk(data, 0, false, false)
 }
 
 pub fn probe(path: &Path) -> Result<(Vec<MediaTrackInfo>, Vec<MediaPacket>)> {
@@ -109,8 +192,10 @@ pub fn probe(path: &Path) -> Result<(Vec<MediaTrackInfo>, Vec<MediaPacket>)> {
         });
     }
 
-    let mut packets = Vec::new();
-    while let Ok(packet) = format.next_packet() {
+    let raw_packets = collect_until_eof(|| format.next_packet(), is_demux_eof)
+        .map_err(|e| MediaError::Demux(format!("next_packet failed: {e}")))?;
+    let mut packets = Vec::with_capacity(raw_packets.len());
+    for packet in raw_packets {
         let track_id = packet.track_id();
         let track = format.tracks().iter().find(|t| t.id == track_id);
         let mut codec = track
@@ -208,27 +293,73 @@ mod tests {
         assert_eq!(to_us(TimeBase::new(1, 3), 3), 1_000_000);
     }
 
+    fn box_bytes(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(typ);
+        out.extend_from_slice(payload);
+        out
+    }
+
     #[test]
-    fn find_avcc_pins_returned_offset_and_tail() {
+    fn find_avcc_requires_valid_stsd_avc1_box_chain() {
         assert_eq!(find_avcc(b""), None);
         assert_eq!(find_avcc(b"no tag here"), None);
-        // 当前实现返回 i + tag.len()，即包含随后 4 字节的 box size 字段。
-        assert_eq!(
-            find_avcc(b"avcC\x00\x00\x00\x05\x01\x02"),
-            Some(&b"\x00\x00\x00\x05\x01\x02"[..])
+        // 裸字节里的 avcC 字样不再被当作 box 命中。
+        assert_eq!(find_avcc(b"junk avcC\xde\xad\xbe\xef"), None);
+        // 没有 stsd → avc1 包裹的 avcC 也不命中。
+        assert_eq!(find_avcc(&box_bytes(b"avcC", &[1, 2, 3])), None);
+
+        let config = &[1u8, 0x42, 0x00, 0x1e, 0xff];
+        let avc1_body = [vec![0u8; 78], box_bytes(b"avcC", config)].concat();
+        let stsd_body = [vec![0u8; 8], box_bytes(b"avc1", &avc1_body)].concat();
+        let stsd = box_bytes(b"stsd", &stsd_body);
+        let moov = box_bytes(
+            b"moov",
+            &box_bytes(
+                b"trak",
+                &box_bytes(b"mdia", &box_bytes(b"minf", &box_bytes(b"stbl", &stsd))),
+            ),
         );
-        // 前置字节不参与偏移计算。
+        // 返回 avcC box 的配置 payload（不含 8 字节 box 头）。
+        assert_eq!(find_avcc(&moov), Some(&config[..]));
+
+        // 长度字段越界 → 整段不可信，不能从后面的垃圾里取配置。
+        let mut broken = moov.clone();
+        broken[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(find_avcc(&broken), None);
+        // 长度小于 8 的非法 box 同样拒绝。
+        let mut short = moov;
+        short[0..4].copy_from_slice(&4u32.to_be_bytes());
+        assert_eq!(find_avcc(&short), None);
+    }
+
+    #[test]
+    fn collect_until_eof_stops_cleanly_and_propagates_midstream_errors() {
+        let is_eof = |e: &String| e == "eof";
+        let mut seq = vec![Ok(1), Ok(2), Err("eof".to_string()), Ok(3)];
+        assert_eq!(collect_until_eof(|| seq.remove(0), is_eof), Ok(vec![1, 2]));
+        let mut seq = vec![Ok(1), Err("corrupt".to_string()), Ok(2)];
         assert_eq!(
-            find_avcc(b"ab_avcC\xde\xad\xbe\xef\x77"),
-            Some(&b"\xde\xad\xbe\xef\x77"[..])
+            collect_until_eof(|| seq.remove(0), is_eof),
+            Err("corrupt".to_string())
         );
-        // 多处出现时取第一处。
-        assert_eq!(
-            find_avcc(b"avcC\x00\x00\x00\x00avcC\x01\x02\x03\x04\x09"),
-            Some(&b"\x00\x00\x00\x00avcC\x01\x02\x03\x04\x09"[..])
-        );
-        // tag 恰好在末尾 → 返回空 slice。
-        assert_eq!(find_avcc(b"zzavcC"), Some(&b""[..]));
+        let mut seq: Vec<std::result::Result<i32, String>> = vec![Err("eof".to_string())];
+        assert_eq!(collect_until_eof(|| seq.remove(0), is_eof), Ok(vec![]));
+    }
+
+    #[test]
+    fn is_demux_eof_distinguishes_end_of_stream_from_corruption() {
+        use symphonia::core::errors::Error;
+        let eof = Error::IoError(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "end of stream",
+        ));
+        assert!(is_demux_eof(&eof));
+        assert!(!is_demux_eof(&Error::DecodeError("bad frame")));
+        assert!(!is_demux_eof(&Error::IoError(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "disk read"
+        ))));
     }
 
     #[cfg(feature = "audio")]

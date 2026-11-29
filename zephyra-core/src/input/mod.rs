@@ -40,6 +40,8 @@ pub mod pinch;
 pub mod pointer;
 pub mod recognizer;
 pub mod router;
+/// 核心侧可观测状态（G4 桥字段的真实数据源）。
+pub mod state;
 pub mod text;
 pub mod viewport;
 
@@ -48,10 +50,11 @@ pub use click::{clicks_from, ClickTracker};
 pub use focus::FocusState;
 pub use gesture::StaticGesture;
 pub use manipulation::ManipulationDelta;
-pub use momentum::Momentum;
+pub use momentum::{InertiaState, Momentum};
 pub use pinch::PinchDelta;
-pub use pointer::{PointerEvent, PointerPhase, PointerSource};
+pub use pointer::{PointerEvent, PointerMeta, PointerPhase, PointerSource};
 pub use recognizer::{Gesture, Recognizer};
 pub use router::{InputRouter, RoutedEvent, RoutedEvents};
+pub use state::InputObservability;
 pub use text::{Ime, Key, KeyInput, Modifiers, TextEvent};
 pub use viewport::Viewport;

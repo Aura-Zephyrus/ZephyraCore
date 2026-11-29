@@ -4,6 +4,18 @@
 //! COM 枚举资源（实测 ~2.6KB/次）。`AudioSink::open` 曾做这个预检，导致长稳运行
 //! 中 pagefile 单调增长。现在去掉预检（build_output_stream 自身会校验配置），
 //! 本测试钉住"反复开关不泄漏"。
+//!
+//! # 怎么跑这条 ignored 测试
+//!
+//! CI 的 `cargo test --workspace` 默认**不跑** `#[ignore]` 用例，本测试需要真实
+//! 音频设备 + 观察进程 pagefile，因此保持 ignored。手动跑：
+//!
+//! ```bash
+//! cargo test -p zephyra-media --features audio --test audio_sink_leak -- --ignored --nocapture
+//! ```
+//!
+//! 没有可用音频设备时，测试打印提示后直接返回（不算失败）。**不新增 CI job**：
+//! 跨机器、无声卡环境下 pagefile 基线不可比，强行入 CI 只会制造假红。
 
 #![cfg(feature = "audio")]
 

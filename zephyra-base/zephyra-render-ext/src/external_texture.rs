@@ -1,9 +1,8 @@
 //! 统一帧契约（§4.1，2026-11-21 重设计）。
 //!
 //! 后端无关：一帧 = 描述符（[`FrameDesc`]）+ 来源（[`FrameSource`]）+ 有效期
-//! （`valid_until`）。旧的 `Box<dyn Any>` 不透明句柄与 `ExternalTextureImporter`
-//! trait 已删除：扩展资源由后端直接产出强类型 `ExtResource`，跨契约传递的只有
-//! 元数据与拥有所有权的像素平面。
+//! （`valid_until`）。扩展资源由后端产出强类型 `ExtResource`，跨契约只传元数据
+//! 与拥有所有权的像素平面。
 //!
 //! CPU 平面用 `bytes::Bytes`：Arc-backed 引用计数、跨线程、`Vec::into()` 与
 //! `slice` 都零拷贝，正是解码线程 → UI 线程交付视频帧需要的形状。采集端

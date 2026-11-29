@@ -273,6 +273,18 @@ pub static FILTER: PropertyKey = PropertyKey::new(
     PropertyValue::filter(crate::filter::FilterChain::none()),
 );
 
+/// `box-shadow` 的专用键（A2）。
+///
+/// 旧实现把 `box-shadow` 别名到 [`FILTER`]，而 `apply` 按属性键地址 upsert ——
+/// 同一规则里后写的 `filter:` 会整个盖掉阴影。占用独立键后，apply 把它的
+/// drop-shadow 链**追加**回 FILTER 槽，两者共存；没有 box-shadow 的样式表
+/// 产物逐字节不变。必须注册在 core 的表里，`zstylec` 的 ZST1 编码按
+/// `by_name` + 指针相等校验键。
+pub static BOX_SHADOW: PropertyKey = PropertyKey::new(
+    "BoxShadow",
+    PropertyValue::filter(crate::filter::FilterChain::none()),
+);
+
 /// 材质：一种**高层**表面语义（纯色 / 磨砂玻璃 / 液态玻璃），与 [`FILTER`] 正交。
 ///
 /// # 为什么独立于 [`FILTER`]
@@ -550,6 +562,13 @@ pub static TEXT_SHADOW: PropertyKey =
 /// LCD 子像素排列。值为 `LcdOrder`。
 pub static TEXT_LCD: PropertyKey =
     PropertyKey::inheritable("Text.Lcd", PropertyValue::float(f32::NAN));
+
+/// LCD 自动模式（#2.3）。宿主在 DPI / 显示器排列变化时写入本键；
+/// 未显式给 `Text.Lcd` 时，样式解析按它选择 RGB/BGR。
+///
+/// 默认 `false`：不改变历史行为（`TextStyle::lcd` 仍为 `None`）。
+pub static TEXT_LCD_AUTO: PropertyKey =
+    PropertyKey::inheritable("Text.LcdAuto", PropertyValue::bool(false));
 
 /// 字形绕自身中心旋转（弧度）。
 pub static TEXT_ROTATION: PropertyKey =
@@ -846,3 +865,304 @@ pub static BACKGROUND_BLEND_MODE: PropertyKey =
 /// 但它属于本模块的公开词汇表，保留导入以便后续 `CORNER_RADIUS` 改用该类型。
 #[allow(dead_code)]
 type RadiusDoc = CornerRadius;
+
+// ============================== name registry (WP-F) ==============================
+
+/// Single declaration list for the name → key registry. The **same** list that
+/// declares every static above is repeated here as name/const pairs so the
+/// ZST1 encoder can serialize a property by name and the decoder can recover
+/// the original `&'static PropertyKey` (its address is its identity).
+///
+/// `property_registry!` is the only place the pairs are written; adding a key
+/// without adding its pair fails the `every_key_round_trips_by_address` gate.
+macro_rules! property_registry {
+    ($(($key:ident, $name:expr)),* $(,)?) => {
+        /// Every standard key, in declaration order.
+        pub static ALL_KEYS: &[&'static PropertyKey] = &[$( &$key ),*];
+
+        /// The static identifiers of the same pairs that declare `ALL_KEYS`.
+        /// This is the registry half of "declared statics", so the gate can
+        /// compare it against the identifiers actually declared in this file.
+        #[doc(hidden)]
+        pub static ALL_KEY_IDENTS: &[&'static str] = &[$( stringify!($key) ),*];
+
+        /// The `$name` half of the same pairs that declare `ALL_KEYS`. `by_name`
+        /// is derived from these literals rather than from `PropertyKey::name()`,
+        /// so a wrong literal is live data and the registry gate can catch it.
+        #[doc(hidden)]
+        pub static ALL_NAME_PAIRS: &[(&'static str, &'static PropertyKey)] = &[
+            $(($name, &$key)),*
+        ];
+
+        /// Name → key lookup. `None` means the name is not a standard key; the
+        /// ZST1 encoder turns that into a hard build error. Built from the
+        /// declared name/const pairs, so every literal is exercised on lookup.
+        pub fn by_name(name: &str) -> Option<&'static PropertyKey> {
+            ALL_NAME_PAIRS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, k)| *k)
+        }
+    };
+}
+
+property_registry! {
+    (PADDING, "Padding"),
+    (WIDTH, "Width"),
+    (HEIGHT, "Height"),
+    (DIRECTION, "Direction"),
+    (SPACING, "Spacing"),
+    (CROSS_ALIGN, "CrossAlign"),
+    (MAIN_ALIGN, "MainAlign"),
+    (COLLAPSED, "Collapsed"),
+    (OVERFLOW, "Overflow"),
+    (POSITION, "Position"),
+    (ANCHOR, "Anchor"),
+    (LEFT, "Left"),
+    (TOP, "Top"),
+    (FLEX_DIRECTION, "FlexDirection"),
+    (FLEX_WRAP, "FlexWrap"),
+    (ALIGN_CONTENT, "AlignContent"),
+    (ALIGN_SELF, "AlignSelf"),
+    (FLEX_GROW, "FlexGrow"),
+    (FLEX_SHRINK, "FlexShrink"),
+    (FLEX_BASIS, "FlexBasis"),
+    (ORDER, "Order"),
+    (BACKGROUND, "Background"),
+    (CORNER_RADIUS, "CornerRadius"),
+    (CORNER_SHAPE, "CornerShape"),
+    (BORDER_COLOR, "BorderColor"),
+    (BORDER_WIDTH, "BorderWidth"),
+    (OPACITY, "Opacity"),
+    (TRANSLATE_X, "TranslateX"),
+    (TRANSLATE_Y, "TranslateY"),
+    (SCALE_X, "ScaleX"),
+    (SCALE_Y, "ScaleY"),
+    (LAYER, "Layer"),
+    (CLIP_RECT, "ClipRect"),
+    (SCROLL_OFFSET_X, "Scroll.OffsetX"),
+    (SCROLL_OFFSET_Y, "Scroll.OffsetY"),
+    (SCROLL_CONTENT_WIDTH, "Scroll.ContentWidth"),
+    (SCROLL_CONTENT_HEIGHT, "Scroll.ContentHeight"),
+    (SELECTION_BEGIN, "Text.SelectionBegin"),
+    (SELECTION_END, "Text.SelectionEnd"),
+    (FILTER, "Filter"),
+    (BOX_SHADOW, "BoxShadow"),
+    (MATERIAL, "Material"),
+    (MATERIAL_PARAMS, "MaterialParams"),
+    (DECORATIONS, "Decorations"),
+    (BLEND_MODE, "BlendMode"),
+    (RENDER_SOURCE, "RenderSource"),
+    (PATH_DATA, "Path.Data"),
+    (IMAGE_TEXTURE, "Image.Texture"),
+    (IMAGE_SIZE, "Image.Size"),
+    (IMAGE_TINT, "Image.Tint"),
+    (IMAGE_SRC, "Image.Src"),
+    (ICON_NAME, "Icon.Name"),
+    (ICON_COLOR, "Icon.Color"),
+    (TEXT, "Text"),
+    (TEXT_SIZE, "Text.Size"),
+    (TEXT_COLOR, "Text.Color"),
+    (TEXT_MAX_WIDTH, "Text.MaxWidth"),
+    (TEXT_LINE_HEIGHT, "Text.LineHeight"),
+    (FONT_FAMILY, "Font.Family"),
+    (FONT_WEIGHT, "Font.Weight"),
+    (TEXT_LETTER_SPACING, "Text.LetterSpacing"),
+    (TEXT_WORD_SPACING, "Text.WordSpacing"),
+    (TEXT_PARAGRAPH_SPACING, "Text.ParagraphSpacing"),
+    (TEXT_ALIGN, "Text.Align"),
+    (TEXT_DIRECTION, "Text.Direction"),
+    (TEXT_SCALE, "Text.Scale"),
+    (TEXT_MAX_LINES, "Text.MaxLines"),
+    (TEXT_ELLIPSIS, "Text.Ellipsis"),
+    (TEXT_HYPHENS, "Text.Hyphens"),
+    (TEXT_PALETTE, "Text.Palette"),
+    (TEXT_STRUT, "Text.Strut"),
+    (TEXT_VARIATIONS, "Text.Variations"),
+    (FONT_FEATURES, "Font.Features"),
+    (TEXT_DECORATION, "Text.Decoration"),
+    (TEXT_DECORATION_STYLE, "Text.DecorationStyle"),
+    (TEXT_DECORATION_MODE, "Text.DecorationMode"),
+    (TEXT_DECORATION_THICKNESS, "Text.DecorationThickness"),
+    (TEXT_DECORATION_OFFSET, "Text.DecorationOffset"),
+    (TEXT_DECORATION_THICKNESS_MULTIPLIER, "Text.DecorationThicknessMultiplier"),
+    (TEXT_EMBOLDEN, "Text.Embolden"),
+    (TEXT_SHADOW, "Text.Shadow"),
+    (TEXT_LCD, "Text.Lcd"),
+    (TEXT_LCD_AUTO, "Text.LcdAuto"),
+    (TEXT_ROTATION, "Text.Rotation"),
+    (TEXT_PATH, "Text.Path"),
+    (CURSOR, "Text.Cursor"),
+    (INTERACTIVE, "Interactive"),
+    (WINDOW_DRAG, "Window.Drag"),
+    (ANIMATION, "Animation"),
+    (ANIMATION_PROGRESS, "Animation.Progress"),
+    (ANIMATION_PLAY_STATE, "Animation.PlayState"),
+    (SELECTED, "Selected"),
+    (DISABLED, "Disabled"),
+    (FOCUSABLE, "Focusable"),
+    (FOCUSED, "Focused"),
+    (ACTIVATABLE, "Activatable"),
+    (HOVERED, "Hovered"),
+    (PRESSED, "Pressed"),
+    (MOTION, "Motion"),
+    (MOTION_STEP, "Motion.Step"),
+    (MOTION_DURATION, "Motion.Duration"),
+    (MOTION_DELAY, "Motion.Delay"),
+    (MOTION_EASING, "Motion.Easing"),
+    (MOTION_ITERATIONS, "Motion.Iterations"),
+    (FONT_STYLE, "Font.Style"),
+    (FONT_STRETCH, "Font.Stretch"),
+    (FONT_OPTICAL_SIZING, "Font.OpticalSizing"),
+    (FONT_SIZE_ADJUST, "Font.SizeAdjust"),
+    (TEXT_TRANSFORM, "Text.Transform"),
+    (WHITE_SPACE, "White.Space"),
+    (TEXT_INDENT, "Text.Indent"),
+    (TEXT_STROKE, "Text.Stroke"),
+    (TEXT_EMPHASIS, "Text.Emphasis"),
+    (TAB_SIZE, "Tab.Size"),
+    (TEXT_DECORATION_COLOR, "Text.DecorationColor"),
+    (TEXT_ALIGN_LAST, "Text.AlignLast"),
+    (Z_INDEX, "ZIndex"),
+    (OUTLINE, "Outline"),
+    (OUTLINE_WIDTH, "OutlineWidth"),
+    (OUTLINE_COLOR, "OutlineColor"),
+    (OUTLINE_STYLE, "OutlineStyle"),
+    (OUTLINE_OFFSET, "OutlineOffset"),
+    (MARGIN, "Margin"),
+    (MARGIN_TOP, "MarginTop"),
+    (MARGIN_RIGHT, "MarginRight"),
+    (MARGIN_BOTTOM, "MarginBottom"),
+    (MARGIN_LEFT, "MarginLeft"),
+    (GRID_TEMPLATE_COLUMNS, "GridTemplateColumns"),
+    (GRID_TEMPLATE_ROWS, "GridTemplateRows"),
+    (GRID_AUTO_FLOW, "GridAutoFlow"),
+    (GRID_AREA, "GridArea"),
+    (MASK_IMAGE, "MaskImage"),
+    (MASK_MODE, "MaskMode"),
+    (MASK_COMPOSITE, "MaskComposite"),
+    (PADDING_TOP, "PaddingTop"),
+    (PADDING_RIGHT, "PaddingRight"),
+    (PADDING_BOTTOM, "PaddingBottom"),
+    (PADDING_LEFT, "PaddingLeft"),
+    (OVERFLOW_X, "OverflowX"),
+    (OVERFLOW_Y, "OverflowY"),
+    (OVERFLOW_CLIP_MARGIN, "OverflowClipMargin"),
+    (ASPECT_RATIO, "AspectRatio"),
+    (BOX_SIZING, "BoxSizing"),
+    (STICKY_TOP, "StickyTop"),
+    (SCROLL_BEHAVIOR, "ScrollBehavior"),
+    (SCROLL_SNAP_TYPE, "ScrollSnapType"),
+    (SCROLLBAR_WIDTH, "ScrollbarWidth"),
+    (OBJECT_FIT, "ObjectFit"),
+    (OBJECT_POSITION, "ObjectPosition"),
+    (IMAGE_RENDERING, "ImageRendering"),
+    (STROKE_WIDTH, "StrokeWidth"),
+    (STROKE_COLOR, "StrokeColor"),
+    (FILL_RULE, "FillRule"),
+    (TRANSLATE, "Translate"),
+    (SCALE, "Scale"),
+    (ROTATE, "Rotate"),
+    (SKEW_X, "SkewX"),
+    (SKEW_Y, "SkewY"),
+    (TRANSFORM_ORIGIN, "TransformOrigin"),
+    (TRANSFORM, "Transform"),
+    (BACKGROUND_IMAGE, "Background.Image"),
+    (BACKGROUND_COLOR, "Background.Color"),
+    (BACKGROUND_POSITION, "Background.Position"),
+    (BACKGROUND_SIZE, "Background.Size"),
+    (BACKGROUND_REPEAT, "Background.Repeat"),
+    (BACKGROUND_CLIP, "Background.Clip"),
+    (BACKGROUND_ORIGIN, "Background.Origin"),
+    (BACKGROUND_ATTACHMENT, "Background.Attachment"),
+    (BACKGROUND_BLEND_MODE, "Background.BlendMode"),
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    /// All `pub static X: PropertyKey` declarations in this very file. Reading the
+    /// source keeps the gate honest: a new static that is never added to
+    /// `property_registry!` shows up here and fails the assertion below (the old
+    /// hard-coded `ALL_KEYS.len()` check could not see it).
+    fn declared_key_names() -> Vec<&'static str> {
+        let src = include_str!("props.rs");
+        let mut out = Vec::new();
+        for line in src.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("pub static ") {
+                if rest.contains(": PropertyKey") {
+                    let name = rest
+                        .split(|c: char| c.is_whitespace() || c == ':')
+                        .next()
+                        .expect("static name");
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_key_round_trips_by_address() {
+        // 169 = the original 167 keys + `TEXT_LCD_AUTO` (other work) + `BOX_SHADOW` (A2).
+        assert_eq!(ALL_KEYS.len(), 169, "registry must list every static key");
+        for key in ALL_KEYS {
+            let found = by_name(key.name())
+                .unwrap_or_else(|| panic!("missing registry entry for {}", key.name()));
+            assert!(
+                std::ptr::eq(found, *key),
+                "{} must resolve to the original static address",
+                key.name()
+            );
+        }
+        assert!(by_name("No.Such.Property").is_none());
+    }
+
+    #[test]
+    fn declared_statics_are_all_registered() {
+        let mut declared = declared_key_names();
+        let mut registered: Vec<&'static str> = ALL_KEY_IDENTS.to_vec();
+        // 169 = 167 originals + `TEXT_LCD_AUTO` (other work) + `BOX_SHADOW` (A2).
+        assert_eq!(
+            declared.len(),
+            169,
+            "props.rs must declare exactly 169 PropertyKey statics"
+        );
+        assert_eq!(
+            ALL_KEYS.len(),
+            declared.len(),
+            "every declared static must have a property_registry! pair"
+        );
+        declared.sort_unstable();
+        registered.sort_unstable();
+        assert_eq!(
+            declared, registered,
+            "a declared static is missing its property_registry! pair (or vice versa)"
+        );
+    }
+
+    #[test]
+    fn registry_name_literals_match_key_names() {
+        assert_eq!(ALL_NAME_PAIRS.len(), ALL_KEYS.len());
+        let mut names: Vec<&'static str> = ALL_NAME_PAIRS.iter().map(|(n, _)| *n).collect();
+        for (name, key) in ALL_NAME_PAIRS {
+            assert_eq!(
+                *name,
+                key.name(),
+                "registry literal {name} != PropertyKey::name() {:?}",
+                key.name()
+            );
+            let resolved = by_name(name).expect("literal must resolve");
+            assert!(
+                std::ptr::eq(resolved, *key),
+                "{name} must resolve to its original static address"
+            );
+        }
+        let before = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), before, "registry names must be unique");
+    }
+}

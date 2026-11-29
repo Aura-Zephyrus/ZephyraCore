@@ -223,6 +223,32 @@ fn missing_binding_is_falsy_not_panic() {
     ));
 }
 
+#[test]
+fn range_rejects_saturating_and_non_finite_counts() {
+    let h = host(vec![]);
+    let r = |n| Expr::Call("range", vec![Expr::LitF(n)]);
+    // 合法计数保持原语义。
+    assert_eq!(
+        ev(&r(3.0), &h, ""),
+        Val::L(vec![Val::F(0.0), Val::F(1.0), Val::F(2.0)])
+    );
+    // 1e30/∞ 经 `as usize` 会饱和成 usize::MAX（旧实现触发巨额分配/中止）。
+    assert_eq!(ev(&r(1e30), &h, ""), Val::L(vec![]));
+    assert_eq!(ev(&r(f32::INFINITY), &h, ""), Val::L(vec![]));
+    assert_eq!(ev(&r(f32::NAN), &h, ""), Val::L(vec![]));
+    assert_eq!(ev(&r(-5.0), &h, ""), Val::L(vec![]));
+}
+
+#[test]
+fn unknown_call_degrades_without_debug_panic() {
+    let h = host(vec![]);
+    // 旧版/损坏的二进制可以携带未注册调用名；debug 构建也不能炸帧。
+    assert_eq!(
+        ev(&Expr::Call("not_a_registered_call", vec![]), &h, ""),
+        Val::B(false)
+    );
+}
+
 // ============================== instantiate ==============================
 
 fn bare(tag: NodeTag, key: &'static str, classes: Vec<ClassTok>) -> Node {
@@ -268,6 +294,45 @@ fn builds_elements_with_keys_classes_text() {
     use zephyra_core::property::PropertyValue;
     let text = el.props().lookup(&props::TEXT).map(|(v, _)| v);
     assert!(matches!(text, Some(PropertyValue::StaticStr("ui.ok"))));
+}
+
+#[test]
+fn class_tokens_emit_only_whole_words() {
+    let ui = Ui::new(RawUi {
+        components: vec![],
+        pages: vec![Page {
+            name: "p",
+            root: vec![bare(
+                NodeTag::Control,
+                "cb",
+                vec![
+                    ClassTok::Lit("rin-checkbox"),
+                    ClassTok::Lit(""), // 损坏 IR 的空静态词不发
+                    ClassTok::If {
+                        cond: Expr::LitB(true),
+                        tok: "", // `{checked ? '' : ''}` 的空臂不发
+                    },
+                    ClassTok::If {
+                        cond: Expr::LitB(true),
+                        tok: "checked",
+                    },
+                    // 多词结果是源文件的错，但实例化期应切成单词，别聚成
+                    // 一个 `"a b"`（选择器/UIA 按 `.a` / `.b` 匹配）。
+                    ClassTok::Dyn(Expr::Cond(
+                        Box::new(Expr::LitB(true)),
+                        Box::new(Expr::LitS("a  b")),
+                        Box::new(Expr::LitS("")),
+                    )),
+                    ClassTok::Dyn(Expr::LitS("   ")),
+                ],
+            )],
+        }],
+    })
+    .unwrap();
+    let h = host(vec![]);
+    let mut it = Interner::new();
+    let els = ui.build("p", &h, &mut it).unwrap();
+    assert_eq!(els[0].style_names(), &["rin-checkbox", "checked", "a", "b"]);
 }
 
 #[test]

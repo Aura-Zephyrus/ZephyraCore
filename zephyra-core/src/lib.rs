@@ -41,7 +41,7 @@
 //! | [`property`] | 属性定义、存储、继承、变更通知、样式化 | DependencyProperty |
 //! | [`theme`] | 设计令牌 + Light/Dark + 运行时切换 | ThemeResource、ResourceDictionary |
 //! | [`props`] | 本框架认识的属性键（含各自是否影响布局） | — |
-//! | [`id`] | 身份：`NodeTag` / `ElementKey` / `ElementKind` | — |
+//! | [`id`] | 身份：`NodeTag` / `ElementKey` / `ElementKind` / `DomId`（DOM 缓存身份，非外观） | — |
 //! | [`element`] | **声明**：一棵可丢弃的 `Element` 树 | — |
 //! | [`node`] | **保留**：跨帧存活的状态 + 脏标记 | Visual Tree |
 //! | [`diff`] | 新旧对账，产出 `DiffStats` | — |
@@ -103,6 +103,7 @@ pub mod layout;
 pub mod layout_extra;
 pub mod node;
 pub mod paint;
+pub mod parallel;
 pub mod property;
 pub mod props;
 pub mod responsive;
@@ -114,6 +115,21 @@ pub mod tooltip;
 /// Structured transform values (WP2 gaps G14–G22). `Translate2D`/`Scale2D`
 /// expand into the existing split keys; the rest are syntax/data only.
 pub mod transform_values;
+
+// The module-level (`//!`) docs in `transform_values.rs` refer to these value types
+// with bare intra-doc links (e.g. `[`Translate2D`]`). rustdoc resolves such links in
+// the crate-root scope, so make the types available there during doc builds. This
+// keeps every link pointing at the real type without editing the module file (or
+// weakening the crate's broken-intra-doc-link lint).
+#[cfg(doc)]
+pub use transform_values::{Rotate, Scale2D, Skew, Transform, TransformOrigin, Translate2D};
+
+// Same crate-root resolution helper for the SVG/rasterization docs: bare
+// intra-doc links such as [`path_coverage`] are resolved from the crate root,
+// so expose the real module there during doc builds instead of weakening the
+// broken-intra-doc-link lint or editing the module docs.
+#[cfg(doc)]
+pub use paint::path_coverage;
 pub mod visual;
 
 // 测试模块必须 gate 在 `cfg(test)` 下。不加的话它们会编进正式产物，而其中的

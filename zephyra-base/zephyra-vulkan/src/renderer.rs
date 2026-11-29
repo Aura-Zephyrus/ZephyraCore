@@ -42,7 +42,7 @@ use zephyra_render_ext::prelude::{CpuPlanes, ExternalTextureFormat};
 use zephyra_render_ext::registration::HookContext;
 use zephyra_render_ext::types::Rect as ExtRect;
 
-use crate::surface::{Device, SurfaceError};
+use crate::surface::{Device, GenerationRetire, SurfaceError, FENCE_WAIT_TIMEOUT_NS};
 
 /// 顶点属性表（8 个属性，与 `zephyra_fx::quad::Vertex` 一一对应）。
 ///
@@ -287,6 +287,25 @@ struct Rt {
     memory: vk::DeviceMemory,
     /// 这张 RT 的像素尺寸 —— `snapshot_dst` 的 resolve 区域要用它。
     size: (u32, u32),
+}
+
+/// 已从 `Renderer` 摘下、但要等某次提交的围栏确认后才能销毁的 MSAA 目标。
+#[derive(Debug)]
+pub(crate) struct RetiredMsaa {
+    image: vk::Image,
+    view: vk::ImageView,
+    memory: vk::DeviceMemory,
+}
+
+impl RetiredMsaa {
+    fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            // 视图 → 图像 → 内存：先断引用，再释放底层对象。
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
 }
 
 /// 一次离屏内容趟的 RT 上下文（PS 变体要采样目标时用）。
@@ -540,6 +559,8 @@ pub struct Renderer {
     msaa_image: Option<vk::Image>,
     msaa_view: Option<vk::ImageView>,
     msaa_memory: Option<vk::DeviceMemory>,
+    /// resize 期间被摘下的旧 MSAA 目标：等引用它的提交完成后才销毁。
+    msaa_retire: GenerationRetire<RetiredMsaa>,
     /// 离屏 RT 对（模糊乒乓）。
     rt_a: Option<Rt>,
     rt_b: Option<Rt>,
@@ -1056,6 +1077,7 @@ impl Renderer {
             msaa_image: None,
             msaa_view: None,
             msaa_memory: None,
+            msaa_retire: GenerationRetire::new(),
             rt_a: None,
             rt_b: None,
             rt_framebuffers: None,
@@ -1404,20 +1426,56 @@ impl Renderer {
         self.rt_size = None;
     }
 
+    /// 把当前 MSAA 目标摘下来，等第 `safe_after` 次提交完成再销毁。
+    ///
+    /// `None` 表示没有在途提交（或围栏已确认），可以立即销毁。摘下后
+    /// `msaa_size = None`，下一次 `ensure_msaa` 会按新尺寸重建。
+    pub(crate) fn retire_msaa(&mut self, safe_after: Option<u64>) {
+        let image = self.msaa_image.take();
+        let view = self.msaa_view.take();
+        let memory = self.msaa_memory.take();
+        self.msaa_size = None;
+        let Some((image, view, memory)) = image.zip(view).zip(memory).map(|((i, v), m)| (i, v, m))
+        else {
+            return;
+        };
+        let retired = RetiredMsaa {
+            image,
+            view,
+            memory,
+        };
+        let device = &self.device;
+        match safe_after {
+            Some(gen) => self.msaa_retire.defer(gen, retired, |r| r.destroy(device)),
+            None => retired.destroy(device),
+        }
+    }
+
+    /// 第 `generation` 次提交已完成：回收所有依赖代次 ≤ 它的旧 MSAA 目标。
+    pub(crate) fn retire_msaa_through(&mut self, generation: u64) {
+        let device = &self.device;
+        self.msaa_retire
+            .drain_through(generation, |r| r.destroy(device));
+    }
+
+    /// 停机兜底：调用方必须先等过相关围栏。
+    pub(crate) fn retire_msaa_all(&mut self) {
+        let device = &self.device;
+        self.msaa_retire.drain_all(|r| r.destroy(device));
+    }
+
     /// MSAA 目标视图（`samples <= 1` 时 None）。尺寸变化时重建。
+    ///
+    /// ⚠ 调用方必须已经确认上一次提交完成：尺寸变化会销毁旧 MSAA 图像。
+    /// resize 路径请先用 [`Renderer::retire_msaa`] 把旧目标交给延迟队列。
     pub fn ensure_msaa(&mut self, dev: &Device, size: (u32, u32)) -> Option<vk::ImageView> {
         if self.samples <= 1 {
             return None;
         }
         if self.msaa_size != Some(size) {
-            if let (Some(i), Some(v), Some(m)) = (self.msaa_image, self.msaa_view, self.msaa_memory)
-            {
-                unsafe {
-                    self.device.destroy_image_view(v, None);
-                    self.device.destroy_image(i, None);
-                    self.device.free_memory(m, None);
-                }
-            }
+            // 尺寸变化时先销毁旧目标。生产路径（host）在调用本方法前已经
+            // 等过最老围栏，因此这里立即销毁是安全的；测试路径没有在途提交。
+            self.retire_msaa(None);
             let (image, view, memory) = create_image_texture(
                 &self.device,
                 dev,
@@ -4202,7 +4260,7 @@ fn upload_plane_from_layout(
             )
             .map_err(|e| SurfaceError::new("submit upload", e.to_string()))?;
         device
-            .wait_for_fences(&[fence], true, u64::MAX)
+            .wait_for_fences(&[fence], true, FENCE_WAIT_TIMEOUT_NS)
             .map_err(|e| SurfaceError::new("wait upload", e.to_string()))?;
         device.destroy_fence(fence, None);
         device.free_command_buffers(dev.command_pool, &cmds);

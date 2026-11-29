@@ -22,11 +22,23 @@
 //! 还原源码拼写，所以 [`format`] 直接吃原文、只重排空白 —— 见 `fmt` 模块文档。
 
 mod check;
+// dev 编译路径的共享原语（内容寻址缓存 / 变更去抖 / 原子快照 / 后台 worker）。
+// 不新增依赖：以 `#[path]` 包含 zephyra-fx 里那份 std-only 实现。
+mod dev_cache;
+#[path = "../../zephyra-fx/src/dev_compile_cache.rs"]
+pub mod dev_compile_cache;
+/// ZST1 release encoder (WP-F). Dev paths keep using `parse` only.
+pub mod encode;
 mod errors;
 mod fmt;
 mod parse;
 mod props_map;
 mod value;
+/// Deterministic binary codecs for the registered `PropertyValue::Custom`
+/// payload types (WP-F gap fix). Exposed so the shared core codec can delegate.
+pub mod zst1_custom;
+
+pub use dev_cache::{parse_cached, parse_many_cached, SheetStack};
 
 // P5: 渐变/背景层的值类型（🔴 语法层）。会被 `value_ext_background` 与测试共用。
 pub(crate) mod gradient;
@@ -37,7 +49,24 @@ pub use check::{check, check_file, check_text, has_errors, Diag, FileReport, Lev
 // 不叫 `format` —— 那会跟 std 的 `format!` 宏撞名，`cargo doc` 直接
 // 「error: `format` is both a function and a macro」整个 crate 都文档不出来。
 pub use fmt::{format as format_style, is_formatted};
-pub use parse::{parse, ParseResult};
+pub use parse::ParseResult;
+
+/// 解析一份 `.zstyle`（与历史签名逐字一致）。
+///
+/// dev（debug）构建里按 `(name, bytes)` 内容寻址：同一份源码在同一进程里只解析
+/// 一次，reload 时未变化的 sheet 直接复用上次的 IR。解析是纯函数，缓存命中
+/// 返回的值与冷调用逐字节一致（见 `dev_cache` 的测试）。release 路径不缓存，
+/// 保持一次性加载的原始行为。
+pub fn parse(name: &str, css: &str) -> ParseResult {
+    #[cfg(debug_assertions)]
+    {
+        dev_cache::parse_cached(name, css).as_ref().clone()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        parse::parse(name, css)
+    }
+}
 
 /// 全部受支持的 CSS 属性名（`zstylec props` 的数据源）。
 ///

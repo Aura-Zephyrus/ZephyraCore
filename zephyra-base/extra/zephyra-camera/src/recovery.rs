@@ -203,6 +203,12 @@ impl RecoveryController {
         self.first_frame_confirmed = false;
     }
 
+    /// 记录一次真实重启尝试的时间。所有会触发重启的分支都必须调用它，
+    /// 否则 `CameraBusy` / `Transient` 不写时间戳，冷却门形同虚设。
+    fn stamp_attempt(&mut self) {
+        self.last_attempt = Some(Instant::now());
+    }
+
     /// 一次成功打开/重启后调用：清除连续失败计数，但保留累计 GPU 降级状态。
     pub fn note_success(&mut self) {
         self.restart_count = 0;
@@ -225,6 +231,7 @@ impl RecoveryController {
             FailureKind::Transient => {
                 self.transient_count += 1;
                 if self.transient_count <= self.policy.transient_retries {
+                    self.stamp_attempt();
                     RecoveryAction::RetryTransient {
                         delay: self.policy.transient_delay,
                     }
@@ -238,13 +245,20 @@ impl RecoveryController {
                 if self.restart_count > self.policy.max_restarts {
                     RecoveryAction::GiveUp
                 } else {
+                    self.stamp_attempt();
                     RecoveryAction::RestartStream
                 }
             }
             FailureKind::D3dDeviceRemoved => {
                 self.gpu_restart_count += 1;
-                self.last_attempt = Some(Instant::now());
+                self.stamp_attempt();
                 if self.permanent_fallback {
+                    // 已永久降级后仍要服从 max_restarts：否则每次 D3D 设备移除
+                    // 都会无限重启，永远不 GiveUp。
+                    if self.restart_count >= self.policy.max_restarts {
+                        return RecoveryAction::GiveUp;
+                    }
+                    self.restart_count += 1;
                     return RecoveryAction::RestartStream;
                 }
                 if self.gpu_restart_count > self.policy.gpu_restarts_before_fallback {
@@ -259,7 +273,7 @@ impl RecoveryController {
                     return RecoveryAction::GiveUp;
                 }
                 self.restart_count += 1;
-                self.last_attempt = Some(Instant::now());
+                self.stamp_attempt();
                 RecoveryAction::RestartStream
             }
         }

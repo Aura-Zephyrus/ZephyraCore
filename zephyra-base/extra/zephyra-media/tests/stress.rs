@@ -2,50 +2,77 @@
 
 use zephyra_media::{MediaPlayer, PlayerOptions};
 
-fn fixture() -> std::path::PathBuf {
-    let p = std::env::temp_dir()
+/// 每个测试用**独立**的临时目录（pid + 线程）。
+///
+/// cargo test 默认并行，早先所有测试共享 `temp_dir()/zephyra-media-test/test.mp4`：
+/// 一边用 ffmpeg 重写、一边 `MediaPlayer::open` 读，必然撞上半截文件。
+fn fixture_dir() -> std::path::PathBuf {
+    let tid = format!("{:?}", std::thread::current().id());
+    let tid: String = tid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    std::env::temp_dir()
         .join("zephyra-media-test")
-        .join("test.mp4");
-    if !p.exists() {
-        // 与 playback.rs 共享：若不存在则由该测试先生成。
-        let dir = p.parent().unwrap();
-        std::fs::create_dir_all(dir).unwrap();
-        std::process::Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=64x48:rate=5",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000",
-                "-t",
-                "0.4",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-shortest",
-                "-f",
-                "mp4",
-                p.to_str().unwrap(),
-                "-y",
-            ])
-            .status()
-            .ok();
+        .join(format!("{}-{}", std::process::id(), tid))
+}
+
+/// 生成本测试专属的 MP4。ffmpeg 缺失 / 生成失败时返回 `None` 让调用方跳过 ——
+/// CI 不保证装了 ffmpeg，不能因为环境缺工具就把测试判红。
+fn fixture() -> Option<std::path::PathBuf> {
+    let dir = fixture_dir();
+    let path = dir.join("test.mp4");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+        return Some(path);
     }
-    p
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48:rate=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "0.4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-f",
+            "mp4",
+            path.to_str().unwrap(),
+        ])
+        .status();
+    match status {
+        Ok(s) if s.success() => {}
+        other => {
+            eprintln!("ffmpeg 不可用或生成 fixture 失败（{other:?}），跳过该测试");
+            return None;
+        }
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+        Some(path)
+    } else {
+        eprintln!("ffmpeg 没产出可用文件，跳过该测试");
+        None
+    }
 }
 
 #[test]
 fn repeated_open_drop_does_not_hang_or_leak_threads() {
-    let path = fixture();
+    let Some(path) = fixture() else {
+        return;
+    };
     for _ in 0..20 {
         let player = MediaPlayer::open(&path, PlayerOptions::default()).unwrap();
         drop(player);
@@ -54,7 +81,9 @@ fn repeated_open_drop_does_not_hang_or_leak_threads() {
 
 #[test]
 fn video_frames_have_geometrically_valid_cpu_planes() {
-    let path = fixture();
+    let Some(path) = fixture() else {
+        return;
+    };
     let player = MediaPlayer::open(&path, PlayerOptions::default()).unwrap();
     let mut checked = 0;
     for _ in 0..500 {
@@ -80,7 +109,9 @@ fn video_frames_have_geometrically_valid_cpu_planes() {
 
 #[test]
 fn audio_frames_have_expected_sample_rate_and_nonzero_samples() {
-    let path = fixture();
+    let Some(path) = fixture() else {
+        return;
+    };
     let player = MediaPlayer::open(&path, PlayerOptions::default()).unwrap();
     let mut checked = 0;
     for _ in 0..500 {
@@ -153,7 +184,9 @@ fn cpu_video_desc_maps_all_supported_formats() {
 
 #[test]
 fn present_video_frame_never_drops_future_frames_permanently() {
-    let path = fixture();
+    let Some(path) = fixture() else {
+        return;
+    };
     let player = MediaPlayer::open(&path, PlayerOptions::default()).unwrap();
     // 时钟还没走到任何帧的 PTS 时，应返回 None 但把帧缓存起来，
     // 下一次（推进时钟后）应能取到同一帧，而不是永久丢弃。

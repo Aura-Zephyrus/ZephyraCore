@@ -30,12 +30,152 @@
 use std::hash::{Hash, Hasher};
 
 use crate::context::Context;
+
+// PERF-DIAG: 仅 debug、仅显式开 env 时统计首帧绘制阶段（整形 vs 栅格化）。
+// 不改任何渲染行为；release 完全编译掉。
+#[cfg(debug_assertions)]
+mod paint_diag {
+    use std::cell::RefCell;
+    use std::time::Instant;
+
+    #[derive(Default, Debug)]
+    pub(crate) struct Diag {
+        pub(crate) passes: u32,
+        pub(crate) text_nodes: u32,
+        pub(crate) shape_calls: u32,
+        pub(crate) shape_us: u64,
+        pub(crate) quad_calls: u32,
+        pub(crate) quad_us: u64,
+        pub(crate) quad_glyphs: usize,
+        pub(crate) revisions: Vec<u64>,
+    }
+
+    impl Diag {
+        // const 构造：`Default::default()` 不是 const fn，放进 `const {}` 会触发 E0015。
+        const fn empty() -> Self {
+            Self {
+                passes: 0,
+                text_nodes: 0,
+                shape_calls: 0,
+                shape_us: 0,
+                quad_calls: 0,
+                quad_us: 0,
+                quad_glyphs: 0,
+                revisions: Vec::new(),
+            }
+        }
+    }
+
+    thread_local! {
+        static DIAG: RefCell<Diag> = const { RefCell::new(Diag::empty()) };
+        static ENABLED: bool = std::env::var_os("ZEPHYRA_PAINT_DIAG").is_some();
+    }
+
+    pub(crate) fn enabled() -> bool {
+        ENABLED.with(|e| *e)
+    }
+
+    pub(crate) fn reset() {
+        DIAG.with(|d| *d.borrow_mut() = Diag::default());
+    }
+
+    pub(crate) fn on_pass() {
+        DIAG.with(|d| d.borrow_mut().passes += 1);
+    }
+
+    pub(crate) fn on_text() {
+        DIAG.with(|d| d.borrow_mut().text_nodes += 1);
+    }
+
+    pub(crate) fn on_shape(us: u64) {
+        DIAG.with(|d| {
+            let mut d = d.borrow_mut();
+            d.shape_calls += 1;
+            d.shape_us += us;
+        });
+    }
+
+    pub(crate) fn on_quads(us: u64, count: usize) {
+        DIAG.with(|d| {
+            let mut d = d.borrow_mut();
+            d.quad_calls += 1;
+            d.quad_us += us;
+            d.quad_glyphs += count;
+        });
+    }
+
+    pub(crate) fn on_revision(r: u64) {
+        DIAG.with(|d| {
+            let mut d = d.borrow_mut();
+            if !d.revisions.contains(&r) {
+                d.revisions.push(r);
+            }
+        });
+    }
+
+    pub(crate) fn report(elapsed: std::time::Duration) {
+        DIAG.with(|d| {
+            let d = d.borrow();
+            eprintln!(
+                "[PAINT-DIAG] render {:?}: passes={} text_nodes={} shape_calls={} shape={}us quad_calls={} quad={}us quads={} revisions={:?}",
+                elapsed,
+                d.passes,
+                d.text_nodes,
+                d.shape_calls,
+                d.shape_us,
+                d.quad_calls,
+                d.quad_us,
+                d.quad_glyphs,
+                d.revisions
+            );
+        });
+    }
+
+    pub(crate) fn now() -> Instant {
+        Instant::now()
+    }
+}
+
 use crate::core::{Color, CornerRadius, Point, Rect};
 use crate::layout::Position;
 use crate::node::Node;
 use crate::visual;
 
 pub use zephyra_vector::paint::*;
+
+/// 路径的**解析覆盖率**光栅化（三角形汤 → 像素对齐的覆盖率条）。
+///
+/// 只被需要精确边缘 AA 的 GPU 后端使用（当前是 D3D12）。它不改
+/// [`Command::Path`] 的语义，也不碰圆角矩形 SDF / 字形 MSDF 那两条 AA 路径。
+/// 模块本身是纯 `std`，不引入任何新依赖。
+pub mod path_coverage;
+
+/// 线 / 折线 / 描边的解析子像素覆盖率（逐段矩形 + 解析圆帽 / 圆接头）。
+///
+/// 与 [`path_coverage`] 共用 `CoverageSpan` 与 32 档量化；不修改图标 / rrect / 文本路径。
+pub mod line_coverage;
+
+/// 每帧整形缓存（同一 `render()` 调用内；跨 `render_stable` 重跑）。
+mod shape_cache;
+/// 首帧渐进式字形栅格化预算（真实宿主默认开启）。
+mod startup;
+
+/// 基准 / 对照开关：设了 `ZEPHYRA_PAINT_OPT_DISABLE` 时关闭每帧整形缓存，
+/// 便于用**同一个二进制**做 before/after 对照测量。
+fn shape_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZEPHYRA_PAINT_OPT_DISABLE").is_none())
+}
+
+/// 每帧进入绘制趟时的一次性设置：渐进栅格化窗口 + 诊断采集。
+fn begin_render(ctx: Context<'_>) -> shape_cache::ShapeCache {
+    startup::begin_frame(ctx.icons.is_some() && startup::deferral_enabled());
+    #[cfg(debug_assertions)]
+    if paint_diag::enabled() {
+        paint_diag::reset();
+    }
+    shape_cache::ShapeCache::new()
+}
 
 /// 布局 + 降级：把一棵已布局的节点树变成 [`DisplayList`]。
 ///
@@ -59,7 +199,14 @@ pub fn render(node: &Node, ctx: Context<'_>, out: &mut DisplayList) {
     //
     // 注意前值必须在 `render_rec` **之前**读；放到之后读到的是终值，比较无意义。
     // 这里用 helper 把「带 revision 快照的一趟」包起来，避免前值读错位置。
-    render_stable(node, ctx, out, None);
+    let mut shapes = begin_render(ctx);
+    #[cfg(debug_assertions)]
+    let t0 = paint_diag::now();
+    render_stable(node, ctx, out, None, &mut shapes);
+    #[cfg(debug_assertions)]
+    if paint_diag::enabled() {
+        paint_diag::report(t0.elapsed());
+    }
 }
 
 /// 绘制趟末尾追加浮层命令的钩子（tooltip 用）。
@@ -76,7 +223,14 @@ pub fn render_with_overlay(
     out: &mut DisplayList,
     overlay: &OverlayPass<'_>,
 ) {
-    render_stable(node, ctx, out, Some(overlay));
+    let mut shapes = begin_render(ctx);
+    #[cfg(debug_assertions)]
+    let t0 = paint_diag::now();
+    render_stable(node, ctx, out, Some(overlay), &mut shapes);
+    #[cfg(debug_assertions)]
+    if paint_diag::enabled() {
+        paint_diag::report(t0.elapsed());
+    }
 }
 
 /// 跑绘制趟，并在检测到图集重排时重跑到收敛（见 [`render`] 的说明）。
@@ -85,11 +239,14 @@ fn render_stable(
     ctx: Context<'_>,
     out: &mut DisplayList,
     overlay: Option<&OverlayPass<'_>>,
+    shapes: &mut shape_cache::ShapeCache,
 ) {
+    #[cfg(debug_assertions)]
+    paint_diag::on_pass();
     let Some(engine) = ctx.engine else {
         out.clear();
         let mut order = 0u32;
-        render_rec(node, ctx, &mut order, out, PaintState::ROOT);
+        render_rec(node, ctx, &mut order, out, PaintState::ROOT, shapes);
         if let Some(overlay) = overlay {
             overlay(out, ctx);
         }
@@ -98,7 +255,7 @@ fn render_stable(
     let rev_before = engine.borrow().atlas_revision();
     out.clear();
     let mut order = 0u32;
-    render_rec(node, ctx, &mut order, out, PaintState::ROOT);
+    render_rec(node, ctx, &mut order, out, PaintState::ROOT, shapes);
     if let Some(overlay) = overlay {
         overlay(out, ctx);
     }
@@ -122,7 +279,7 @@ fn render_stable(
             let before = engine.borrow().atlas_revision();
             out.clear();
             let mut order = 0u32;
-            render_rec(node, ctx, &mut order, out, PaintState::ROOT);
+            render_rec(node, ctx, &mut order, out, PaintState::ROOT, shapes);
             if let Some(overlay) = overlay {
                 overlay(out, ctx);
             }
@@ -237,6 +394,23 @@ pub(crate) fn text_style_fingerprint(s: &crate::text::TextStyle) -> u64 {
         Some(order) => {
             1u8.hash(&mut h);
             std::mem::discriminant(&order).hash(&mut h);
+        }
+        None => 0u8.hash(&mut h),
+    }
+    // PLAN #4.1: these five fields change glyph selection, layout or quads,
+    // so a cached `ShapedText` must be invalidated when any of them changes.
+    std::mem::discriminant(&s.font_style).hash(&mut h);
+    std::mem::discriminant(&s.text_transform).hash(&mut h);
+    std::mem::discriminant(&s.optical_sizing).hash(&mut h);
+    f!(s.font_size_adjust.unwrap_or(f32::NAN));
+    match s.text_stroke {
+        Some(stroke) => {
+            1u8.hash(&mut h);
+            f!(stroke.width);
+            f!(stroke.color.r);
+            f!(stroke.color.g);
+            f!(stroke.color.b);
+            f!(stroke.color.a);
         }
         None => 0u8.hash(&mut h),
     }
@@ -409,6 +583,7 @@ fn render_rec(
     order: &mut u32,
     out: &mut DisplayList,
     state: PaintState,
+    shapes: &mut shape_cache::ShapeCache,
 ) {
     if node.is_collapsed(ctx) {
         return;
@@ -569,19 +744,46 @@ fn render_rec(
                 } else {
                     data.vertices.clone()
                 };
-                out.push(
-                    SortKey {
-                        layer,
-                        z,
-                        order: next_order(order),
-                    },
-                    Command::Path {
-                        vertices: transform_vertices(&placed, draw),
-                        fill: node.icon_color(ctx).with_alpha(opacity),
-                        filter: filter.clone(),
-                        blend,
-                    },
+                // 动态路径 = 线 / 折线 / Shape 的描边与填充（Canvas 式路径同律）。
+                // 把它们预先光栅化成 128 档覆盖率条并按档分组：后端那套 32 档
+                // `path_coverage` 对像素对齐条只会得到覆盖率 1，不会再量化一次，
+                // 于是细线边缘不再依赖后端的 MSAA 兜底。图标 / rrect / 文字走各自的分支，
+                // 顶点与命令逐字节不变。几何过大或非有限时退回原 Command::Path。
+                let vertices = transform_vertices(&placed, draw);
+                let fill = node.icon_color(ctx).with_alpha(opacity);
+                let prebaked = line_coverage::premultiplied_path_commands(
+                    &vertices,
+                    fill,
+                    filter.clone(),
+                    blend,
                 );
+                match prebaked {
+                    Some(cmds) => {
+                        for cmd in cmds {
+                            out.push(
+                                SortKey {
+                                    layer,
+                                    z,
+                                    order: next_order(order),
+                                },
+                                cmd,
+                            );
+                        }
+                    }
+                    None => out.push(
+                        SortKey {
+                            layer,
+                            z,
+                            order: next_order(order),
+                        },
+                        Command::Path {
+                            vertices,
+                            fill,
+                            filter: filter.clone(),
+                            blend,
+                        },
+                    ),
+                }
             }
         }
     }
@@ -590,7 +792,7 @@ fn render_rec(
     //
     // 排在背景之后、子节点之前：文本属于节点自身的"外观"，与背景同一层；而子节点
     // 是叠在它上面的内容。若把文本排到最后，压在文本节点之上的子元素会被文字盖住。
-    if let Some(mut cmd) = text_command(node, ctx, offset, opacity) {
+    if let Some(mut cmd) = text_command(node, ctx, offset, opacity, shapes) {
         // `text_command` 造出命令后才补效果 —— 那时它已不再关心 style，只管排版。
         match &mut cmd {
             Command::Text {
@@ -672,7 +874,7 @@ fn render_rec(
     // 容器自身的盒子（背景 / 边框 / 滚动条）不受影响。
     let child_state = state.descend_children(node, ctx);
     for child in node.children() {
-        render_rec(child, ctx, order, out, child_state);
+        render_rec(child, ctx, order, out, child_state, shapes);
     }
 
     // 结束裁剪。
@@ -725,9 +927,17 @@ fn render_rec(
 /// 语义宣告在 [`crate::props::SCALE_X`] 的文档里："只作用于本节点自己的外观"，
 /// 文字节点自己写 `scale-x` 才是"本节点的外观"，而这里说的是**容器的**缩放
 /// 不该顺带放大子文字节点。
-fn text_command(node: &Node, ctx: Context<'_>, offset: Point, opacity: f32) -> Option<Command> {
+fn text_command(
+    node: &Node,
+    ctx: Context<'_>,
+    offset: Point,
+    opacity: f32,
+    shapes: &mut shape_cache::ShapeCache,
+) -> Option<Command> {
     let text = node.text()?;
     let engine = ctx.engine?;
+    #[cfg(debug_assertions)]
+    paint_diag::on_text();
     let style = node.text_style(ctx);
     let max_width = node.text_max_width(ctx);
     let base = node.rect();
@@ -741,6 +951,8 @@ fn text_command(node: &Node, ctx: Context<'_>, offset: Point, opacity: f32) -> O
     // 增长而变（`GlyphAtlas` 满了会重建纹理）。克隆 `Arc` 是引用计数 +1，
     // 零分配 —— 这就是这一段存在的全部意义。
     let revision = engine.atlas_revision();
+    #[cfg(debug_assertions)]
+    paint_diag::on_revision(revision);
     // ⚠ 判据是**排版输入指纹**（文本 / 样式 / `max_width`）+ 图集修订号。
     //
     // 不要改成「测量趟这帧有没有重算」：resize 时约束一变 `measure` 就会重跑，
@@ -764,6 +976,13 @@ fn text_command(node: &Node, ctx: Context<'_>, offset: Point, opacity: f32) -> O
     let (atlas, glyphs) = match cached {
         Some(hit) => hit,
         None => {
+            // 渐进栅格化：**只有未命中的节点才占预算**。若把命中路径也算进去，
+            // 下一帧那批已缓存的节点会先把预算吃光，被推迟的节点永远轮不到 ——
+            //  symptoms 是文字永久缺失而不是"晚几帧出现"。
+            let glyph_estimate = text.chars().count() as u32;
+            if !startup::try_charge(glyph_estimate) {
+                return None;
+            }
             // ⚠ 缓存未命中时**必须按当前文本重新排一次**，绝不能复用
             // `measure_cache` 里的 `shaped`（`node.cached_shaped()`）。
             //
@@ -784,8 +1003,34 @@ fn text_command(node: &Node, ctx: Context<'_>, offset: Point, opacity: f32) -> O
             // 换页（约束变了 → measure 重跑 → `shaped` 才跟上）才自愈。
             // 实测：gallery 玻璃页连点 3 次减号，读数一直停在 48，resize 后
             // 跳成正确的 40。
-            let shaped = engine.shape(text, &style, max_width);
-            let (atlas, v) = engine.glyph_quads(&shaped, Point::new(0.0, 0.0), &style)?;
+            // 整形结果与图集 revision 无关。同一 `render()` 调用内（含图集重排的
+            // 重跑趟）相同输入只排一次；跨帧不缓存 ⇒ 文本/样式一变必然重排。
+            let engine_id = std::ptr::from_ref(&*engine) as *const () as usize;
+            let key = shape_cache::ShapeKey::new(engine_id, text, style_fp, max_width);
+            let uncached;
+            let shaped = if shape_cache_enabled() {
+                if shapes.get(&key).is_none() {
+                    #[cfg(debug_assertions)]
+                    let ts = paint_diag::now();
+                    let fresh = engine.shape(text, &style, max_width);
+                    #[cfg(debug_assertions)]
+                    paint_diag::on_shape(ts.elapsed().as_micros() as u64);
+                    shapes.insert(key.clone(), fresh);
+                }
+                shapes.get(&key).expect("整形缓存刚写入或本就命中")
+            } else {
+                #[cfg(debug_assertions)]
+                let ts = paint_diag::now();
+                uncached = engine.shape(text, &style, max_width);
+                #[cfg(debug_assertions)]
+                paint_diag::on_shape(ts.elapsed().as_micros() as u64);
+                &uncached
+            };
+            #[cfg(debug_assertions)]
+            let tq = paint_diag::now();
+            let (atlas, v) = engine.glyph_quads(shaped, Point::new(0.0, 0.0), &style)?;
+            #[cfg(debug_assertions)]
+            paint_diag::on_quads(tq.elapsed().as_micros() as u64, v.len());
             // ★ H1 的核心修正：`glyph_quads` **内部才真正栅格化并入图集**。中文页
             // 装满时它会触发 LRU 淘汰 + `GlyphAtlas::rebuild`，清空画布、重排所有
             // 幸存者并 revision+1 —— 也就是把本函数上面读到的 `revision` 作废。
@@ -1043,8 +1288,9 @@ fn transform_vertices(
 mod fingerprint_tests {
     use super::*;
     use crate::text::{
-        LcdOrder, StrutStyle, TextAlign, TextDecoration, TextDecorationMode, TextDecorationStyle,
-        TextDirection, TextPath, TextShadow,
+        FontStyle, LcdOrder, OpticalSizing, StrutStyle, TextAlign, TextDecoration,
+        TextDecorationMode, TextDecorationStyle, TextDirection, TextPath, TextShadow,
+        TextStrokePaint, TextTransform,
     };
 
     #[test]
@@ -1125,8 +1371,91 @@ mod fingerprint_tests {
         one!(embolden, Some(0.02));
         one!(path, Some(TextPath::Arc { radius: 120.0 }));
 
+        // PLAN #4.1: the five new TextStyle fields must invalidate the cache too.
+        one!(font_style, FontStyle::Italic);
+        one!(text_transform, TextTransform::Uppercase);
+        one!(optical_sizing, OpticalSizing::Off);
+        one!(font_size_adjust, Some(0.5));
+        one!(
+            text_stroke,
+            Some(TextStrokePaint {
+                width: 1.5,
+                color: crate::core::Color::rgba(1.0, 0.0, 0.0, 1.0),
+            })
+        );
+
         for (name, style) in cases {
             assert_ne!(fp, text_style_fingerprint(&style), "{name} 未进入指纹");
         }
+    }
+}
+
+#[cfg(test)]
+mod path_coverage_regression_tests {
+    use super::*;
+    use crate::context::Context;
+    use crate::core::Rect;
+    use crate::element::Element;
+    use crate::id::NodeTag;
+    use crate::layout::layout;
+    use crate::property::PropertyValue;
+    use crate::theme::Theme;
+
+    /// 声明 → 布局 → 降级；不挂引擎，`Text` 分支自然不产出（文字 AA 另测）。
+    fn render_of(element: &Element, bounds: Rect) -> DisplayList {
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme).with_icons(crate::icon::builtin());
+        let mut node = Node::from_element(element);
+        layout(&mut node, bounds, ctx);
+        let mut list = DisplayList::new();
+        render(&node, ctx, &mut list);
+        list
+    }
+
+    const BOUNDS: Rect = Rect::new(0.0, 0.0, 64.0, 64.0);
+
+    #[test]
+    fn rounded_rect_background_is_still_an_sdf_quad() {
+        let el = Element::new(NodeTag::Box)
+            .with_key("root")
+            .with(
+                &crate::props::BACKGROUND,
+                PropertyValue::color(Color::rgb(0.2, 0.3, 0.4)),
+            )
+            .with(&crate::props::CORNER_RADIUS, PropertyValue::float(11.0));
+        let list = render_of(&el, BOUNDS);
+        let quads: Vec<_> = list
+            .iter()
+            .filter(|item| matches!(item.command, Command::Quad { .. }))
+            .collect();
+        assert_eq!(quads.len(), 1);
+        let Command::Quad { radius, fill, .. } = &quads[0].command else {
+            unreachable!()
+        };
+        assert_eq!(radius.radius, 11.0, "圆角半径必须原样进 SDF 顶点通道");
+        assert!(fill.a > 0.0);
+    }
+
+    #[test]
+    fn icon_still_emits_the_original_triangle_soup() {
+        let el = Element::new(NodeTag::Box)
+            .with_key("root")
+            .with(&crate::props::ICON_NAME, PropertyValue::static_str("home"));
+        let list = render_of(&el, BOUNDS);
+        let paths: Vec<_> = list
+            .iter()
+            .filter(|item| matches!(item.command, Command::Path { .. }))
+            .collect();
+        assert_eq!(paths.len(), 1);
+        let Command::Path { vertices, .. } = &paths[0].command else {
+            unreachable!()
+        };
+        assert!(vertices.len() >= 3 && vertices.len() % 3 == 0);
+        assert!(
+            vertices
+                .iter()
+                .all(|v| v.position.x <= BOUNDS.width && v.position.y <= BOUNDS.height),
+            "路径顶点必须仍是未光栅化的原始三角形"
+        );
     }
 }

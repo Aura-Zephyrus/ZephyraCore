@@ -61,6 +61,14 @@ impl StateFlags {
     pub const HOVERED: Self = Self(1 << 6);
     /// `:active` (alias `:pressed`) — the *pressed* state, not a CSS "active" class.
     pub const PRESSED: Self = Self(1 << 7);
+    /// `:contact` — touch contact feedback (C09), deliberately **the same bit**
+    /// as [`Self::PRESSED`].
+    ///
+    /// A contact dot exists only while a real pointer is down (Down → Move →
+    /// Up/Cancel/CaptureLost), so it needs no second state bit and no second
+    /// style-cache column: the stylesheet can say `:contact` and the incremental
+    /// matcher sees exactly the bit already read from `props::PRESSED`.
+    pub const CONTACT: Self = Self::PRESSED;
 
     /// Build from raw bits, ignoring unknown ones.
     pub const fn from_bits_truncate(bits: u16) -> Self {
@@ -152,6 +160,8 @@ pub fn state_from_name(name: &str) -> Option<StateFlags> {
         "checked" => StateFlags::CHECKED,
         "hover" | "hovered" => StateFlags::HOVERED,
         "active" | "pressed" => StateFlags::PRESSED,
+        // C09: spelling alias only — still the PRESSED bit, never a new flag.
+        "contact" => StateFlags::CONTACT,
         _ => return None,
     })
 }
@@ -170,6 +180,7 @@ pub fn all_state_names() -> &'static [&'static str] {
         "hovered",
         "active",
         "pressed",
+        "contact",
     ]
 }
 
@@ -312,6 +323,8 @@ pub struct StateSelector {
     pub require: StateFlags,
     /// Bits that must **all** be inactive (from `:not(:state)`).
     pub exclude: StateFlags,
+    /// Class names excluded by `:not(.name)`; any one present rejects the node.
+    pub excluded_names: Vec<&'static str>,
     /// Structural pseudo-classes, all of which must hold.
     pub structural: Vec<StructuralState>,
 }
@@ -323,11 +336,22 @@ impl StateSelector {
             base,
             require: StateFlags::EMPTY,
             exclude: StateFlags::EMPTY,
+            excluded_names: Vec::new(),
             structural: Vec::new(),
         }
     }
 
+    /// Attach `:not(.name)` class exclusions; an empty list preserves every
+    /// existing match exactly.
+    pub fn with_excluded_names(mut self, excluded_names: Vec<&'static str>) -> Self {
+        self.excluded_names = excluded_names;
+        self
+    }
+
     /// Full match: base selector + required/excluded bits + tree position.
+    ///
+    /// 保留这个 owning API 供测试与调试 oracle 使用；热路径请用 [`Self::matches_ref`]，
+    /// 它不克隆 `Selector` / `structural`。
     pub fn matches(
         &self,
         tag: NodeTag,
@@ -335,10 +359,76 @@ impl StateSelector {
         active: StateFlags,
         ctx: TreeContext,
     ) -> bool {
-        self.base.matches(tag, names)
-            && active.contains(self.require)
-            && !active.intersects(self.exclude)
-            && self.structural.iter().all(|s| ctx.matches_structural(s))
+        Self::matches_ref_with_names(
+            &self.base,
+            self.require,
+            self.exclude,
+            &self.structural,
+            &self.excluded_names,
+            tag,
+            names,
+            active,
+            ctx,
+        )
+    }
+
+    /// 借用版匹配（P1 / §4.1）：组件全部按引用传入，零分配。
+    ///
+    /// 保留原签名（不带 `:not(.name)` 排除），于是 ZST1 v1 解码路径和
+    /// 既有调用方逐位不变；需要名字排除的调用方改用
+    /// [`Self::matches_ref_with_names`]。
+    ///
+    /// 这里刻意保留旧 8 参数签名作兼容包装；新增排除名走下面的完整版本，
+    /// 故与本模块其它借用版匹配器一样 narrowly 豁免 clippy 参数个数限制。
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_ref(
+        base: &Selector,
+        require: StateFlags,
+        exclude: StateFlags,
+        structural: &[StructuralState],
+        tag: NodeTag,
+        names: &[&str],
+        active: StateFlags,
+        ctx: TreeContext,
+    ) -> bool {
+        Self::matches_ref_with_names(
+            base,
+            require,
+            exclude,
+            structural,
+            &[],
+            tag,
+            names,
+            active,
+            ctx,
+        )
+    }
+
+    /// 借用版完整匹配：在 [`Self::matches_ref`] 的四件套之外，再要求节点
+    /// **不带** `excluded_names` 中的任何分类名（`:not(.name)` 的 IR 投影，
+    /// 与 `zstyle_compile::selector_ext::compound_matches` 的排除语义一致）。
+    ///
+    /// 参数刻意与 owning 版本逐字段对应（借用而非拥有），故这里显式豁免
+    /// clippy 的参数个数限制——拆成结构体会重新引入一层间接，违背热路径目标。
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_ref_with_names(
+        base: &Selector,
+        require: StateFlags,
+        exclude: StateFlags,
+        structural: &[StructuralState],
+        excluded_names: &[&str],
+        tag: NodeTag,
+        names: &[&str],
+        active: StateFlags,
+        ctx: TreeContext,
+    ) -> bool {
+        base.matches(tag, names)
+            && excluded_names
+                .iter()
+                .all(|bad| !names.iter().any(|got| got == bad))
+            && active.contains(require)
+            && !active.intersects(exclude)
+            && structural.iter().all(|s| ctx.matches_structural(s))
     }
 
     /// Convenience overload for matchers that have no tree context.
@@ -353,6 +443,7 @@ impl StateSelector {
         self.base.specificity()
             + self.require.count()
             + self.exclude.count()
+            + self.excluded_names.len() as u32
             + self.structural.len() as u32
     }
 }

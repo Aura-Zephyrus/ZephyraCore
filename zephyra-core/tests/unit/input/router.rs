@@ -3,9 +3,8 @@
 //! 命中测试在 `tests/unit/hit.rs`；触控语义在 `tests/unit/input/touch.rs`。
 //! 这里只管**鼠标**路径：悬停 / 按下 / 抬起 / 点击 / 复位。
 //!
-//! ⚠ 原本这些断言与命中断言混在 `src/input_tests.rs` 里。拆开是为了**按模块
-//! 定位**：改路由只跑 `cargo test -p zephyra-core input::router`，改命中只跑
-//! `cargo test -p zephyra-core hit`。
+//! 拆开是为了按模块定位：改路由只跑 `cargo test -p zephyra-core input::router`，
+//! 改命中只跑 `cargo test -p zephyra-core hit`。
 
 use crate::input::pointer::{PointerPhase, DEFAULT_POINTER_PRESSURE, UNKNOWN_CONTACT_SIZE};
 // 本模块是 router 的子模块，可直接调用其私有的 RoutedEvents::push 来压测容量边界。
@@ -358,4 +357,212 @@ fn revision_bumps_only_on_real_state_changes() {
     // a 上抬起：Release+Click ⇒ +1（悬停已是 a，不再单独变化）。
     route(&mut router, &node, ev(1, 10.0, 10.0, PointerPhase::Up));
     assert_eq!(router.revision(), 3);
+}
+
+// ============================== 快速路径命中测试 ==============================
+
+#[test]
+fn hit_test_key_returns_cached_result_for_hovered_element() {
+    // 一旦悬停稳定在某元素上，hit_test_key 应直接返回缓存的 HitResult，
+    // 而不需要再次遍历全树。
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    let theme = crate::theme::Theme::dark();
+    let ctx = crate::context::Context::new(&theme);
+
+    // 先建立悬停缓存
+    route(&mut router, &node, ev(1, 10.0, 10.0, PointerPhase::Move));
+    let cached_hit = router.last_hit().clone();
+
+    // hit_test_key 应返回相同的结果
+    let key = crate::id::ElementKey::Name("a");
+    let result = router.hit_test_key(&key, &node, ctx);
+    assert!(result.is_some(), "缓存命中时应返回 Some");
+    let hit = result.unwrap();
+    assert_eq!(hit.target().and_then(|t| t.id.as_ref()), Some(&key));
+    // 验证是同一个结果（矩形相同）
+    assert_eq!(
+        hit.target().map(|t| t.rect),
+        cached_hit.target().map(|t| t.rect)
+    );
+}
+
+#[test]
+fn hit_test_key_returns_cached_result_for_pressed_element() {
+    // 按下捕获的元素也应能通过缓存命中
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    let theme = crate::theme::Theme::dark();
+    let ctx = crate::context::Context::new(&theme);
+
+    route(&mut router, &node, ev(1, 10.0, 10.0, PointerPhase::Down));
+    let cached_hit = router.last_hit().clone();
+
+    let key = crate::id::ElementKey::Name("a");
+    let result = router.hit_test_key(&key, &node, ctx);
+    assert!(result.is_some());
+    let hit = result.unwrap();
+    assert_eq!(hit.target().and_then(|t| t.id.as_ref()), Some(&key));
+    assert_eq!(
+        hit.target().map(|t| t.rect),
+        cached_hit.target().map(|t| t.rect)
+    );
+}
+
+#[test]
+fn hit_test_key_returns_none_for_uncached_key() {
+    // 未悬停/未按下的 key 应返回 None，调用方回退到完整 hit_test
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    let theme = crate::theme::Theme::dark();
+    let ctx = crate::context::Context::new(&theme);
+
+    // 没有建立任何缓存
+    let key = crate::id::ElementKey::Name("a");
+    let result = router.hit_test_key(&key, &node, ctx);
+    assert!(result.is_none(), "无缓存时应返回 None");
+
+    // 建立了缓存但查询不同的 key
+    route(&mut router, &node, ev(1, 10.0, 10.0, PointerPhase::Move));
+    let key_b = crate::id::ElementKey::Name("b");
+    let result = router.hit_test_key(&key_b, &node, ctx);
+    assert!(result.is_none(), "缓存不匹配时应返回 None");
+}
+
+// ============================== 合成点击合并测试 ==============================
+
+#[test]
+fn inject_click_coalesces_down_up_into_single_sync_input() {
+    // 验证 inject_click 将 move+down+up 合并为单次 sync_input 调用。
+    // 这在宿主层测试（见 zephyra-winit-d3d12 的测试），这里验证 router
+    // 单次 on_pointer 调用能正确产出 Press + Release + Click。
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    let mut events = RoutedEvents::new();
+    let theme = crate::theme::Theme::dark();
+    let ctx = crate::context::Context::new(&theme);
+
+    // 模拟合成点击的单次输入：Down
+    router.on_pointer(
+        &node,
+        crate::input::pointer::PointerEvent {
+            id: 0,
+            x: 10.0,
+            y: 10.0,
+            phase: PointerPhase::Down,
+            source: crate::input::pointer::PointerSource::Mouse,
+            time_ms: 0,
+            pressure: DEFAULT_POINTER_PRESSURE,
+            contact_width: UNKNOWN_CONTACT_SIZE,
+            contact_height: UNKNOWN_CONTACT_SIZE,
+        },
+        ctx,
+        &mut events,
+    );
+
+    // 验证产出 Press
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, RoutedEvent::Press(k) if k.as_name() == Some("a"))));
+
+    events.clear();
+    // 同一输入流中的 Up（合成点击由宿主在同一帧连续喂入）
+    router.on_pointer(
+        &node,
+        crate::input::pointer::PointerEvent {
+            id: 0,
+            x: 10.0,
+            y: 10.0,
+            phase: PointerPhase::Up,
+            source: crate::input::pointer::PointerSource::Mouse,
+            time_ms: 1,
+            pressure: DEFAULT_POINTER_PRESSURE,
+            contact_width: UNKNOWN_CONTACT_SIZE,
+            contact_height: UNKNOWN_CONTACT_SIZE,
+        },
+        ctx,
+        &mut events,
+    );
+
+    // 验证单次 Up 产出 Release + Click
+    let has_release = events.iter().any(|e| matches!(e, RoutedEvent::Release { pressed, released }
+        if pressed.as_name() == Some("a") && released.as_ref().and_then(|k| k.as_name()) == Some("a")));
+    let has_click = events
+        .iter()
+        .any(|e| matches!(e, RoutedEvent::Click(k) if k.as_name() == Some("a")));
+
+    assert!(has_release, "抬起应产出 Release 事件");
+    assert!(has_click, "同点抬起应产出 Click 事件");
+}
+
+#[test]
+fn on_pointer_batch_matches_three_sequential_calls() {
+    // 合成点击的 Move/Down/Up 同坐标：批量路径（一次命中测试）必须与逐条
+    // on_pointer 的产出、悬停态、按下态和 revision 完全一致。
+    let node = tree(&two_buttons());
+    let mut sequential = InputRouter::new();
+    let mut batched = InputRouter::new();
+    let theme = crate::theme::Theme::dark();
+    let ctx = crate::context::Context::new(&theme);
+
+    let events = [
+        ev(1, 10.0, 10.0, PointerPhase::Move),
+        ev(2, 10.0, 10.0, PointerPhase::Down),
+        ev(3, 10.0, 10.0, PointerPhase::Up),
+    ];
+
+    // 逐条调用：每条各自 clear out，收集起来再比。
+    let mut seq_events = Vec::new();
+    for e in events {
+        let mut out = RoutedEvents::new();
+        sequential.on_pointer(&node, e, ctx, &mut out);
+        seq_events.extend(out.iter().cloned());
+    }
+
+    // 批量调用：一次命中测试，三条事件产出累积在同一个 out 里。
+    let mut batch_out = RoutedEvents::new();
+    batched.on_pointer_batch(&node, events, ctx, &mut batch_out);
+    let batch_events: Vec<_> = batch_out.iter().cloned().collect();
+
+    assert_eq!(seq_events, batch_events, "批量路径的事件流必须与逐条一致");
+    assert_eq!(
+        sequential.revision(),
+        batched.revision(),
+        "revision 必须一致（宿主据此决定重绘）"
+    );
+    assert_eq!(sequential.hovered(), batched.hovered(), "悬停态必须一致");
+    assert_eq!(sequential.pressed(), batched.pressed(), "按下态必须一致");
+}
+
+#[test]
+fn on_pointer_batch_reuses_one_hit_for_different_points() {
+    // 即便调用方传了不同坐标，批量路径也只用第一个点的命中结果 —— 这是
+    // host.inject_click 的前提（三点同坐标）。此测试钉住该语义，防止将来
+    // 误用批量路径处理不同坐标的事件。
+    let node = tree(&two_buttons());
+    let mut router = InputRouter::new();
+    let theme = crate::theme::Theme::dark();
+    let ctx = crate::context::Context::new(&theme);
+
+    // 第一个点在按钮 a，第二个点在按钮 b；批量路径应只认 a。
+    let mut out = RoutedEvents::new();
+    router.on_pointer_batch(
+        &node,
+        [
+            ev(1, 10.0, 10.0, PointerPhase::Move),
+            ev(2, 150.0, 10.0, PointerPhase::Down),
+        ],
+        ctx,
+        &mut out,
+    );
+    assert_eq!(
+        router.hovered().and_then(|k| k.as_name()),
+        Some("a"),
+        "批量路径只认第一个事件的命中目标"
+    );
+    assert!(
+        out.iter()
+            .any(|e| matches!(e, RoutedEvent::Press(k) if k.as_name() == Some("a"))),
+        "按下应落在第一个事件的命中目标上"
+    );
 }

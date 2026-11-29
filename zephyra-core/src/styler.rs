@@ -2,9 +2,9 @@
 //!
 //! # 为什么需要一个 trait 而不是直接把 `StyleSheet` 传进来
 //!
-//! `zephyra-core` **无外部依赖**（`cargo tree -p zephyra-core --depth 1` 恰好两行：
-//! 自身与 `zephyra-vector`）。而解析器（`cssparser`）只能住在 dev 工具
-//! `zstylec` 里。所以 core **不能**认识 `StyleSheet`。
+//! `zephyra-core` 外部依赖极少（`cargo tree -p zephyra-core --depth 1` 恰好出现三行：
+//! `zephyra-core` / `zephyra-vector` / `rayon`；`forbid(unsafe_code)` 不变——rayon 是安全依赖，
+//! 我们的源码仍零 unsafe）。而解析器（`cssparser`）只能住在 dev 工具 `zstylec` 里。所以 core **不能**认识 `StyleSheet`。
 //!
 //! 于是用 trait 拆开：core 只认「有一个东西能在 diff 之后、布局之前改我的节点」，
 //! 那个东西长什么样由 `zephyra-style` 实现。

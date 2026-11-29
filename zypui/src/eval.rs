@@ -11,9 +11,13 @@
 //! **静态能查的错（未知标识符、未知调用名）在 zypuic 编译期报**，运行期
 //! 只剩动态那部分，全部给温和的降级值 —— 和样式表「加载时报错」的分工一致。
 
-use crate::expr::{BinOp, Expr, CALLS};
+use crate::expr::{BinOp, Expr};
 use crate::intern::Interner;
 use crate::val::Val;
+
+/// `range(n)` 允许的最大列表长度。合法用法是固定个数的重复结构（指示点、
+/// 色板行），远低于此值；超过按空列表降级，避免饱和计数触发巨额分配。
+const MAX_RANGE_LEN: usize = 1 << 20;
 
 /// 标识符作用域的一层。`parent` 串成链。
 #[derive(Debug)]
@@ -119,8 +123,14 @@ pub fn eval(expr: &Expr, scope: &Scope, ctx: &mut Ctx) -> Val {
                     .map(|a| eval(a, scope, ctx))
                     .and_then(|v| v.as_f32())
                     .unwrap_or(0.0);
-                let n = n.max(0.0) as usize;
-                Val::L((0..n).map(|i| Val::F(i as f32)).collect())
+                // 非有限数或超大计数（宿主绑定 / 损坏 IR 都可能给）不能经
+                // `as usize` 饱和成几十亿，把每帧的列表分配打爆 —— 按空列表降级。
+                if !n.is_finite() || n > MAX_RANGE_LEN as f32 {
+                    Val::L(Vec::new())
+                } else {
+                    let n = n.max(0.0) as usize;
+                    Val::L((0..n).map(|i| Val::F(i as f32)).collect())
+                }
             }
             "at" => {
                 let list = args.first().map(|a| eval(a, scope, ctx));
@@ -159,13 +169,9 @@ pub fn eval(expr: &Expr, scope: &Scope, ctx: &mut Ctx) -> Val {
                     _ => Val::B(false),
                 }
             }
-            other => {
-                debug_assert!(
-                    CALLS.contains(&other),
-                    "未知调用 `{other}` 应被 zypuic 拦下"
-                );
-                Val::B(false)
-            }
+            // 未知调用名（旧版或损坏的二进制也会带进来）与缺绑定同形降级：
+            // 编译期该拦，但运行期的 debug 构建不能因此炸帧。
+            _ => Val::B(false),
         },
         Expr::Bin(op, l, r) => bin(*op, eval(l, scope, ctx), eval(r, scope, ctx), ctx),
         Expr::Not(x) => Val::B(!eval(x, scope, ctx).truthy()),

@@ -190,27 +190,37 @@ impl SvgTimeline {
 }
 
 /// `#rgb` / `#rrggbb` / `#rrggbbaa` → RGBA(0..1)，失败返回 None。
+///
+/// 与 `smil.rs` 的解析入口使用同一套安全算法：先逐字符校验 ASCII 十六进制数字，
+/// 再按 `chars()` 收集 nibble。旧实现用字节长度（`hex.len()`）决定分支并用
+/// `&hex[i..i+n]` 切片，对 `fill="#aé"` 这类非 ASCII 输入会在 UTF-8 字符中间
+/// panic；求值期（`<set to="#aé">` 等）同样会触发，因此这里也必须防住。
 fn parse_hex_rgba(s: &str) -> Option<[f32; 4]> {
     let hex = s.strip_prefix('#')?;
-    let ch = |i: usize, n: usize| u8::from_str_radix(&hex[i..i + n], 16).ok();
-    match hex.len() {
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digit =
+        |i: usize| -> u8 { hex.chars().nth(i).and_then(|c| c.to_digit(16)).unwrap_or(0) as u8 };
+    let pair = |i: usize| -> u8 { digit(i) * 16 + digit(i + 1) };
+    match hex.chars().count() {
         3 => Some([
-            ch(0, 1)? as f32 / 15.0,
-            ch(1, 1)? as f32 / 15.0,
-            ch(2, 1)? as f32 / 15.0,
+            digit(0) as f32 / 15.0,
+            digit(1) as f32 / 15.0,
+            digit(2) as f32 / 15.0,
             1.0,
         ]),
         6 => Some([
-            ch(0, 2)? as f32 / 255.0,
-            ch(2, 2)? as f32 / 255.0,
-            ch(4, 2)? as f32 / 255.0,
+            pair(0) as f32 / 255.0,
+            pair(2) as f32 / 255.0,
+            pair(4) as f32 / 255.0,
             1.0,
         ]),
         8 => Some([
-            ch(0, 2)? as f32 / 255.0,
-            ch(2, 2)? as f32 / 255.0,
-            ch(4, 2)? as f32 / 255.0,
-            ch(6, 2)? as f32 / 255.0,
+            pair(0) as f32 / 255.0,
+            pair(2) as f32 / 255.0,
+            pair(4) as f32 / 255.0,
+            pair(6) as f32 / 255.0,
         ]),
         _ => None,
     }
@@ -1123,6 +1133,55 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn hex_rgba_valid_forms() {
+        let c = parse_hex_rgba("#f0a").unwrap();
+        assert!(close(c[0], 1.0) && close(c[1], 0.0) && close(c[2], 170.0 / 255.0));
+        assert!(close(c[3], 1.0));
+
+        let c = parse_hex_rgba("#ff8800").unwrap();
+        assert!(close(c[0], 1.0) && close(c[1], 136.0 / 255.0) && close(c[2], 0.0));
+        assert!(close(c[3], 1.0));
+
+        let c = parse_hex_rgba("#ff880080").unwrap();
+        assert!(close(c[0], 1.0) && close(c[1], 136.0 / 255.0) && close(c[2], 0.0));
+        assert!(close(c[3], 128.0 / 255.0));
+    }
+
+    #[test]
+    fn hex_rgba_non_ascii_returns_none_without_panic() {
+        // 字节数可能刚好是 3/6/8，但按字节切片会切在 UTF-8 字符中间。
+        assert_eq!(parse_hex_rgba("#aé"), None);
+        assert_eq!(parse_hex_rgba("#aéé"), None);
+        assert_eq!(parse_hex_rgba("#aééé"), None);
+        assert_eq!(parse_hex_rgba("#gggggg"), None);
+        assert_eq!(parse_hex_rgba("ff8800"), None);
+    }
+
+    #[test]
+    fn public_repro_non_ascii_fill_through_parse_animated_svg() {
+        // 精确公开复现：`parse_animated_svg` 先调用 zephyra_vector 的 `parse_svg`，
+        // 旧实现在 `<path fill="#aé">` 上 panic；解析成功且回退 currentColor。
+        let text = r##"<svg viewBox="0 0 24 24"><path d="M0 0L1 1" fill="#aé"/></svg>"##;
+        let svg = crate::parse_animated_svg(text).expect("must parse without panicking");
+        assert!(matches!(
+            svg.paths[0].paint_mode,
+            zephyra_vector::icon::PaintMode::CurrentColor
+        ));
+    }
+
+    #[test]
+    fn eval_time_non_ascii_set_to_does_not_panic() {
+        // 求值期同样会走到 hex 解析：`<set attributeName="fill" to="#aé">`。
+        let text = r##"<svg viewBox="0 0 10 10"><path d="M0 0L5 5" fill="#ff0000"><set attributeName="fill" to="#aé" begin="0s" dur="1s"/></path></svg>"##;
+        let svg = crate::parse_animated_svg(text).expect("must parse without panicking");
+        let frame = SvgTimeline::new(svg).seek(500.0);
+        assert!(matches!(
+            frame.paths[0].paint_mode,
+            zephyra_vector::icon::PaintMode::Solid(_)
+        ));
     }
 
     #[test]

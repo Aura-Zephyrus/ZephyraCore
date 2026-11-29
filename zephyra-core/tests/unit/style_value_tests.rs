@@ -17,7 +17,7 @@ use crate::element::Element;
 use crate::id::NodeTag;
 use crate::layout::Overflow;
 use crate::node::Node;
-use crate::property::PropertyValue;
+use crate::property::{PropertyKey, PropertyValue};
 use crate::props;
 
 fn ctx() -> Context<'static> {
@@ -233,6 +233,58 @@ fn scale_getters_keep_valid_scale() {
     let e = Element::new(NodeTag::Box).with(&props::SCALE_X, PropertyValue::float(1.75));
     let node = Node::from_element(&e);
     assert_eq!(node.scale_x(ctx()), 1.75);
+}
+
+// ============================== A3: shorthand / longhand order ==============================
+
+/// 按样式层写入顺序摆一个节点：`apply` 就是按 `(specificity, order)` 升序
+/// 依次 `set_styled` 的，所以这个顺序即层叠先后。
+fn styled_node(entries: &[(&'static PropertyKey, PropertyValue)]) -> Node {
+    let mut node = Node::from_element(&Element::new(NodeTag::Box));
+    for (key, value) in entries {
+        node.props_mut().set_styled(key, value.clone());
+    }
+    node
+}
+
+/// A3：先写低优先级的 `scale` 糖，再写更具体的 `scale-x` ⇒ 长手必须胜出。
+/// 旧实现无条件先看 SCALE，会拿到 2.0 而不是 5.0。
+#[test]
+fn later_more_specific_scale_x_wins_over_earlier_scale_shorthand() {
+    use crate::transform_values::Scale2D;
+    let node = styled_node(&[
+        (&props::SCALE, PropertyValue::custom(Scale2D::new(2.0, 3.0))),
+        (&props::SCALE_X, PropertyValue::float(5.0)),
+    ]);
+    assert_eq!(node.scale_x(ctx()), 5.0, "后写的 scale-x 必须赢");
+    assert_eq!(node.scale_y(ctx()), 3.0, "未被改写的 y 仍来自糖");
+}
+
+/// A3 反向：先写 `scale-y`，后写更具体的 `scale` 糖 ⇒ 糖胜出。
+#[test]
+fn later_scale_shorthand_wins_over_earlier_scale_y() {
+    use crate::transform_values::Scale2D;
+    let node = styled_node(&[
+        (&props::SCALE_Y, PropertyValue::float(7.0)),
+        (&props::SCALE, PropertyValue::custom(Scale2D::new(1.5, 2.5))),
+    ]);
+    assert_eq!(node.scale_y(ctx()), 2.5);
+    assert_eq!(node.scale_x(ctx()), 1.5);
+}
+
+/// A3 回归：单条声明时输出必须与修复前逐字节一致。
+#[test]
+fn single_scale_declaration_output_is_unchanged() {
+    use crate::transform_values::Scale2D;
+    let shorthand = styled_node(&[(
+        &props::SCALE,
+        PropertyValue::custom(Scale2D::new(1.25, 2.0)),
+    )]);
+    assert_eq!(shorthand.scale_x(ctx()), 1.25);
+    assert_eq!(shorthand.scale_y(ctx()), 2.0);
+    let longhand = styled_node(&[(&props::SCALE_X, PropertyValue::float(3.0))]);
+    assert_eq!(longhand.scale_x(ctx()), 3.0);
+    assert_eq!(longhand.scale_y(ctx()), 1.0);
 }
 
 // ============================== clip_rect ==============================

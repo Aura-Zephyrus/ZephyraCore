@@ -19,6 +19,7 @@
 //! 症状是「点了导航之后界面花掉」，且对 diff 而言每一步都合法 —— 无报错、无告警。
 
 use crate::element::Element;
+use crate::id::DomId;
 use crate::node::{Dirty, Node};
 use std::sync::Arc;
 
@@ -103,13 +104,29 @@ pub fn diff(node: &mut Node, element: &Element) -> DiffStats {
 pub(crate) fn diff_with(node: &mut Node, element: &Element, s: &mut Scratch) -> DiffStats {
     let mut stats = DiffStats::default();
 
+    // 身份不匹配 = 另一个 DOM 位置 = 整节点替换。即使 tag/key/属性都相同，
+    // 也不能「就地改一改」：那会让旧节点的缓存槽（含下游 payload）跟着新身份
+    // 继续存活，正是跨页 / `For` track_key 变化时串缓存的根因。
+    let identity_mismatch = element.dom_id() != DomId::NONE && element.dom_id() != node.dom_id();
     if node.tag() != element.tag() {
         *node = Node::from_element(element);
         stats.inserted = 1;
         stats.needs_layout = 1;
         return stats;
     }
+    if identity_mismatch {
+        *node = Node::from_element(element);
+        stats.inserted = 1;
+        stats.removed = 1;
+        stats.needs_layout = 1;
+        return stats;
+    }
     stats.reused = 1;
+    // 声明树没写身份时沿用保留树旧身份；写了身份时这里两者必然相等（上面已判）。
+    // 无论哪种，语义都是「身份从 diff 复制/确认，不在这里重新分配」。
+    if element.dom_id() != DomId::NONE {
+        node.set_dom_id(element.dom_id());
+    }
     let before = node.dirty();
 
     // 属性对账：只有值真的变了才标脏，且按属性语义区分重排与重绘。
@@ -127,6 +144,15 @@ pub(crate) fn diff_with(node: &mut Node, element: &Element, s: &mut Scratch) -> 
                 Dirty::Paint
             };
             node.mark_dirty(level);
+            // 动画输入是易变的：相位变了必须让节点上的所有下游缓存一起过期，
+            // 否则同一静态输入在两个相位上会命中上一帧的结果（转圈冻结）。
+            // 键没有 `PartialEq`，身份一律用地址比较 —— 与本文件其余处一致。
+            if std::ptr::eq(key, &crate::props::ANIMATION_PROGRESS)
+                || std::ptr::eq(key, &crate::props::ANIMATION)
+                || std::ptr::eq(key, &crate::props::ANIMATION_PLAY_STATE)
+            {
+                node.invalidate_cache(crate::node::CacheInvalidation::Volatile);
+            }
             // 绘制变换变了 ⇒ 节点「移走」：旧位置的像素没人清，脏区必须退让成整帧。
             // 判据记的是「变了」，所以回到恒等（把手滑回起点）那一帧也算。
             if crate::props::is_transform_key(key) {
@@ -218,7 +244,15 @@ pub(crate) fn diff_with(node: &mut Node, element: &Element, s: &mut Scratch) -> 
         let el = el_arc.as_ref();
         // 先找同 key 的旧节点；同位置优先（身份与位置一致是绝大多数情况），
         // 否则全表扫 —— 后者让「列表里插一项」只动被插处，而不必整段替换。
-        let slot = match el.key() {
+        // 身份优先：声明树显式给出 DomId 时，先按它找同身份的旧节点（重排/插入
+        // 之后缓存仍能留在原节点上）；找不到才退回原来的 key / 位置配对。
+        let identity_slot = if el.dom_id() == DomId::NONE {
+            None
+        } else {
+            pool.iter()
+                .position(|c| c.as_ref().is_some_and(|n| n.dom_id() == el.dom_id()))
+        };
+        let slot = identity_slot.or_else(|| match el.key() {
             Some(k) => {
                 let same_pos = pool
                     .get(i)
@@ -231,7 +265,7 @@ pub(crate) fn diff_with(node: &mut Node, element: &Element, s: &mut Scratch) -> 
                 })
             }
             None => pool.iter().position(|c| c.is_some()),
-        };
+        });
         match slot.and_then(|j| pool[j].take()) {
             Some(mut child) if child.tag() == el.tag() => {
                 if slot != Some(i) {
@@ -240,9 +274,12 @@ pub(crate) fn diff_with(node: &mut Node, element: &Element, s: &mut Scratch) -> 
                 // P2c：同一 Arc<Element> 表示子树输入未变；跳过 diff 下探。
                 // key/tag 已匹配；Arc 相同 => props/styles/children/key 来源相同。
                 // 保留既有 dirty（node_mut 外部修改路径）与 subtree_needs_layout 传播。
+                // Arc 相同仍不够：若声明树这次带上了与新节点不同的显式身份，
+                // 必须下探让 diff_with 换掉它，不能让旧缓存继续挂在旧身份上。
                 let same_source = child
                     .source_arc()
-                    .is_some_and(|old| Arc::ptr_eq(old, el_arc));
+                    .is_some_and(|old| Arc::ptr_eq(old, el_arc))
+                    && (el.dom_id() == DomId::NONE || child.dom_id() == el.dom_id());
                 child.set_source_arc(Some(el_arc.clone()));
                 if same_source {
                     stats.reused += 1;
@@ -269,14 +306,24 @@ pub(crate) fn diff_with(node: &mut Node, element: &Element, s: &mut Scratch) -> 
                 out.push(child);
             }
             Some(_old) => {
-                out.push(Node::from_element_arc(el_arc.clone()));
+                let parent = node.dom_id();
+                out.push(Node::from_element_arc_with_parent(
+                    el_arc.clone(),
+                    parent,
+                    i,
+                ));
                 stats.inserted += 1;
                 stats.removed += 1;
                 stats.needs_layout += 1;
                 inserted_here += 1;
             }
             None => {
-                out.push(Node::from_element_arc(el_arc.clone()));
+                let parent = node.dom_id();
+                out.push(Node::from_element_arc_with_parent(
+                    el_arc.clone(),
+                    parent,
+                    i,
+                ));
                 stats.inserted += 1;
                 stats.needs_layout += 1;
                 inserted_here += 1;

@@ -4,12 +4,142 @@
 //!
 //! 格式表见 `zypui::decode` 的模块文档。
 
+use std::collections::{HashMap, HashSet};
+
 use zephyra_core::id::NodeTag;
-use zypui::decode::MAGIC;
+use zypui::decode::{FLAG_HAS_TOC, MAGIC, MAGIC_V2};
 use zypui::expr::{Expr, CALLS};
 use zypui::ir::{ClassTok, Node, RawUi};
 
-/// 编码整份工件。
+/// ZYP2：单 blob + TOC + 每页独立块。
+///
+/// 与旧 [`encode`] 的组件表 / 节点编码字段**逐字节一致**；只是把页块搬到 TOC
+/// 指向的偏移处，于是运行期可以 `decode_page` 只解一页。完整 `decode()` 的
+/// `RawUi` 与 ZYP1 解码结果必须 `Debug` 相等（oracle-b）。
+pub fn encode_zyp2(raw: &RawUi) -> Vec<u8> {
+    let mut head = Writer::default();
+    head.bytes(MAGIC_V2);
+    head.u32(FLAG_HAS_TOC);
+    write_components(&mut head, raw);
+    head.u32(raw.pages.len() as u32);
+
+    // 先算 TOC 的固定宽度，才能填出每页块的绝对偏移。
+    let blocks: Vec<(Vec<u8>, Vec<&'static str>)> = raw
+        .pages
+        .iter()
+        .map(|p| {
+            let mut w = Writer::default();
+            w.u32(p.root.len() as u32);
+            for n in &p.root {
+                node(&mut w, n);
+            }
+            (w.out, page_deps(p, raw))
+        })
+        .collect();
+
+    let toc_bytes: usize = raw
+        .pages
+        .iter()
+        .zip(blocks.iter())
+        .map(|(p, (_, deps))| {
+            4 + p.name.len() + 4 + 4 + 4 + deps.iter().map(|d| 4 + d.len()).sum::<usize>()
+        })
+        .sum();
+    let mut cursor = head.out.len() + toc_bytes;
+    let mut entries: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
+    for (block, _) in &blocks {
+        entries.push((cursor, block.len()));
+        cursor += block.len();
+    }
+
+    // TOC。
+    for (i, p) in raw.pages.iter().enumerate() {
+        head.str(p.name);
+        head.u32(entries[i].0 as u32);
+        head.u32(entries[i].1 as u32);
+        let deps = &blocks[i].1;
+        head.u32(deps.len() as u32);
+        for d in deps {
+            head.str(d);
+        }
+    }
+    // 页块。
+    for (block, _) in &blocks {
+        head.bytes(block);
+    }
+    head.out
+}
+
+/// 页的 `<Use>` 依赖闭包：直接引用 + 组件模板体里的传递引用。
+fn page_deps(page: &zypui::Page, raw: &RawUi) -> Vec<&'static str> {
+    let mut idx: HashMap<&'static str, &zypui::Component> = HashMap::new();
+    for c in &raw.components {
+        idx.insert(c.name, c);
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut seen: HashSet<&'static str> = HashSet::new();
+    for n in &page.root {
+        collect_uses(n, &idx, &mut seen, &mut out);
+    }
+    out
+}
+
+fn collect_uses(
+    n: &Node,
+    idx: &HashMap<&'static str, &zypui::Component>,
+    seen: &mut HashSet<&'static str>,
+    out: &mut Vec<&'static str>,
+) {
+    match n {
+        Node::El(el) => {
+            for c in &el.children {
+                collect_uses(c, idx, seen, out);
+            }
+        }
+        Node::If(f) => {
+            for c in f.then.iter().chain(f.els.iter()) {
+                collect_uses(c, idx, seen, out);
+            }
+        }
+        Node::For(f) => {
+            for c in &f.body {
+                collect_uses(c, idx, seen, out);
+            }
+        }
+        Node::Use(u) => {
+            if seen.insert(u.comp) {
+                out.push(u.comp);
+                if let Some(c) = idx.get(u.comp) {
+                    for child in &c.body {
+                        collect_uses(child, idx, seen, out);
+                    }
+                }
+            }
+            for c in &u.children {
+                collect_uses(c, idx, seen, out);
+            }
+        }
+        Node::Slot => {}
+    }
+}
+
+/// 写组件表（ZYP1 / ZYP2 共用字段布局）。
+fn write_components(w: &mut Writer, raw: &RawUi) {
+    w.u32(raw.components.len() as u32);
+    for c in &raw.components {
+        w.str(c.name);
+        w.u32(c.params.len() as u32);
+        for p in &c.params {
+            w.str(p);
+        }
+        w.u32(c.body.len() as u32);
+        for n in &c.body {
+            node(w, n);
+        }
+    }
+}
+
+/// 编码整份工件（ZYP1，旧产物仍可解码）。
 pub fn encode(raw: &RawUi) -> Vec<u8> {
     let mut w = Writer::default();
     w.bytes(MAGIC);
@@ -506,5 +636,151 @@ mod tests {
                 1, 0, 0, 0, 4, // 一个根节点 = Slot
             ]
         );
+    }
+
+    const TWO_PAGES: &str =
+        "<component name=\"C\" params=\"label\"><box class=\"c\" text=\"{label}\"/></component>\
+        <page name=\"a\"><C label=\"{'one'}\"/></page>\
+        <page name=\"b\"><C label=\"{'two'}\"/><box class=\"b\"/></page>";
+
+    #[test]
+    fn zyp2_full_decode_matches_zyp1_full_decode() {
+        let raw = crate::parse("two.zypui", TWO_PAGES).unwrap_or_else(|d| panic!("{d:?}"));
+        let v1 = zypui::decode::decode(&encode(&raw)).expect("ZYP1 decode");
+        let v2 = zypui::decode::decode(&encode_zyp2(&raw)).expect("ZYP2 decode");
+        assert_eq!(
+            format!("{v1:?}"),
+            format!("{v2:?}"),
+            "ZYP2 full decode must equal ZYP1"
+        );
+    }
+
+    #[test]
+    fn zyp2_decode_page_projection_is_byte_identical_to_full_decode() {
+        let bytes = encode_zyp2(&crate::parse("two.zypui", TWO_PAGES).unwrap());
+        let full = zypui::decode::decode(&bytes).expect("full");
+        let toc = zypui::decode::page_toc(&bytes).expect("toc");
+        assert_eq!(toc.len(), 2);
+        for entry in &toc {
+            let lazy = zypui::decode::decode_page(&bytes, entry.name).expect("decode_page");
+            let want = full.pages.iter().find(|p| p.name == entry.name).unwrap();
+            assert_eq!(lazy.pages.len(), 1);
+            assert_eq!(format!("{:?}", lazy.pages[0]), format!("{want:?}"));
+        }
+        assert!(zypui::decode::decode_page(&bytes, "missing").is_err());
+    }
+
+    #[test]
+    fn zyp2_toc_carries_use_closure_and_page_offsets() {
+        let raw = crate::parse("two.zypui", TWO_PAGES).unwrap();
+        let bytes = encode_zyp2(&raw);
+        let toc = zypui::decode::page_toc(&bytes).expect("toc");
+        for entry in &toc {
+            assert!(entry.offset >= 4 + 4 + 4 + 4);
+            assert!(entry.offset + entry.length <= bytes.len());
+            assert_eq!(entry.deps, vec!["C"], "TOC must carry Use closure");
+        }
+        assert!(toc[1].offset > toc[0].offset);
+        assert!(zypui::decode::page_toc(&encode(&raw)).is_err());
+    }
+
+    #[test]
+    fn page_table_lru_keeps_only_current_and_previous() {
+        let src = "<page name=\"a\"><box/></page>\
+            <page name=\"b\"><box/></page><page name=\"c\"><box/></page>";
+        let bytes = encode_zyp2(&crate::parse("three.zypui", src).unwrap());
+        let mut table = zypui::page_table::PageTable::new(bytes).expect("page table");
+        assert_eq!(table.toc().len(), 3);
+        assert_eq!(table.resident(), 0);
+        let _ = table.page("a").expect("a");
+        assert_eq!(table.resident(), 1);
+        let _ = table.page("a").expect("a hit");
+        assert_eq!(table.stats(), (1, 1));
+        let _ = table.page("b").expect("b");
+        assert_eq!(table.resident(), 2);
+        let _ = table.page("c").expect("c");
+        assert_eq!(table.resident(), 2, "LRU 容量恒为当前+1");
+        assert!(table.has_page("b"));
+        assert!(table.page("missing").is_err());
+    }
+
+    #[test]
+    fn zyp2_eight_page_fixture_lazy_projection_matches_full_decode() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../zephyra-perf/fixtures/lazy_cache/pages_8.zypui");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{:?}: {e}", path));
+        let bytes = encode_zyp2(&crate::parse("pages_8.zypui", &text).unwrap());
+        let full = zypui::decode::decode(&bytes).expect("full");
+        assert_eq!(full.pages.len(), 8, "8-page fixture must stay 8 pages");
+        let toc = zypui::decode::page_toc(&bytes).expect("toc");
+        assert_eq!(toc.len(), 8);
+        for entry in &toc {
+            let lazy = zypui::decode::decode_page(&bytes, entry.name).expect("decode_page");
+            let want = full.pages.iter().find(|p| p.name == entry.name).unwrap();
+            assert_eq!(format!("{:?}", lazy.pages[0]), format!("{want:?}"));
+            let full_masks = zypui::UiRuntime::new(zypui::ir::RawUi {
+                components: full.components.clone(),
+                pages: vec![want.clone()],
+            })
+            .expect("masks");
+            let lazy_masks = zypui::UiRuntime::new(lazy).expect("masks");
+            assert_eq!(
+                format!("{:?}", full_masks.masks.page_masks.get(entry.name)),
+                format!("{:?}", lazy_masks.masks.page_masks.get(entry.name)),
+                "lazy page mask must equal full mask"
+            );
+        }
+    }
+
+    #[test]
+    fn zyp2_decode_page_scaling_on_eight_page_fixture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../zephyra-perf/fixtures/lazy_cache/pages_8.zypui");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{:?}: {e}", path));
+        let bytes = encode_zyp2(&crate::parse("pages_8.zypui", &text).unwrap());
+        let name = zypui::decode::page_toc(&bytes).unwrap()[0].name;
+
+        let t0 = std::time::Instant::now();
+        let full = zypui::decode::decode(&bytes).unwrap();
+        let full_us = t0.elapsed().as_micros();
+        let t1 = std::time::Instant::now();
+        let lazy = zypui::decode::decode_page(&bytes, name).unwrap();
+        let lazy_us = t1.elapsed().as_micros();
+        let count_nodes = |ui: &zypui::RawUi| -> usize {
+            fn walk(n: &zypui::ir::Node) -> usize {
+                match n {
+                    zypui::ir::Node::El(e) => 1 + e.children.iter().map(walk).sum::<usize>(),
+                    zypui::ir::Node::If(f) => {
+                        1 + f.then.iter().chain(f.els.iter()).map(walk).sum::<usize>()
+                    }
+                    zypui::ir::Node::For(f) => 1 + f.body.iter().map(walk).sum::<usize>(),
+                    zypui::ir::Node::Use(u) => 1 + u.children.iter().map(walk).sum::<usize>(),
+                    zypui::ir::Node::Slot => 1,
+                }
+            }
+            ui.pages.iter().flat_map(|p| p.root.iter().map(walk)).sum()
+        };
+        assert_eq!(lazy.pages.len(), 1);
+        let full_nodes = count_nodes(&full);
+        let lazy_nodes = count_nodes(&lazy);
+        assert!(lazy_nodes * 8 <= full_nodes + 8, "lazy 只解一页的节点");
+        println!(
+            "[WP-D] decode scale: full {full_nodes} nodes / {full_us} us, decode_page {lazy_nodes} nodes / {lazy_us} us"
+        );
+    }
+
+    #[test]
+    fn zyp2_1300_node_fixture_decodes_lazily() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../zephyra-perf/fixtures/lazy_cache/tree_1300.zypui");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{:?}: {e}", path));
+        let bytes = encode_zyp2(&crate::parse("tree_1300.zypui", &text).unwrap());
+        let toc = zypui::decode::page_toc(&bytes).expect("toc");
+        for entry in &toc {
+            let page = zypui::decode::decode_page(&bytes, entry.name).expect("decode_page");
+            let full = zypui::decode::decode(&bytes).expect("full");
+            let want = full.pages.iter().find(|p| p.name == entry.name).unwrap();
+            assert_eq!(format!("{:?}", page.pages[0]), format!("{want:?}"));
+        }
     }
 }

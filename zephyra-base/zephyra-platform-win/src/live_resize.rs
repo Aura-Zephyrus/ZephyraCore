@@ -142,12 +142,36 @@ unsafe extern "system" fn live_proc(
     if msg == WM_SIZE {
         WM_SIZE_SEEN.fetch_add(1, Ordering::Relaxed);
         // 拖动期间模态循环会把一串 `WM_SIZE` 依次交给这里，所以这一段是**热路径**。
+        // 先同步画一帧（本模块存在的理由），再**必须**把消息转给原过程：
+        // winit 的 `WndProc` 正是在这条转发里更新 `inner_size` 的。吞掉它的
+        // 后果是画面跟手了、但 winit 记着的尺寸还是旧的 —— 布局、交换链、
+        // `HostWindow::client_size()` 全停在拖动前的尺寸上。
         render_once(hwnd.0 as isize);
-        return LRESULT(0);
+        return CallWindowProcW(previous_proc(hwnd), hwnd, msg, wparam, lparam);
     }
     // CallWindowProcW 的第一个参数是 Option<WNDPROC>：传 None 时它内部
     // 直接走 DefWindowProcW，所以下面**不需要**自己再分支一次。
     CallWindowProcW(previous_proc(hwnd), hwnd, msg, wparam, lparam)
+}
+
+/// `in_hook` 的 RAII 复位器。
+///
+/// 正常返回与 **panic unwind** 都会复位：早先写成 `let _ = hook();` 再手动清，
+/// 回调一 panic，标志就永远留在 `true` —— 之后该窗口的每一个 `WM_SIZE` 都被
+/// 当成「重入」无声跳过，画面冻在旧尺寸上，而日志里一个错都没有。
+struct InHookGuard(isize);
+
+impl Drop for InHookGuard {
+    fn drop(&mut self) {
+        if let Some((_, entry)) = HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .find(|(k, _)| *k == self.0)
+        {
+            entry.in_hook = false;
+        }
+    }
 }
 
 /// 调一次 `hwnd` 的渲染回调，跳过该窗口的重入。
@@ -172,15 +196,12 @@ fn render_once(hwnd: isize) {
         entry.in_hook = true;
         entry.hook.clone()
     };
-    let _ = hook();
-    if let Some((_, entry)) = HOOKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter_mut()
-        .find(|(k, _)| *k == hwnd)
-    {
-        entry.in_hook = false;
-    }
+    // 守卫先建好：panic 发生在 `hook()` 里面时它也会跑，标志不会卡死。
+    let _guard = InHookGuard(hwnd);
+    // `extern "system"` 的窗口过程**绝不能**让 panic 穿出去（跨 FFI unwind 是
+    // UB / abort）。`Arc<dyn Fn>` 本身不保证 `UnwindSafe`，所以显式断言一次：
+    // 回调是无共享可变状态的渲染闭包，panic 只会带着栈帧退出。
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
 }
 
 /// 每个窗口的原过程。

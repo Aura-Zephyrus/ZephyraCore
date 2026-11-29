@@ -184,6 +184,19 @@ pub enum Command {
         x: f32,
         y: f32,
     },
+    /// 注入一次**捕获丢失**（A06：`WM_POINTERCAPTURECHANGED` 的框架层对应物）。
+    ///
+    /// # 为什么它不是 `touch cancel`
+    ///
+    /// `touch cancel <id> …`（A19）是**异常取消**指针；`capturelost <id>` 是
+    /// **指针捕获被系统收走**这一终态事件。两者都做按下态回滚、都不许合成
+    /// 点击，但它们是不同的 routed 事件与不同的计数器
+    /// （`cancelled_count` vs `capture_lost_count`）—— 桥必须把两条路分开，
+    /// 否则 MCP 侧永远无法证明 A06 真的被处理了（见 `TOUCH_GAP_PLAN.md` G4）。
+    CaptureLost {
+        /// 失去捕获的指针身份。
+        id: u64,
+    },
     /// 改窗口客户区尺寸（**物理**像素）。
     ///
     /// # 为什么 AI 需要它
@@ -399,6 +412,119 @@ impl FrameStats {
         out.push('}');
         out
     }
+}
+
+// ── Pointer observability in the `stats` response ────────────────────────────
+//
+// These are appended by the bridge rather than stored on `FrameStats`, because
+// hosts build `FrameStats` with exhaustive struct literals today (d3d12/vulkan).
+// Adding required fields there would break every host before Groups 1/2 land;
+// a defaulted `BridgeHost::pointer_observability` hook is the additive seam.
+
+fn text_opt_count(value: Option<usize>) -> String {
+    value.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
+}
+
+fn text_opt_str(value: Option<&str>) -> String {
+    value.map(str::to_string).unwrap_or_else(|| "-".into())
+}
+
+fn text_opt_inertia(value: Option<(f32, f32)>) -> String {
+    match value {
+        Some((vx, vy)) if vx.is_finite() && vy.is_finite() => format!("({vx},{vy})"),
+        _ => "-".into(),
+    }
+}
+
+fn json_opt_count(value: Option<usize>) -> String {
+    value
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "null".into())
+}
+
+fn json_opt_str(value: Option<&str>) -> String {
+    value.map(json_string).unwrap_or_else(|| "null".into())
+}
+
+fn json_opt_inertia(value: Option<(f32, f32)>) -> String {
+    match value {
+        Some((vx, vy)) if vx.is_finite() && vy.is_finite() => {
+            format!("{{\"velocity_x\":{vx},\"velocity_y\":{vy}}}")
+        }
+        _ => "null".into(),
+    }
+}
+
+fn push_json_field(out: &mut String, key: &str, value: String) {
+    out.push_str(&format!(",\"{key}\":{value}"));
+}
+
+/// `stats` text form = frame stats + pointer observability fields.
+fn stats_text_with(stats: &FrameStats, obs: Option<&crate::PointerObservability>) -> String {
+    let mut out = stats.to_string();
+    let _ = write!(
+        out,
+        " active_pointers={} cancelled_count={} capture_lost_count={} last_gesture={} last_manipulation={} last_inertia={} focused_key={} palm_rejected_count={}",
+        text_opt_count(obs.and_then(|o| o.active_pointers)),
+        text_opt_count(obs.and_then(|o| o.cancelled_count)),
+        text_opt_count(obs.and_then(|o| o.capture_lost_count)),
+        text_opt_str(obs.and_then(|o| o.last_gesture.as_deref())),
+        text_opt_str(obs.and_then(|o| o.last_manipulation.as_deref())),
+        text_opt_inertia(obs.and_then(|o| o.last_inertia)),
+        text_opt_str(obs.and_then(|o| o.focused_key.as_deref())),
+        text_opt_count(obs.and_then(|o| o.palm_rejected_count)),
+    );
+    out
+}
+
+/// `stats --json` form = the same frame stats object, with the observability
+/// fields appended flat (`null` when the host has not wired a source field).
+fn stats_json_with(stats: &FrameStats, obs: Option<&crate::PointerObservability>) -> String {
+    let mut out = stats.to_json();
+    // `to_json` always ends with `}` — strip it, append fields, re-close.
+    out.pop();
+    push_json_field(
+        &mut out,
+        "active_pointers",
+        json_opt_count(obs.and_then(|o| o.active_pointers)),
+    );
+    push_json_field(
+        &mut out,
+        "cancelled_count",
+        json_opt_count(obs.and_then(|o| o.cancelled_count)),
+    );
+    push_json_field(
+        &mut out,
+        "capture_lost_count",
+        json_opt_count(obs.and_then(|o| o.capture_lost_count)),
+    );
+    push_json_field(
+        &mut out,
+        "last_gesture",
+        json_opt_str(obs.and_then(|o| o.last_gesture.as_deref())),
+    );
+    push_json_field(
+        &mut out,
+        "last_manipulation",
+        json_opt_str(obs.and_then(|o| o.last_manipulation.as_deref())),
+    );
+    push_json_field(
+        &mut out,
+        "last_inertia",
+        json_opt_inertia(obs.and_then(|o| o.last_inertia)),
+    );
+    push_json_field(
+        &mut out,
+        "focused_key",
+        json_opt_str(obs.and_then(|o| o.focused_key.as_deref())),
+    );
+    push_json_field(
+        &mut out,
+        "palm_rejected_count",
+        json_opt_count(obs.and_then(|o| o.palm_rejected_count)),
+    );
+    out.push('}');
+    out
 }
 
 /// JSON 字符串字面量（只处理 `\"` `\\` 与控制字符）。
@@ -880,6 +1006,22 @@ pub trait BridgeHost {
     /// 结构体而不是字符串：文本形态与 JSON 形态从同一份数据出（见 [`FrameStats`]）。
     fn stats(&self) -> FrameStats;
 
+    /// Pointer/touch observability for the `stats` read-back.
+    ///
+    /// # Why this is a separate hook
+    ///
+    /// The bridge knows nothing about `InputState` (see module docs). The host
+    /// owns it, so the host is the only place that can map the Group 1/2
+    /// `InputState` fields onto [`crate::PointerObservability`] without leaking core
+    /// input types into the debug protocol.
+    ///
+    /// Default `None` = "not wired yet". `stats` then reports every observability
+    /// field as `null` (JSON) / `-` (text) instead of inventing a zero. Hosts
+    /// override this one method to expose the counter/state fields as they land.
+    fn pointer_observability(&self) -> Option<crate::PointerObservability> {
+        None
+    }
+
     /// 布局树根节点。
     ///
     /// 桥侧按 key / path 定位元素靠它。默认 `None` = 本后端不提供布局树
@@ -937,7 +1079,7 @@ pub trait BridgeHost {
     /// 开启 Chrome Trace Event 采样（debug-only）。
     ///
     /// 默认实现复用后端的 `profile_start` —— 宿主不需要认识 trace 格式：
-    /// `FrameTiming` 照旧每帧喂进 `PerformanceProfiler`，开关由 [`TRACE_REQUESTED`]
+    /// `FrameTiming` 照旧每帧喂进 `PerformanceProfiler`，开关由 `TRACE_REQUESTED`
     /// 传递，`profile_report()` 在 `report()` 里改吐 trace JSON。
     #[cfg(debug_assertions)]
     fn trace_start(&mut self, duration_seconds: u64) -> Result<(), String> {
@@ -974,6 +1116,18 @@ pub trait BridgeHost {
     fn inject_touch(&mut self, phase: TouchPhase, id: u64, x: f32, y: f32) -> Result<(), String> {
         let _ = (phase, id, x, y);
         Err("此后端不支持触摸注入".into())
+    }
+
+    /// 注入一次**捕获丢失**（`capturelost <id>`），A06 的终态事件。
+    ///
+    /// 与 [`Self::inject_touch`] 的 `TouchPhase::Cancel`（A19）**分开**：
+    /// 两者都要回滚按下态且都不合成点击，但路由事件与计数器不同。宿主应在
+    /// 这里走 G1 的 `PointerPhase::CaptureLost` 通道；不要复用 cancel 通道。
+    ///
+    /// 默认：报错（此后端不支持注入捕获丢失）。
+    fn inject_capture_lost(&mut self, id: u64) -> Result<(), String> {
+        let _ = id;
+        Err("此后端不支持注入捕获丢失".into())
     }
 
     /// 注入一段**文字**（逐字符）。
@@ -2446,6 +2600,16 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             }
             Ok(Command::Touch { phase, id, x, y })
         }
+        "capturelost" => {
+            // `capturelost <id>` —— 终态捕获丢失（A06），与 `touch cancel` 分开。
+            if rest.len() != 1 {
+                return Err("capturelost 需要一个指针 id，如 `capturelost 7`".into());
+            }
+            let id: u64 = rest[0]
+                .parse()
+                .map_err(|_| format!("capturelost 的指针 id `{}` 不是整数", rest[0]))?;
+            Ok(Command::CaptureLost { id })
+        }
         "resize" => {
             if rest.len() != 2 {
                 return Err("resize 需要宽 高 两个数字参数，如 `resize 800 600`".into());
@@ -2611,10 +2775,13 @@ fn execute(cmd: &Command, host: &mut dyn BridgeHost) -> Response {
         }
         Command::Stats { json } => {
             let stats = host.stats();
+            // Read-back surface for Groups 1/2/G5. `None` = the host has not
+            // wired the `InputState` source fields yet ⇒ honest null / `-`.
+            let observability = host.pointer_observability();
             if *json {
-                Response::Text(vec![stats.to_json()])
+                Response::Text(vec![stats_json_with(&stats, observability.as_ref())])
             } else {
-                Response::Text(vec![stats.to_string()])
+                Response::Text(vec![stats_text_with(&stats, observability.as_ref())])
             }
         }
         Command::Resources => match host.resources() {
@@ -2835,6 +3002,10 @@ fn execute(cmd: &Command, host: &mut dyn BridgeHost) -> Response {
                 "touch {:?} id={id} at {x:.0},{y:.0}",
                 phase
             )]),
+            Err(e) => Response::Err(e),
+        },
+        Command::CaptureLost { id } => match host.inject_capture_lost(*id) {
+            Ok(()) => Response::Text(vec![format!("capture_lost id={id}")]),
             Err(e) => Response::Err(e),
         },
     }

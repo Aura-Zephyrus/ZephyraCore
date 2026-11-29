@@ -62,13 +62,30 @@
 use std::time::{Duration, Instant};
 
 use crate::context::Context;
-use crate::core::Rect;
+use crate::core::{Point, Rect};
 use crate::diff::{diff, DiffStats};
 use crate::element::Element;
 use crate::id::ElementKey;
 use crate::node::{clear_dirty, recompute_layout_descendants, Dirty, Node};
 use crate::paint::DisplayList;
+use crate::parallel::{ParallelOptions, ParallelRuntime};
 use crate::tooltip;
+
+pub use parallel_pipeline::ParallelFault;
+
+// R2：增量样式应用（干净子树不重新匹配规则）。实现放在 `frame/` 子模块，
+// 本文件只负责接线与帧内时序。
+#[path = "frame/style_cache.rs"]
+mod style_cache;
+
+// R3：增量绘制脏度分析。
+#[path = "frame/incremental_paint.rs"]
+mod incremental_paint;
+
+// WP3-CORE：两阶段并行帧管线。只在本文件里接线；paint/parallel 的私有实现
+// 一个字都不改。
+#[path = "frame/parallel_pipeline.rs"]
+mod parallel_pipeline;
 
 /// 本帧需要重画的范围。
 ///
@@ -175,6 +192,296 @@ impl StageTimings {
     }
 }
 
+/// 近期帧耗时环的容量（[`FrameTimingRing`] 的样本上限）。
+///
+/// 20 帧约等于 60 FPS 下的三分之一秒：足够滤掉单帧毛刺，又不至于让 p95
+/// 滞后到失去诊断价值。容量是编译期常量，backing `Vec` 因此只分配一次。
+pub const TIMING_RING_CAPACITY: usize = 20;
+
+/// 近期帧总耗时（`total_us`）的**定容环**。
+///
+/// # 为什么是独立类型而不是 [`StageTimings`] 的字段
+///
+/// [`StageTimings`] 是「上一帧」的快照，被宿主按值拷贝（它派生 `Copy`，
+/// 本仓既有的结构体字面量也直接构造它）。给它塞一个会增长的容器会同时
+/// 破坏这两点。于是「环 + 计数器」单独成为 [`RenderFrame`] 的字段，
+/// 而 [`StageTimings`] 只新增不占空间的百分位快捷方法。
+///
+/// # 零分配
+///
+/// 构造时按 [`TIMING_RING_CAPACITY`] 预留一次容量；写满之后只覆盖最旧样本，
+/// 所以 [`Self::push`] 在稳态下不分配。百分位计算走栈上定长数组，也不分配。
+#[derive(Debug, Clone)]
+pub struct FrameTimingRing {
+    /// 已写入的样本（长度不超过容量；写满后按 `next` 环形覆盖）。
+    samples: Vec<u32>,
+    /// 下一个覆盖位置（未写满时无意义）。
+    next: usize,
+}
+
+impl Default for FrameTimingRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameTimingRing {
+    /// 预留容量的空环。
+    pub fn new() -> Self {
+        Self {
+            samples: Vec::with_capacity(TIMING_RING_CAPACITY),
+            next: 0,
+        }
+    }
+
+    /// 写入一帧的总耗时；写满后覆盖最旧样本。
+    pub fn push(&mut self, total_us: u32) {
+        if self.samples.len() < TIMING_RING_CAPACITY {
+            self.samples.push(total_us);
+        } else {
+            self.samples[self.next] = total_us;
+            self.next = (self.next + 1) % TIMING_RING_CAPACITY;
+        }
+    }
+
+    /// 当前样本数。
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// 是否还没有样本。
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// backing `Vec` 的已分配容量（零分配测试的观测点）。
+    pub fn backing_capacity(&self) -> usize {
+        self.samples.capacity()
+    }
+
+    /// 当前样本（诊断 / 测试用，顺序为写入顺序）。
+    pub fn samples(&self) -> &[u32] {
+        &self.samples
+    }
+
+    /// 清空样本；容量保留。
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.next = 0;
+    }
+
+    /// 整数百分位（0..=100），忽略值为 0 的样本。
+    ///
+    /// # 定义（必须写死，否则「p95 会不会被单个离群值挪动」没有判据）
+    ///
+    /// 取非零样本排序后的第 `ceil(pct * n / 100)` 个（**零基**下标，钳到
+    /// `n - 1`）。20 帧里若有 19 个 100 µs 与 1 个 10 000 µs：
+    /// p50 下标 `ceil(10) = 10` ⇒ 100 µs（没被离群值挪动）；
+    /// p95 下标 `ceil(19) = 19` ⇒ 10 000 µs（被挪动）。全程整数运算，
+    /// 无浮点、无插值。
+    pub fn percentile_us(&self, pct: u32) -> u32 {
+        let mut buf = [0u32; TIMING_RING_CAPACITY];
+        let mut n = 0usize;
+        for &sample in &self.samples {
+            if sample != 0 {
+                buf[n] = sample;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return 0;
+        }
+        buf[..n].sort_unstable();
+        let pct = pct.min(100) as usize;
+        let index = (pct * n).div_ceil(100).min(n - 1);
+        buf[index]
+    }
+
+    /// 第 50 百分位（非零样本）。
+    pub fn p50_us(&self) -> u32 {
+        self.percentile_us(50)
+    }
+
+    /// 第 95 百分位（非零样本）。
+    pub fn p95_us(&self) -> u32 {
+        self.percentile_us(95)
+    }
+}
+
+impl StageTimings {
+    /// 近期帧总耗时的 p50（非零样本，整数运算）。
+    ///
+    /// 这是 [`StageTimings`] 的纯扩展点：分段耗时本身按帧拷贝，百分位只能
+    /// 从跨帧的 [`FrameTimingRing`] 读。
+    pub fn p50_us(ring: &FrameTimingRing) -> u32 {
+        ring.p50_us()
+    }
+
+    /// 近期帧总耗时的 p95（非零样本，整数运算）。
+    pub fn p95_us(ring: &FrameTimingRing) -> u32 {
+        ring.p95_us()
+    }
+}
+
+/// 一帧交给后端的**批次提示**（纯数据，不是渲染指令）。
+///
+/// 后端据此决定要不要把相邻命令合成一次 draw；批次是否合法仍由
+/// `DisplayList` 的排序与相邻同纹理约束决定 —— 核心不替后端做决定。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchHint {
+    /// 本帧命令条数。
+    pub command_count: u32,
+    /// 本帧用到的合成层数量。
+    pub layer_count: u32,
+}
+
+/// 从 [`DisplayList`] 推导批次提示，**不分配**。
+///
+/// `DisplayList::layers()` 每次都会新建一个 `Vec`；稳态帧每帧调它就会破坏
+/// 零分配承诺。合成层只有四种（见 `zephyra-vector` 的 `Layer`），用定长
+/// 布尔表去重即可。
+pub fn batch_hint(list: &DisplayList) -> BatchHint {
+    let mut present = [false; 4];
+    let mut command_count = 0u32;
+    for item in list.iter() {
+        command_count = command_count.saturating_add(1);
+        let layer = item.key.layer as usize;
+        if let Some(slot) = present.get_mut(layer) {
+            *slot = true;
+        }
+    }
+    BatchHint {
+        command_count,
+        layer_count: present.iter().filter(|&&seen| seen).count() as u32,
+    }
+}
+
+/// 跨帧的**纯计数器**：缓存命中、跳过绘制与批次提示。
+///
+/// 全部用 `u64` + `saturating_add`：长时间运行的宿主里计数器溢出回绕成 0，
+/// 会让「帧数」这类单调量突然倒退，比停下来更误导。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameCounters {
+    /// 累计处理的帧数。
+    pub frames_total: u64,
+    /// 与上一帧逐字节相同、整帧跳过的帧数。
+    pub frames_unchanged: u64,
+    /// 产出新列表的帧数。
+    pub frames_updated: u64,
+    /// 真正跑过 paint 的帧数。
+    pub paint_runs: u64,
+    /// 跳过 paint（与 present）的帧数。
+    pub paint_skips: u64,
+    /// 走两阶段并行管线的 `Updated` 帧数。
+    pub frames_parallel: u64,
+    /// 走原始串行绘制的 `Updated` 帧数（含 worker panic 后的串行回退）。
+    pub frames_serial: u64,
+    /// 最近一次真正绘制的批次提示。
+    pub batch_hint: BatchHint,
+}
+
+impl FrameCounters {
+    /// 记录一帧「缓存命中」：不增加 [`Self::paint_runs`]。
+    pub fn record_unchanged(&mut self) {
+        self.frames_total = self.frames_total.saturating_add(1);
+        self.frames_unchanged = self.frames_unchanged.saturating_add(1);
+        self.paint_skips = self.paint_skips.saturating_add(1);
+    }
+
+    /// 记录一帧「真的绘制了」，并附上本帧批次提示（串行路径）。
+    pub fn record_updated(&mut self, hint: BatchHint) {
+        self.record_updated_with(hint, false);
+    }
+
+    /// 记录一帧「并行管线绘制了」。
+    pub fn record_parallel_updated(&mut self, hint: BatchHint) {
+        self.record_updated_with(hint, true);
+    }
+
+    /// 按路径记录一帧已更新；`parallel` 为真时计入 `frames_parallel`。
+    pub fn record_updated_with(&mut self, hint: BatchHint, parallel: bool) {
+        self.frames_total = self.frames_total.saturating_add(1);
+        self.frames_updated = self.frames_updated.saturating_add(1);
+        self.paint_runs = self.paint_runs.saturating_add(1);
+        if parallel {
+            self.frames_parallel = self.frames_parallel.saturating_add(1);
+        } else {
+            self.frames_serial = self.frames_serial.saturating_add(1);
+        }
+        self.batch_hint = hint;
+    }
+
+    /// 缓存命中帧数（调试桥口径）。
+    pub fn cached_frames(&self) -> u64 {
+        self.frames_unchanged
+    }
+
+    /// 并行帧占全部已更新帧的比例；没有更新帧时为 0。
+    pub fn parallel_ratio(&self) -> f64 {
+        if self.frames_updated == 0 {
+            return 0.0;
+        }
+        self.frames_parallel as f64 / self.frames_updated as f64
+    }
+}
+
+/// 确定性的**要不要 present** 判据。
+///
+/// # 核心只暴露决定，不执行它
+///
+/// 本函数是纯函数：不读墙上时钟、不碰交换链、不产生副作用。宿主把当前
+/// 时刻、`dirty` / `visible`、上次 present 时刻与最小间隔喂进来，拿走一个
+/// `bool` —— 真正调用 `Present` 的仍是宿主（见 AGENTS.md:161-164）。
+///
+/// `now` 与 `last_present_at` 由调用方注入，所以测试可以用固定的 [`Instant`]
+/// 精确覆盖「间隔刚好到点」这类边界，不依赖真实时间流逝。
+pub fn should_present(
+    now: Instant,
+    dirty: bool,
+    visible: bool,
+    last_present_at: Option<Instant>,
+    interval: Duration,
+) -> bool {
+    if !dirty || !visible {
+        return false;
+    }
+    match last_present_at {
+        // 首帧没有「上次」可比：只要脏且可见就该推一帧出去。
+        None => true,
+        Some(last) => now
+            .checked_duration_since(last)
+            .is_some_and(|elapsed| elapsed >= interval),
+    }
+}
+
+/// 宿主侧并行顶点展开器的接缝。
+///
+/// # 为什么 core 只定义 trait
+///
+/// 顶点展开住在 `zephyra-fx`，而 `zephyra-fx` 依赖 core；让 core 反向依赖 fx
+/// 会形成环。因此这里只定义接缝，宿主实现它并在帧提交后调用
+/// [`RenderFrame::expand_vertices_parallel`]。实现方应当把
+/// `zephyra_fx::quad::expand_parallel` / `expand_translated_parallel` 接到
+/// [`Self::expand_parallel`]，把 `zephyra_vector::quad::expand_translated`
+/// 接到 [`Self::expand_serial`]；fx 侧已经处理了「运行时关闭 / 长度不足
+/// `min_nodes` / 出现 `PushClip` `PopClip` 时串行回退」三种情形。
+pub trait ParallelVertexExpander {
+    /// 展开产物（宿主定义，例如 `zephyra_fx::quad::QuadBatch`）。
+    type Batch: std::fmt::Debug + Send;
+
+    /// 串行权威实现，供 oracle 逐字节对照。
+    fn expand_serial(&self, list: &DisplayList, size: (u32, u32), translate: Point) -> Self::Batch;
+
+    /// 并行实现（内部按需回退串行）。
+    fn expand_parallel(
+        &self,
+        list: &DisplayList,
+        size: (u32, u32),
+        translate: Point,
+        runtime: &ParallelRuntime,
+    ) -> Self::Batch;
+}
+
 /// 跨帧存活的保留树 + `DisplayList`。
 ///
 /// # 为什么 `DisplayList` 也归它管
@@ -207,6 +514,18 @@ pub struct RenderFrame {
     dirty_rects: Vec<Rect>,
     /// 上一帧的分段耗时。
     timings: StageTimings,
+    /// 近期帧总耗时环（百分位用；容量固定，稳态零分配）。
+    timing_ring: FrameTimingRing,
+    /// 跨帧纯计数器（缓存命中 / 跳过绘制 / 批次提示）。
+    counters: FrameCounters,
+    /// R2：跨帧的样式输入指纹 + 本帧的增量判据暂存。
+    style_cache: style_cache::StyleCache,
+    /// R2：增量样式应用时临时摘下的干净子树（跨帧复用容量）。
+    detached: Vec<style_cache::Detached>,
+    /// R2：下一帧必须整树重新匹配样式（换 styler / 外部显式 invalidate）。
+    style_full: bool,
+    /// R3：增量绘制脏度缓存（跨帧复用）。
+    paint_dirty_cache: incremental_paint::PaintDirtyCache,
     /// 当前悬停的元素（由宿主每帧喂进来）。
     hovered: Option<ElementKey>,
     /// 悬停开始时刻，用来算 tooltip 延迟。
@@ -217,8 +536,18 @@ pub struct RenderFrame {
     tooltip_has_target: bool,
     /// 悬停多久才显示 tooltip。默认 [`tooltip::DEFAULT_TOOLTIP_DELAY`]。
     tooltip_delay: Duration,
-    #[cfg(debug_assertions)]
+    /// 字节等价硬门开关：一旦打开，release 构建里也会逐帧做全量串行对照。
     debug_paint_oracle: bool,
+    /// WP3-CORE：并行运行时的构造选项（默认关闭）。即使没有创建线程池也保留
+    /// 快照，供调试桥读出 worker 数。
+    parallel_options: ParallelOptions,
+    /// 启用时持有一个独占线程池；`None` 表示严格走原始串行路径。
+    parallel_runtime: Option<ParallelRuntime>,
+    /// 故障注入载荷（正式构建里不存在这个入口）。
+    #[cfg(debug_assertions)]
+    debug_parallel_fault: ParallelFault,
+    /// 最近一次并行帧 prepare 结束时的图集修订号（commit 阶段记录）。
+    parallel_atlas_revision: u64,
 }
 
 /// 兼容别名（P4：主名为 [`RenderFrame`]）。
@@ -274,6 +603,10 @@ impl RenderFrame {
     ///
     /// 这是纯 CPU 的一次赋值，不涉及 GPU，所以任何时候都能安全调用。
     pub fn invalidate(&mut self) {
+        // ⚠ 只标「必须重画」，**不**动样式缓存。宿主在字形图集修订号变化
+        // （含字形的页面必然触发）、device recovery、theme 切换时都会调这里；
+        // 那里树与样式规则都没变，强制整树重匹配就是实测 33 ms 的来源。
+        // 真正「样式规则换了」只由 [`Self::set_styler`] 负责，见 style_full。
         self.forced = true;
     }
 
@@ -293,7 +626,10 @@ impl RenderFrame {
         };
         self.tooltip_visible = false;
         self.tooltip_has_target = false;
-        self.invalidate();
+        // 悬停只改一个节点的分类名 ⇒ 它的样式输入指纹必然变化，增量样式会
+        // 命中那条路径。这里只要求「本帧一定要画」，不能顺手 style_full，
+        // 否则每次鼠标划过一个按钮都退化成整树规则匹配（实测 39 ms）。
+        self.forced = true;
     }
 
     /// 当前悬停元素（诊断用）。
@@ -338,6 +674,9 @@ impl RenderFrame {
     pub fn set_styler(&mut self, styler: Box<dyn crate::styler::Styler>) {
         self.styler = Some(styler);
         self.invalidate();
+        // 换注入点意味着上一帧的匹配结果不再可信（可能是另一张样式表）。
+        // 这是**唯一**需要整树重匹配的外部入口。
+        self.style_full = true;
     }
 
     /// 装一个应用侧后处理钩子（每帧 diff + 样式之后、布局之前调用）。
@@ -347,10 +686,125 @@ impl RenderFrame {
         self.invalidate();
     }
 
-    /// P2b：开启后，`Updated` 帧会与全量重绘 oracle 比较 `DisplayList`（debug only）。
-    #[cfg(debug_assertions)]
+    /// P2b：开启后，每个 `Updated` 帧都与全量重绘 oracle 比较 `DisplayList`。
+    ///
+    /// WP3-CORE 起这是**硬门**：并行路径产出的列表必须与一次全新的全量串行
+    /// 重绘逐字节相同，否则本帧直接 panic —— release 构建同样生效（用
+    /// `assert_eq!` 而非 `debug_assert_eq!`）。任何“看起来等价”的并行改写都会
+    /// 在这里当场暴露。
     pub fn set_debug_paint_oracle(&mut self, enabled: bool) {
         self.debug_paint_oracle = enabled;
+    }
+
+    /// 配置两阶段并行管线。默认 `ParallelOptions::default()`（关闭）。
+    ///
+    /// 宿主 WP1-config 把配置段落转成 `ParallelOptions` 后在构造窗口时调用。
+    /// 传 `enabled = false` 会掉线程池并恢复**逐字相同**的串行路径。
+    pub fn set_parallel(&mut self, options: ParallelOptions) {
+        self.parallel_runtime = if options.enabled {
+            Some(ParallelRuntime::new(options))
+        } else {
+            None
+        };
+        self.parallel_options = options;
+    }
+
+    /// 当前并行选项快照（调试桥 / 宿主诊断用）。
+    pub fn parallel_options(&self) -> ParallelOptions {
+        self.parallel_options
+    }
+
+    /// 是否真的创建了线程池。
+    pub fn parallel_enabled(&self) -> bool {
+        self.parallel_runtime.is_some()
+    }
+
+    /// 交给 worker 的线程数（关闭时也返回“若启用会用的数量”）。
+    pub fn parallel_workers(&self) -> usize {
+        self.parallel_options.effective_workers()
+    }
+
+    /// 并行帧在已更新帧中的占比（调试桥口径）。
+    pub fn parallel_ratio(&self) -> f64 {
+        self.counters.parallel_ratio()
+    }
+
+    /// 最近一次并行帧 prepare 收敛后的图集修订号。
+    pub fn atlas_revision(&self) -> u64 {
+        self.parallel_atlas_revision
+    }
+
+    /// 并行运行时的诊断快照；未启用时为 `None`。
+    pub fn parallel_report(&self) -> Option<crate::parallel::ParallelReport> {
+        self.parallel_runtime.as_ref().map(|rt| rt.report())
+    }
+
+    /// 本帧持有的并行运行时；未启用时为 `None`。
+    ///
+    /// WP1-config 的宿主在顶点展开阶段可以把它交给
+    /// `zephyra_fx::quad::expand_parallel`，与帧管线共用同一个线程池。
+    pub fn parallel_runtime(&self) -> Option<&ParallelRuntime> {
+        self.parallel_runtime.as_ref()
+    }
+
+    /// 提交之后、顶点阶段的可选并行展开接缝（`set_debug_paint_oracle` 覆盖它）。
+    ///
+    /// 未启用并行时返回 `None`，宿主应走自己的串行展开入口。启用时在 debug
+    /// oracle 打开的前提下会把并行产物与串行权威实现做逐字段（派生 `Debug`）
+    /// 对照，不一致直接 panic —— 与 DisplayList oracle 同一条硬门纪律。
+    pub fn expand_vertices_parallel<E: ParallelVertexExpander>(
+        &self,
+        expander: &E,
+        size: (u32, u32),
+        translate: Point,
+    ) -> Option<E::Batch> {
+        let runtime = self.parallel_runtime.as_ref()?;
+        let parallel = expander.expand_parallel(&self.list, size, translate, runtime);
+        if self.debug_paint_oracle {
+            let serial = expander.expand_serial(&self.list, size, translate);
+            assert_eq!(
+                format!("{parallel:?}"),
+                format!("{serial:?}"),
+                "WP3-CORE vertex oracle: parallel quad batch diverged from serial expansion"
+            );
+        }
+        Some(parallel)
+    }
+
+    /// 推进并行请求纪元（高级宿主用；本帧管线内部也会用）。
+    ///
+    /// 返回当前纪元。之后可用 [`Self::parallel_request_is_stale`] 判定迟到结果。
+    pub fn begin_parallel_request(&self) -> u64 {
+        match &self.parallel_runtime {
+            Some(rt) => rt.begin_request(),
+            None => 0,
+        }
+    }
+
+    /// 观察到的并行请求是否已经迟到。
+    pub fn parallel_request_is_stale(&self, epoch: u64) -> bool {
+        match &self.parallel_runtime {
+            Some(rt) => rt.is_stale(epoch),
+            None => epoch != 0,
+        }
+    }
+
+    /// 注入一次 worker 故障，仅用于验证 panic 回退与 oracle 硬门。
+    #[cfg(debug_assertions)]
+    pub fn set_debug_parallel_fault(&mut self, fault: ParallelFault) {
+        self.debug_parallel_fault = fault;
+    }
+
+    /// 当前故障注入载荷（正式构建恒为 `None`）。
+    fn parallel_fault(&self) -> ParallelFault {
+        #[cfg(debug_assertions)]
+        {
+            self.debug_parallel_fault
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            ParallelFault::None
+        }
     }
 
     /// 推进一帧：声明 → 对账 → （必要时）布局 → 降级。
@@ -402,8 +856,17 @@ impl RenderFrame {
         // diff 在 tag 变化时整个替换节点，替换会把 `Styled` 层一起丢掉 ——
         // 排在 diff 之前等于白写；排在布局之后，改尺寸的样式要等下一帧。
         let t0 = std::time::Instant::now();
+        // R2：只重匹配输入变了的子树。首帧 / resize / 外部 invalidate 一律整树。
+        let style_full = std::mem::take(&mut self.style_full) || first || self.viewport != viewport;
         if let (Some(styler), Some(node)) = (self.styler.as_mut(), self.node.as_mut()) {
-            styler.apply(node);
+            self.style_cache.analyze(node, style_full);
+            style_cache::apply_incremental(
+                node,
+                styler.as_mut(),
+                &self.style_cache,
+                &mut self.detached,
+            );
+            self.style_cache.commit();
         }
         timings.style_us = t0.elapsed().as_micros() as u32;
 
@@ -467,21 +930,28 @@ impl RenderFrame {
         self.dirty_rects.clear();
         let mut force_full = false;
         let t0 = std::time::Instant::now();
+        // R3a：先判定「这次要不要重排」。若答案是「要」，damage 必然是 Full，
+        // `scan` 产出的脏矩形一个都用不上 —— 而实测翻页帧 scan 本身要 ~70 ms
+        // （逐脏节点算 damage_bounds）。这种帧直接跳过整树扫描。
         let (need_layout, some_dirty) = match self.node.as_ref() {
             // 首帧 / 视口变了 ⇒ 一定重排，也就不必再遍历。
             Some(_) if first || resized => (true, true),
             Some(node) => {
                 let layout_dirty = tree_needs_layout(node);
-                (
-                    layout_dirty || stats.needs_layout(),
-                    scan(
+                let need_layout = layout_dirty || stats.needs_layout();
+                if need_layout {
+                    (true, true)
+                } else {
+                    // 不重排的帧才需要脏矩形（纯 hover / 改色 ⇒ 帧内 scissor）。
+                    let some_dirty = scan(
                         node,
                         ctx,
                         crate::visual::VisualState::ROOT,
                         &mut self.dirty_rects,
                         &mut force_full,
-                    ) || layout_dirty,
-                )
+                    );
+                    (false, some_dirty)
+                }
             }
             // 树建不起来（`element` 与 `Node::from_element` 抛不出东西，纯防御）。
             None => (true, true),
@@ -495,6 +965,13 @@ impl RenderFrame {
             timings.layout_us = t0.elapsed().as_micros() as u32;
         }
 
+        // R3：绘制脏度分析必须早于「整帧跳过」判据。它除了普通脏标记，还认
+        // `animation_in_flight()` —— 宿主绕过 diff 直接写 progress 的那种帧，
+        // `some_dirty` / `has_active_animation` 都看不见，只能靠这里的结论拦住。
+        if let Some(node) = self.node.as_ref() {
+            self.paint_dirty_cache.analyze(node);
+        }
+
         // ---- 3. 能不能整帧跳过 ----
         //
         // ⚠ 判据**不是** `stats.is_noop()`。那条判据漏掉一条路径：
@@ -505,7 +982,11 @@ impl RenderFrame {
         // `Ord` 且 `None` 是最小值，所以 `!= None` 等价于 `>= Dirty::Paint`。
         let forced = std::mem::take(&mut self.forced) || tooltip_ready;
 
-        if !forced && !some_dirty {
+        if !forced
+            && !self.paint_dirty_cache.needs_repaint(0)
+            && !some_dirty
+            && !self.node.as_ref().is_some_and(has_active_animation)
+        {
             // 稳态：树没变、列表还是上次那份。宿主可整帧跳过，连 present 都省。
             //
             // ⚠ 分段耗时**照样记**：稳态帧同样跑了 diff / 样式 / 脏区扫描三段，
@@ -514,6 +995,8 @@ impl RenderFrame {
             // 看到的会是重画帧的数字，答非所问。
             timings.total_us = frame_started.elapsed().as_micros() as u32;
             self.timings = timings;
+            self.timing_ring.push(timings.total_us);
+            self.counters.record_unchanged();
             return FrameOutcome::Unchanged;
         }
 
@@ -564,15 +1047,75 @@ impl RenderFrame {
                 tooltip::append(out, target, pass_ctx, viewport);
             }
         };
+        let mut parallel_used = false;
+        // 先取纯 Copy 的故障载荷，避免在借用 `self.node` 时再借 `self`。
+        let parallel_fault = self.parallel_fault();
         if let Some(node) = self.node.as_mut() {
-            crate::paint::render_with_overlay(node, ctx, &mut self.list, &overlay);
+            // R3：分析已在整帧跳过判据前完成；这里只消费结果。
             #[cfg(debug_assertions)]
+            {
+                let ratio = self.paint_dirty_cache.dirty_ratio();
+                let nodes = self.paint_dirty_cache.subtree_len(0);
+                if ratio < 0.1 && nodes > 10 {
+                    // 脏节点很少但节点总数较多：适合增量绘制
+                    eprintln!("[zephyra-core] paint dirty ratio: {:.1}% ({}/{} nodes) - candidate for incremental paint",
+                        ratio * 100.0, self.paint_dirty_cache.dirty_node_count(), nodes);
+                }
+            }
+
+            // WP3-CORE 两阶段管线。owner 只有这里：prepare 用 `&Node`（主线程），
+            // 并行阶段只读 `FramePlan`，commit 在主线程按序拼接。
+            if let Some(runtime) = self.parallel_runtime.as_ref() {
+                let plan = parallel_pipeline::build_plan(
+                    node,
+                    ctx,
+                    tooltip_target.as_ref(),
+                    viewport,
+                    runtime.min_nodes(),
+                    runtime.workers(),
+                    parallel_fault,
+                );
+                // commit 阶段记录 prepare 收敛后的图集修订号；worker 不写图集。
+                self.parallel_atlas_revision = plan.atlas_revision();
+                let use_serial = plan.use_serial();
+                let epoch = runtime.begin_request();
+                if use_serial {
+                    // 计划内串行（低于 min_nodes）：直接走唯一一次全量绘制。
+                    // 旧路径先展开+提交片段，再因 `fell_back = use_serial` 把
+                    // 刚提交的结果清掉重画一遍 —— paint.rs 开头会 clear，
+                    // 像素不重复但整棵树白画两次。这里跳过片段阶段，输出仍
+                    // 是与碎片提交逐字节相同的那一份 DisplayList。
+                    crate::paint::render_with_overlay(node, ctx, &mut self.list, &overlay);
+                } else {
+                    // 交给 rayon 严格有序映射，panic 由运行时回退串行。
+                    let fallbacks_before = runtime.report().serial_fallbacks;
+                    let fragments = runtime.par_map_ordered(plan.task_count(), |index| {
+                        parallel_pipeline::expand_one(&plan, index)
+                    });
+                    let fell_back = runtime.report().serial_fallbacks > fallbacks_before;
+                    let published = runtime.publish(epoch, fragments, |fragments| {
+                        parallel_pipeline::commit(&mut self.list, fragments);
+                    });
+                    if published && !fell_back {
+                        parallel_used = true;
+                    } else {
+                        // 迟到结果 / worker panic 回退：串行全量重算，保证这一帧
+                        // 一定被画出来，且列表与串行路径逐字节相同。
+                        crate::paint::render_with_overlay(node, ctx, &mut self.list, &overlay);
+                    }
+                }
+            } else {
+                // 默认（ParallelOptions::enabled == false）：原始串行路径，一字未改。
+                crate::paint::render_with_overlay(node, ctx, &mut self.list, &overlay);
+            }
+
             if self.debug_paint_oracle {
+                // 硬门：并行结果必须与全新的一次全量串行重绘逐字节相同。
                 let mut oracle = DisplayList::default();
                 crate::paint::render_with_overlay(node, ctx, &mut oracle, &overlay);
-                debug_assert_eq!(
+                assert_eq!(
                     self.list, oracle,
-                    "P2b paint oracle: DisplayList diverged from full repaint"
+                    "WP3-CORE paint oracle: parallel DisplayList diverged from full serial repaint"
                 );
             }
             clear_dirty(node);
@@ -580,6 +1123,10 @@ impl RenderFrame {
         timings.paint_us = t0.elapsed().as_micros() as u32;
         timings.total_us = frame_started.elapsed().as_micros() as u32;
         self.timings = timings;
+        // 批次提示从刚生成的列表推导（不分配），随后才把列表借给返回值。
+        let hint = batch_hint(&self.list);
+        self.timing_ring.push(timings.total_us);
+        self.counters.record_updated_with(hint, parallel_used);
         self.viewport = viewport;
 
         FrameOutcome::Updated {
@@ -598,6 +1145,21 @@ impl RenderFrame {
     /// 「那两段**没跑**」—— 读的人要按「没画 = 没花」理解。
     pub fn timings(&self) -> StageTimings {
         self.timings
+    }
+
+    /// 近期帧总耗时环（p50 / p95 的数据源）。
+    pub fn timing_ring(&self) -> &FrameTimingRing {
+        &self.timing_ring
+    }
+
+    /// 跨帧纯计数器（缓存命中 / 跳过绘制 / 批次提示）。
+    pub fn counters(&self) -> &FrameCounters {
+        &self.counters
+    }
+
+    /// 最近一帧真正绘制时的批次提示。
+    pub fn batch_hint(&self) -> BatchHint {
+        self.counters.batch_hint
     }
 }
 
@@ -636,6 +1198,26 @@ fn apply_hover_class(node: &mut Node, key: &ElementKey) {
 /// 不提前返回：与 [`scan`] 同理，早退会漏掉兄弟子树里的布局脏节点。
 fn tree_needs_layout(node: &Node) -> bool {
     node.subtree_needs_layout()
+}
+
+/// 树上是否还有正在推进的动画。progress ∈ (0,1) 且 play-state 为真 ⇒ 这一帧
+/// 即便没有任何脏标记也不能整帧跳过，否则宿主不 present，转圈会冻在某一帧。
+/// 没有动画的树恒返回 false，稳态跳过行为与改动前逐字节一致。
+fn has_active_animation(node: &Node) -> bool {
+    use crate::props;
+
+    let progress = node
+        .props()
+        .lookup(&props::ANIMATION_PROGRESS)
+        .and_then(|(v, _)| v.get::<f32>())
+        .unwrap_or(0.0);
+    let playing = node
+        .props()
+        .lookup(&props::ANIMATION_PLAY_STATE)
+        .and_then(|(v, _)| v.get::<bool>())
+        .unwrap_or(true);
+    (playing && progress > 0.0 && progress < 1.0)
+        || node.children().iter().any(has_active_animation)
 }
 
 fn scan(
@@ -692,4 +1274,512 @@ fn union(rects: &[Rect]) -> Rect {
         y1 = y1.max(r.bottom());
     }
     Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+// ==================================================================
+// WP3 — 帧计数器、百分位与 present 策略（纯 CPU，无 GPU）
+//
+// 说明：AGENTS.md 的通用约定把测试体放在 `tests/unit/`；本工作包的所有权
+// 边界明确限定为仅本文件，故测试内联于此，且不修改 lib.rs 的挂载表。
+// ==================================================================
+#[cfg(test)]
+mod wp3_tests {
+    use super::*;
+    use crate::context::Context;
+    use crate::core::Color;
+    use crate::element::Element;
+    use crate::id::NodeTag;
+    use crate::property::PropertyValue;
+    use crate::props;
+    use crate::theme::Theme;
+
+    /// 固定 120×60 的纯色块（给稳态帧一个确定的非空 DisplayList）。
+    fn solid_chip(color: Color) -> Element {
+        Element::new(NodeTag::Box)
+            .with(&props::WIDTH, PropertyValue::float(120.0))
+            .with(&props::HEIGHT, PropertyValue::float(60.0))
+            .with(&props::BACKGROUND, PropertyValue::color(color))
+    }
+
+    #[test]
+    fn percentiles_ignore_zero_and_are_monotonic() {
+        let mut ring = FrameTimingRing::new();
+        assert_eq!(ring.p50_us(), 0);
+        assert_eq!(ring.p95_us(), 0);
+
+        // 20 帧环：19 个 100 µs + 1 个 10 000 µs 离群值。
+        for _ in 0..19 {
+            ring.push(100);
+        }
+        ring.push(10_000);
+        assert_eq!(ring.len(), TIMING_RING_CAPACITY);
+        assert_eq!(StageTimings::p50_us(&ring), 100);
+        assert_eq!(StageTimings::p95_us(&ring), 10_000);
+        assert!(ring.p50_us() <= ring.p95_us());
+
+        // 0 样本被忽略：只剩一个 50 µs 样本时两档都应是 50。
+        let mut with_zeros = FrameTimingRing::new();
+        with_zeros.push(0);
+        with_zeros.push(50);
+        with_zeros.push(0);
+        assert_eq!(with_zeros.p50_us(), 50);
+        assert_eq!(with_zeros.p95_us(), 50);
+
+        // 全零环：没有有效样本，两档都是 0，仍满足单调。
+        let mut zeros = FrameTimingRing::new();
+        for _ in 0..TIMING_RING_CAPACITY {
+            zeros.push(0);
+        }
+        assert_eq!(zeros.p50_us(), 0);
+        assert_eq!(zeros.p95_us(), 0);
+        assert!(zeros.p50_us() <= zeros.p95_us());
+    }
+
+    #[test]
+    fn unchanged_frame_does_not_increment_paint_count() {
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme);
+        let mut cache = RenderFrame::new();
+        let el = solid_chip(Color::rgb(0.9, 0.2, 0.2));
+
+        let first = cache.frame(&el, ctx, (400.0, 300.0));
+        assert!(matches!(first, FrameOutcome::Updated { .. }));
+        assert_eq!(cache.counters().paint_runs, 1);
+        assert_eq!(cache.counters().frames_updated, 1);
+        assert_eq!(cache.counters().paint_skips, 0);
+
+        let second = cache.frame(&el, ctx, (400.0, 300.0));
+        assert!(matches!(second, FrameOutcome::Unchanged));
+        assert_eq!(cache.counters().paint_runs, 1, "Unchanged 不该再跑 paint");
+        assert_eq!(cache.counters().paint_skips, 1);
+        assert_eq!(cache.counters().cached_frames(), 1);
+        assert_eq!(cache.counters().frames_total, 2);
+    }
+
+    #[test]
+    fn counters_saturate_not_wrap() {
+        let mut c = FrameCounters {
+            frames_total: u64::MAX,
+            frames_unchanged: u64::MAX,
+            frames_updated: u64::MAX,
+            paint_runs: u64::MAX,
+            paint_skips: u64::MAX,
+            frames_parallel: u64::MAX,
+            frames_serial: u64::MAX,
+            batch_hint: BatchHint::default(),
+        };
+
+        c.record_unchanged();
+        assert_eq!(c.frames_total, u64::MAX);
+        assert_eq!(c.frames_unchanged, u64::MAX);
+        assert_eq!(c.paint_skips, u64::MAX);
+        assert_eq!(c.paint_runs, u64::MAX);
+
+        c.record_updated(BatchHint {
+            command_count: 3,
+            layer_count: 2,
+        });
+        assert_eq!(c.frames_total, u64::MAX);
+        assert_eq!(c.frames_updated, u64::MAX);
+        assert_eq!(c.paint_runs, u64::MAX);
+        assert_eq!(c.batch_hint.command_count, 3);
+        assert_eq!(c.batch_hint.layer_count, 2);
+    }
+
+    #[test]
+    fn should_present_respects_interval_and_visibility() {
+        let base = Instant::now();
+        let interval = Duration::from_millis(16);
+        let later = base + interval;
+        let half = base + Duration::from_millis(8);
+
+        // 干净帧：即便可见也不 present。
+        assert!(!should_present(later, false, true, Some(base), interval));
+        // 被遮挡：脏也不 present。
+        assert!(!should_present(later, true, false, Some(base), interval));
+        // 首帧没有「上次」：脏且可见即推。
+        assert!(should_present(base, true, true, None, interval));
+        // 间隔未到。
+        assert!(!should_present(half, true, true, Some(base), interval));
+        // 间隔刚好到点。
+        assert!(should_present(later, true, true, Some(base), interval));
+        // 注入的 now 早于 last：不能 panic，也不能 present。
+        assert!(!should_present(base, true, true, Some(later), interval));
+        // 纯函数：同输入重复求值结果一致。
+        assert_eq!(
+            should_present(later, true, true, Some(base), interval),
+            should_present(later, true, true, Some(base), interval)
+        );
+    }
+
+    #[test]
+    fn stage_timings_sum_stays_consistent_with_ring() {
+        let t = StageTimings {
+            diff_us: 1,
+            style_us: 2,
+            scan_us: 3,
+            layout_us: 4,
+            paint_us: 5,
+            total_us: 999,
+        };
+        assert_eq!(t.sum_us(), 15);
+
+        let mut ring = FrameTimingRing::new();
+        ring.push(t.total_us);
+        ring.push(0); // 0 样本不参与百分位
+        assert_eq!(t.sum_us(), 15, "ring 不能改写分段之和");
+        assert_eq!(ring.p50_us(), 999);
+        assert_eq!(StageTimings::p50_us(&ring), 999);
+        assert_eq!(StageTimings::p95_us(&ring), 999);
+    }
+
+    #[test]
+    fn zero_allocation_steady_state_counter_vec_does_not_grow() {
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme);
+        let mut cache = RenderFrame::new();
+        let el = solid_chip(Color::rgb(0.2, 0.7, 0.4));
+
+        // 跑满两圈环：写满后只覆盖最旧样本，backing Vec 不应再增长。
+        for _ in 0..(TIMING_RING_CAPACITY * 2 + 5) {
+            let _outcome = cache.frame(&el, ctx, (400.0, 300.0));
+        }
+        assert_eq!(cache.timing_ring().backing_capacity(), TIMING_RING_CAPACITY);
+        assert_eq!(cache.timing_ring().len(), TIMING_RING_CAPACITY);
+        let warm = cache.timing_ring().backing_capacity();
+        let list_capacity = cache.list().capacity_hint();
+
+        for _ in 0..50 {
+            let _outcome = cache.frame(&el, ctx, (400.0, 300.0));
+        }
+        assert_eq!(cache.timing_ring().backing_capacity(), warm);
+        assert_eq!(cache.list().capacity_hint(), list_capacity);
+        assert!(cache.counters().paint_skips >= 50);
+    }
+
+    #[test]
+    fn batch_hint_derives_command_and_layer_counts_without_allocation() {
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme);
+        let mut cache = RenderFrame::new();
+        let el = solid_chip(Color::rgb(0.3, 0.4, 0.5));
+
+        let _outcome = cache.frame(&el, ctx, (400.0, 300.0));
+        let hint = cache.batch_hint();
+        assert_eq!(hint.command_count, cache.list().len() as u32);
+        assert!(hint.command_count > 0);
+        assert!(hint.layer_count >= 1 && hint.layer_count <= 4);
+
+        // 直接对空列表求值也必须给出零提示（纯函数）。
+        let empty = DisplayList::new();
+        assert_eq!(batch_hint(&empty), BatchHint::default());
+    }
+}
+
+// ==================================================================
+// R2/R3 — 增量与全量等价性测试。
+//
+// 参照物永远是「新建的 RenderFrame + 同一元素树」：首帧必然整树应用样式、
+// 整树 scan/layout/paint，因此它是真正的全量重算 oracle。
+// ==================================================================
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use crate::core::Color;
+    use crate::element::Element;
+    use crate::id::{ElementKey, NodeTag};
+    use crate::property::{PropertyKey, PropertyValue};
+    use crate::props;
+    use crate::styler::Styler;
+    use crate::theme::{Theme, ThemeVariant};
+
+    /// 简化的规则集：按分类名写 `Styled` 层，写法与真实 `apply` 一致
+    /// （先 retain 再写入，所以旧分类的样式会被拆掉）。
+    #[derive(Default)]
+    struct TreeStyler {
+        visits: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl Styler for TreeStyler {
+        fn apply(&mut self, root: &mut Node) {
+            fn walk(node: &mut Node, visits: &mut Vec<String>) {
+                if let Some(k) = node.key() {
+                    visits.push(k.to_string());
+                }
+                let names = node.style_names();
+                let mut decls: Vec<(&'static PropertyKey, PropertyValue)> = Vec::new();
+                if names.contains(&"hot") || names.contains(&"hovered") {
+                    decls.push((
+                        &props::BACKGROUND,
+                        PropertyValue::color(Color::rgb(0.9, 0.1, 0.1)),
+                    ));
+                } else if names.contains(&"cold") {
+                    decls.push((
+                        &props::BACKGROUND,
+                        PropertyValue::color(Color::rgb(0.1, 0.1, 0.9)),
+                    ));
+                } else if names.contains(&"themed") {
+                    decls.push((
+                        &props::BACKGROUND,
+                        PropertyValue::Resource(crate::theme::roles::SURFACE.into()),
+                    ));
+                }
+                if names.contains(&"wide") {
+                    decls.push((&props::WIDTH, PropertyValue::float(120.0)));
+                    decls.push((
+                        &props::BACKGROUND,
+                        PropertyValue::color(Color::rgb(0.1, 0.8, 0.2)),
+                    ));
+                }
+                node.retain_styled_props(|k| decls.iter().any(|(d, _)| std::ptr::eq(*d, k)));
+                for (k, v) in decls {
+                    node.set_styled_prop(k, v);
+                }
+                for child in node.children_mut() {
+                    walk(child, visits);
+                }
+            }
+            let mut visits = self.visits.borrow_mut();
+            visits.clear();
+            walk(root, &mut visits);
+        }
+    }
+
+    fn chip(class: &'static str) -> Element {
+        Element::new(NodeTag::Control)
+            .with_key("target")
+            .with(&props::HEIGHT, PropertyValue::float(30.0))
+            .style(class)
+    }
+
+    /// 两页结构相同、分类不同（等价于翻页时整块内容区被替换）。
+    fn tree(target_class: &'static str, right_width: f32) -> Element {
+        Element::new(NodeTag::Box)
+            .with_key("root")
+            .with(&props::WIDTH, PropertyValue::float(400.0))
+            .with(&props::HEIGHT, PropertyValue::float(300.0))
+            .with(
+                &props::BACKGROUND,
+                PropertyValue::color(Color::rgb(0.2, 0.2, 0.2)),
+            )
+            .with_children([
+                Element::new(NodeTag::Box)
+                    .with_key("left")
+                    .with_children([chip(target_class)]),
+                Element::new(NodeTag::Box)
+                    .with_key("right")
+                    .with_children([Element::new(NodeTag::Control)
+                        .with_key("other")
+                        .with(&props::WIDTH, PropertyValue::float(right_width))
+                        .with(&props::HEIGHT, PropertyValue::float(30.0))]),
+            ])
+    }
+
+    fn rendered(el: &Element, theme: &Theme, hovered: Option<ElementKey>) -> DisplayList {
+        let ctx = Context::new(theme);
+        let mut cache = RenderFrame::new();
+        cache.set_styler(Box::new(TreeStyler::default()));
+        if let Some(key) = hovered {
+            cache.set_hovered(Some(key));
+        }
+        match cache.frame(el, ctx, (400.0, 300.0)) {
+            FrameOutcome::Updated { list, .. } => list.clone(),
+            FrameOutcome::Unchanged => DisplayList::new(),
+        }
+    }
+
+    #[test]
+    fn hover_matches_full_recompute_and_skips_unrelated_subtrees() {
+        let dark = Theme::dark();
+        let el = tree("rest", 40.0);
+        let visits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let ctx = Context::new(&dark);
+        let mut cache = RenderFrame::new();
+        cache.set_styler(Box::new(TreeStyler {
+            visits: visits.clone(),
+        }));
+        let _ = cache.frame(&el, ctx, (400.0, 300.0));
+
+        cache.set_hovered(Some(ElementKey::Name("target")));
+        let got = match cache.frame(&el, ctx, (400.0, 300.0)) {
+            FrameOutcome::Updated { list, .. } => list.clone(),
+            FrameOutcome::Unchanged => DisplayList::new(),
+        };
+        let oracle = rendered(&el, &dark, Some(ElementKey::Name("target")));
+        assert_eq!(got, oracle, "悬停增量结果必须与全量重算逐字节相同");
+        let seen = visits.borrow();
+        assert!(seen.iter().any(|s| s == "target"), "悬停节点必须重匹配");
+        assert!(
+            !seen.iter().any(|s| s == "other"),
+            "未变化的兄弟子树不该被 styler 访问: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn theme_switch_matches_full_recompute() {
+        let dark = Theme::dark();
+        let light = Theme::light();
+        let el = tree("themed", 40.0);
+        let ctx = Context::new(&dark);
+        let mut cache = RenderFrame::new();
+        cache.set_styler(Box::new(TreeStyler::default()));
+        let dark_list = match cache.frame(&el, ctx, (400.0, 300.0)) {
+            FrameOutcome::Updated { list, .. } => list.clone(),
+            FrameOutcome::Unchanged => DisplayList::new(),
+        };
+
+        // 换 Context 的主题（宿主 set_theme 会同时 invalidate，这里照做）。
+        // Styled 层仍存资源键，增量应用不能把它提前折成旧主题的字面色。
+        let ctx2 = Context::new(&light);
+        cache.invalidate();
+        let got = match cache.frame(&el, ctx2, (400.0, 300.0)) {
+            FrameOutcome::Updated { list, .. } => list.clone(),
+            FrameOutcome::Unchanged => DisplayList::new(),
+        };
+        let oracle = rendered(&el, &light, None);
+        assert_eq!(got, oracle, "切主题后的增量结果必须等于全量重算");
+        assert_ne!(dark_list, got, "主题真的换了色，否则测试没有意义");
+    }
+
+    #[test]
+    fn page_flip_matches_full_recompute() {
+        let theme = Theme::dark();
+        let mut cache = RenderFrame::new();
+        cache.set_styler(Box::new(TreeStyler::default()));
+        let a = tree("cold", 40.0);
+        let b = tree("hot", 60.0);
+        let ctx = Context::new(&theme);
+        let _ = cache.frame(&a, ctx, (400.0, 300.0));
+        let got = match cache.frame(&b, ctx, (400.0, 300.0)) {
+            FrameOutcome::Updated { list, .. } => list.clone(),
+            FrameOutcome::Unchanged => DisplayList::new(),
+        };
+        assert_eq!(got, rendered(&b, &theme, None));
+    }
+
+    #[test]
+    fn dirty_children_match_full_recompute() {
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme);
+        let mut cache = RenderFrame::new();
+        cache.set_styler(Box::new(TreeStyler::default()));
+        let before = tree("rest", 40.0);
+        let _ = cache.frame(&before, ctx, (400.0, 300.0));
+
+        // 同时改分类（Paint 脏）与宽度（Layout 脏），覆盖两条标脏路径。
+        let after = tree("wide", 90.0);
+        let got = match cache.frame(&after, ctx, (400.0, 300.0)) {
+            FrameOutcome::Updated { list, .. } => list.clone(),
+            FrameOutcome::Unchanged => DisplayList::new(),
+        };
+        assert_eq!(got, rendered(&after, &theme, None));
+        assert_ne!(got, rendered(&before, &theme, None));
+    }
+
+    #[test]
+    fn set_styler_forces_full_style_then_incremental_resumes() {
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme);
+        let el = tree("cold", 40.0);
+        let visits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut cache = RenderFrame::new();
+        cache.set_styler(Box::new(TreeStyler {
+            visits: visits.clone(),
+        }));
+        let _ = cache.frame(&el, ctx, (400.0, 300.0));
+        assert_eq!(visits.borrow().len(), 5);
+
+        // 换 styler（新的样式规则集）⇒ 整树重新匹配。
+        cache.set_styler(Box::new(TreeStyler {
+            visits: visits.clone(),
+        }));
+        let got = match cache.frame(&el, ctx, (400.0, 300.0)) {
+            FrameOutcome::Updated { list, .. } => list.clone(),
+            FrameOutcome::Unchanged => DisplayList::new(),
+        };
+        assert_eq!(got, rendered(&el, &theme, None));
+        assert_eq!(visits.borrow().len(), 5, "set_styler 必须覆盖整树");
+
+        // 下一帧恢复增量：没有任何脏节点 ⇒ styler 根本不该被调用。
+        let _ = cache.frame(&el, ctx, (400.0, 300.0));
+        // 根节点是 Styler 的入口，必然被访问一次；其余子树全部摘下。
+        assert_eq!(
+            visits.borrow().as_slice(),
+            &["root".to_string()],
+            "干净帧不该再匹配业务节点"
+        );
+        // `invalidate()`（图集修订变化 / device recovery）只要求重画，不该
+        // 退化成整树样式匹配 —— 页面翻页时每帧都会走这条路。
+        cache.invalidate();
+        let _ = cache.frame(&el, ctx, (400.0, 300.0));
+        assert_eq!(
+            visits.borrow().as_slice(),
+            &["root".to_string()],
+            "invalidate 不该把整树样式拉回来"
+        );
+        assert_eq!(theme.variant, ThemeVariant::Dark);
+    }
+}
+
+// ==================================================================
+// C/D — 分析接线 + 计划内串行的单次绘制。
+// ==================================================================
+#[cfg(test)]
+mod paint_decision_tests {
+    use super::*;
+    use crate::core::Color;
+    use crate::id::NodeTag;
+    use crate::property::PropertyValue;
+    use crate::props;
+    use crate::theme::Theme;
+
+    fn tree() -> Element {
+        Element::new(NodeTag::Box)
+            .with_key("root")
+            .with(&props::WIDTH, PropertyValue::float(80.0))
+            .with(
+                &props::BACKGROUND,
+                PropertyValue::color(Color::rgb(0.2, 0.4, 0.6)),
+            )
+            .with_children([Element::new(NodeTag::Text)
+                .with_key("label")
+                .with(&props::TEXT, PropertyValue::static_str("single paint"))
+                .with(&props::HEIGHT, PropertyValue::float(20.0))])
+    }
+
+    fn painted(frame: &mut RenderFrame, ctx: Context<'_>) -> DisplayList {
+        match frame.frame(&tree(), ctx, (200.0, 100.0)) {
+            FrameOutcome::Updated { list, .. } => list.clone(),
+            FrameOutcome::Unchanged => panic!("首帧必须真的绘制"),
+        }
+    }
+
+    #[test]
+    fn planned_serial_single_paint_is_byte_identical() {
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme);
+        let expected = painted(&mut RenderFrame::new(), ctx);
+
+        let mut planned = RenderFrame::new();
+        planned.set_parallel(ParallelOptions {
+            enabled: true,
+            workers: Some(2),
+            min_nodes: 10_000, // 必然 use_serial
+        });
+        planned.set_debug_paint_oracle(true);
+        let actual = painted(&mut planned, ctx);
+
+        assert_eq!(actual, expected, "计划内串行必须逐字节等于纯串行参照");
+        assert_eq!(planned.counters().frames_serial, 1);
+        assert_eq!(planned.counters().frames_parallel, 0);
+        assert_eq!(
+            planned
+                .parallel_runtime()
+                .unwrap()
+                .report()
+                .serial_fallbacks,
+            0,
+            "计划内串行不是 worker 回退"
+        );
+    }
 }

@@ -102,8 +102,25 @@ fn parse_filter_chain(
             Ok(Token::Function(name)) => Some(name.as_ref().to_ascii_lowercase()),
             // 逗号分隔符本身跳过。
             Ok(Token::Comma) => continue,
-            // 其余（含闭括号）= 列表结束。空白不是 token（cssparser 默认跳过）。
-            Ok(_) | Err(_) => break,
+            // A8：空白不是 token（cssparser 默认跳过）。任何其它 token 都是
+            // 函数链后面的垃圾 —— 静默吞掉会让未注册的 motion-*/state-selector
+            // 写法「语法过了但没人消费」，必须当场报错。
+            Ok(_) => {
+                p.errors.push(unexpected(
+                    p,
+                    line,
+                    "unexpected trailing token in filter; unregistered syntax is rejected.",
+                    &[
+                        "blur(4px)",
+                        "refraction(24px, 20px, 0.3, 1.5)",
+                        "drop-shadow(0px 4px 6px #000000a0)",
+                        "none",
+                    ],
+                ));
+                return Err(());
+            }
+            // EOF = 列表结束。
+            Err(_) => break,
         };
         let Some(lower) = function_name else {
             p.errors.push(unexpected(
@@ -147,6 +164,17 @@ fn parse_filter_chain(
                 return Err(());
             }
         }
+    }
+    // A8 gate：链解析完必须吃干净整段输入。漏掉这一句时 trailing garbage
+    // 会被上面的 break 悄悄吞掉，未注册语法因此永远不会被拒绝。
+    if !input.is_exhausted() {
+        p.errors.push(unexpected(
+            p,
+            line,
+            "unregistered syntax after filter chain is rejected.",
+            &["blur(4px)", "drop-shadow(0px 4px 6px #000000a0)", "none"],
+        ));
+        return Err(());
     }
     Ok(PropertyValue::filter(FilterChain::new(filters)))
 }
@@ -469,6 +497,31 @@ mod tests {
         let mut parser = Parser::new(&mut input_source);
         let out = parse_corner_shape(&mut parser, &mut p, 1);
         (out, std::mem::take(&mut p.errors))
+    }
+
+    fn chain_with_errors(input: &str) -> (Result<PropertyValue, ()>, Vec<Error>) {
+        let mut p = crate::parse::test_parser("t.zstyle", input);
+        let mut input_source = ParserInput::new(input);
+        let mut parser = Parser::new(&mut input_source);
+        let out = parse_filter_chain(&mut parser, &mut p, 1);
+        (out, std::mem::take(&mut p.errors))
+    }
+
+    /// A8：链尾垃圾不能再被 `break` 吞掉，未注册语法必须当场报错。
+    #[test]
+    fn filter_chain_rejects_trailing_garbage() {
+        for bad in [
+            "blur(4px) motion-enter",
+            "blur(4px) state-selector",
+            "motion-enter",
+        ] {
+            let (out, errors) = chain_with_errors(bad);
+            assert!(out.is_err(), "bad={bad}");
+            assert_eq!(errors.len(), 1, "bad={bad} must report exactly one error");
+        }
+        let (out, errors) = chain_with_errors("blur(4px) drop-shadow(0 4px 6px #00000080)");
+        assert!(out.is_ok());
+        assert!(errors.is_empty(), "合法链不该报错");
     }
 
     #[test]

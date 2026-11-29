@@ -156,13 +156,18 @@ fn to_nv12(frame: &VideoFrame) -> Option<CpuVideoFrame> {
         VideoPixelFormat::YUV420P10 | VideoPixelFormat::P010LE => 2,
         _ => return None,
     };
+    // 10-bit 采样是 16-bit LE：`col * (1 << shift)` 会按 4 字节跨步，跳过一半采样并读越界。
+    let sample_bytes = if shift == 0 { 1 } else { 2 };
     let sample = |plane: &[u8], i: usize| -> u8 {
-        let lo = plane.get(i).copied().unwrap_or(128);
         if shift == 0 {
-            lo
+            plane.get(i).copied().unwrap_or(128)
         } else {
+            let lo = plane.get(i).copied().unwrap_or(0);
             let hi = plane.get(i + 1).copied().unwrap_or(0);
-            (lo >> 2) | (hi << 6)
+            // 高 10 位有效（P010 最大 0xFFC0）：V=lo|hi<<8 → 10-bit = V>>6，
+            // 再右移 2 位成 8-bit。旧式 (lo>>2)|(hi<<6) 会把 0xFFC0 读成 0xF0。
+            let ten_bit = u16::from_le_bytes([lo, hi]) >> 6;
+            ((ten_bit & 0x03ff) >> 2) as u8
         }
     };
 
@@ -170,7 +175,7 @@ fn to_nv12(frame: &VideoFrame) -> Option<CpuVideoFrame> {
     let y_stride = bytes(0);
     for row in 0..h {
         for col in 0..w {
-            let i = row * y_stride + col * (1 << shift);
+            let i = row * y_stride + col * sample_bytes;
             y_out.push(sample(planes[0], i));
         }
     }
@@ -182,7 +187,8 @@ fn to_nv12(frame: &VideoFrame) -> Option<CpuVideoFrame> {
             let stride = bytes(1);
             for row in 0..ch {
                 for col in 0..cw {
-                    let i = row * stride + col * 2 * (1 << shift);
+                    // 三平面格式每个色度面每列只有一个采样；col*2 会让第二个采样越界。
+                    let i = row * stride + col * sample_bytes;
                     uv.push(sample(u, i));
                     uv.push(sample(v, i));
                 }
@@ -193,9 +199,9 @@ fn to_nv12(frame: &VideoFrame) -> Option<CpuVideoFrame> {
             let stride = bytes(1);
             for row in 0..ch {
                 for col in 0..cw {
-                    let i = row * stride + col * 2 * (1 << shift);
+                    let i = row * stride + col * 2 * sample_bytes;
                     uv.push(sample(src, i));
-                    uv.push(sample(src, i + (1 << shift)));
+                    uv.push(sample(src, i + sample_bytes));
                 }
             }
         }
@@ -315,12 +321,8 @@ mod tests {
             assert_eq!(planes.plane(0).unwrap().len(), 64 * 48);
             assert_eq!(planes.plane(1).unwrap().len(), 32 * 48);
             let uv = planes.plane(1).unwrap();
-            let (expect_u, expect_v) = if shift == 0 {
-                (0x40u8, 0xc0u8)
-            } else {
-                (0x40 >> 2, 0xc0 >> 2)
-            };
-            assert_eq!((uv[0], uv[1]), (expect_u, expect_v));
+            // 10-bit 的重复字节 0x40/0xC0 → V=0x4040/0xC0C0，取高 10 位再降 8 位仍是 0x40/0xC0。
+            assert_eq!((uv[0], uv[1]), (0x40u8, 0xc0u8));
         }
     }
 
@@ -406,23 +408,23 @@ mod tests {
 
     #[test]
     fn p010le_10bit_sample_math() {
-        // 每个采样 2 字节 (lo, hi)；sample = (lo >> 2) | (hi << 6)。
-        // 索引 i = row * stride + col * 4，而 2x2 的 stride 也是 4，
-        // 因此 (row=0,col=1) 与 (row=1,col=0) 落在同一偏移 —— 钉住当前行为。
-        let mut y = vec![0u8; 16];
-        y[0..2].copy_from_slice(&[0x00, 0x00]); // i=0 → 0
-        y[4..6].copy_from_slice(&[0x04, 0x00]); // i=4 → 4 >> 2 = 1
-        y[8..10].copy_from_slice(&[0xff, 0x03]); // i=8 → 0x3f | (3 << 6) = 0xff
+        // 16-bit LE、高 10 位有效：sample8 = ((V >> 6) & 0x3ff) >> 2。
+        // 2x2 的 Y stride = 4 字节，四个采样依次落在 0/2/4/6，不再互相覆盖。
+        let mut y = vec![0u8; 8];
+        y[0..2].copy_from_slice(&0x0000u16.to_le_bytes()); // 0x00
+        y[2..4].copy_from_slice(&0x4000u16.to_le_bytes()); // 0x40
+        y[4..6].copy_from_slice(&0x8000u16.to_le_bytes()); // 0x80
+        y[6..8].copy_from_slice(&0xffc0u16.to_le_bytes()); // 0xff（旧式会读成 0xf0）
 
-        // UV: 两个 16-bit 采样（第二个放在偏移 4）。
-        let mut uv = vec![0u8; 8];
-        uv[0..2].copy_from_slice(&[0x08, 0x00]); // 8 >> 2 = 2
-        uv[4..6].copy_from_slice(&[0x10, 0x02]); // 4 | (2 << 6) = 0x84
+        // UV: 两个 16-bit 交错采样 [U, V]。
+        let mut uv = vec![0u8; 4];
+        uv[0..2].copy_from_slice(&0x0800u16.to_le_bytes()); // U = 0x08
+        uv[2..4].copy_from_slice(&0x1000u16.to_le_bytes()); // V = 0x10
 
         let f = frame_from_planes(VideoPixelFormat::P010LE, 2, 2, vec![y, uv]);
         let out = to_nv12(&f).unwrap();
-        assert_eq!(out.y_plane(), &[0, 1, 1, 0xff]);
-        assert_eq!(out.uv_plane(), &[2, 0x84]);
+        assert_eq!(out.y_plane(), &[0x00, 0x40, 0x80, 0xff]);
+        assert_eq!(out.uv_plane(), &[0x08, 0x10]);
     }
 
     #[test]
@@ -481,8 +483,8 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_8bit_sample_defaults_to_128() {
-        // 4x2 的 I420：色度 cw=2，但实现按 col*2 索引，第二个色度样本越界。
+    fn i420_uv_plane_reads_every_chroma_sample_once() {
+        // 4x2 I420：u/v 各有 2 个采样，按 col*1 索引；旧的 col*2 会让第二个越界取 128。
         let f = frame_from_planes(
             VideoPixelFormat::I420,
             4,
@@ -495,30 +497,35 @@ mod tests {
         );
         let out = to_nv12(&f).unwrap();
         assert_eq!(out.y_plane(), &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(out.uv_plane(), &[0x44, 0x88, 128, 128]);
+        assert_eq!(out.uv_plane(), &[0x44, 0x88, 0x55, 0x99]);
     }
 
     #[test]
-    fn out_of_range_10bit_high_byte_defaults_to_zero() {
-        // 第二个色度样本只有 lo 字节存在，hi 越界 → 默认 0。
+    fn ten_bit_planes_are_indexed_by_16bit_samples() {
+        // 4x2 YUV420P10：Y stride = 8 字节，按 col*2 逐采样读取，8 个采样各不相同。
         let mut y = vec![0u8; 16];
-        y[0..2].copy_from_slice(&[0x00, 0x00]); // 0
-        y[4..6].copy_from_slice(&[0x04, 0x00]); // 1
-        y[8..10].copy_from_slice(&[0x08, 0x00]); // 2
-        y[12..14].copy_from_slice(&[0x0c, 0x00]); // 3
-        let mut u = vec![0u8; 9];
-        u[0..2].copy_from_slice(&[0x10, 0x00]); // 4
-        u[8] = 0xff; // 0xff >> 2 = 0x3f（hi 默认 0）
-        let mut v = vec![0u8; 9];
-        v[0..2].copy_from_slice(&[0x20, 0x00]); // 8
-        v[8] = 0x00; // 0
+        for (col, value) in [
+            0x0000u16, 0x4000, 0x8000, 0xffc0, 0x1000, 0x2000, 0x3000, 0xc000,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            y[col * 2..col * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut u = vec![0u8; 4];
+        u[0..2].copy_from_slice(&0x0400u16.to_le_bytes());
+        u[2..4].copy_from_slice(&0x0800u16.to_le_bytes());
+        let mut v = vec![0u8; 4];
+        v[0..2].copy_from_slice(&0x1000u16.to_le_bytes());
+        v[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
 
         let f = frame_from_planes(VideoPixelFormat::YUV420P10, 4, 2, vec![y, u, v]);
         let out = to_nv12(&f).unwrap();
-        // 4x2 → 8 个 Y 采样；索引重复（0,4,8,12,8,12,16,20），
-        // 最后两个越界 → lo 默认 128、hi 默认 0 → (128 >> 2) = 32。
-        assert_eq!(out.y_plane(), &[0, 1, 2, 3, 2, 3, 32, 32]);
-        assert_eq!(out.uv_plane(), &[4, 8, 0x3f, 0]);
+        assert_eq!(
+            out.y_plane(),
+            &[0, 0x40, 0x80, 0xff, 0x10, 0x20, 0x30, 0xc0]
+        );
+        assert_eq!(out.uv_plane(), &[0x04, 0x10, 0x08, 0x20]);
     }
 
     #[test]

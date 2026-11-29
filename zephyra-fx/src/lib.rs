@@ -3,16 +3,9 @@
 //!
 //! # 为什么要有这个 crate
 //!
-//! 之前这些代码住在 `zephyra-winit` 里，而那个 crate 实际上是 **D3D11 后端**。
-//! 于是「DX11 和 DX12 分 crate、不互相依赖」这个决定带来两个坏结果：
-//!
-//! 1. `quad.rs` 被**逐字节复制**成两份（726 行）。任何一处改动都必须记得改两遍，
-//!    否则两个后端的顶点布局会静默漂移 —— 而漂移的症状是「画面整体错位」，
-//!    不报任何错。
-//! 2. `cpu_raster` / `text` / `texture` **只存在于 DX11 那边**，于是 DX12 后端
-//!    既没有字体、也没有纹理、也没法做 CPU 侧诊断。
-//!
-//! 两者的根因是同一个：**这些代码本来就没有后端依赖**，只是被放错了位置。
+//! 这些代码原在 D3D11 后端 crate 里，而它们没有后端依赖：复制两份会让顶点布局
+//! 静默漂移（症状是画面整体错位且不报错），`cpu_raster` / `text` / `texture`
+//! 也只存在于一侧，另一侧没有字体、纹理与 CPU 诊断。故独立成层。
 //!
 //! # 层次
 //!
@@ -68,7 +61,9 @@ pub const MCP_PORT_ENV: &str = "ZEPHYRA_MCP_PORT";
 // dev 设施：debug 构建才有；release 编译期彻底剔除（没有运行时开关可绕过）。
 #[cfg(debug_assertions)]
 pub mod bridge;
-#[cfg(debug_assertions)]
+// `cpu_only` 不是 dev 设施：它是纯 CPU 的布局 / 排版 / 顶点展开接缝，四个宿主的
+// 并行展开在 release 里也要用它的 `SendQuadBatch` / `FxVertexExpander` /
+// `sync_texture_predicate`。模块内没有 dev 字符串，故无条件编译（debug 行为不变）。
 pub mod cpu_only;
 /// 资源热重载（.zstyle / .zypui）。release 下整个模块不存在。
 #[cfg(debug_assertions)]
@@ -77,7 +72,12 @@ pub mod dev_reload;
 // 后端无关的绘制代码已搬进 `zephyra-vector`。这里按原路径再导出，
 // 使宿主与既有的 `crate::quad` / `crate::text` 写法继续可用。
 pub use zephyra_vector::text;
-pub use zephyra_vector::{cpu_raster, geom_clip, offscreen, pixels, quad, shaders, texture};
+pub use zephyra_vector::{cpu_raster, geom_clip, offscreen, pixels, shaders, texture};
+
+/// 顶点展开层。按原路径再导出 `zephyra_vector::quad`，并额外提供走
+/// `ParallelRuntime::par_map_ordered` 的**有序并行**展开（见该模块文档）。
+/// 三个 GPU 后端仍只消费它输出的 `QuadBatch`，彼此互不依赖。
+pub mod quad;
 
 pub use pixels::{srgb_bytes, write_bmp, PixelRead};
 pub use quad::RenderReport;
@@ -166,6 +166,53 @@ use zephyra_core::element::Element;
 use zephyra_core::frame::Damage;
 use zephyra_core::id::ElementKey;
 use zephyra_core::input::TextEvent;
+
+/// Bridge `stats` read-back of touch / pointer observability.
+///
+/// # Why this type is here
+///
+/// The debug bridge deliberately knows nothing about `InputState` or GPU types:
+/// it parses lines and serializes data handed to it by a `BridgeHost`. Hosts do
+/// own the `InputState`, so they build this snapshot in their
+/// `BridgeHost::pointer_observability` implementation by reading the matching
+/// fields below. Every field is `Option`: `None` means "this host has not wired
+/// the source field yet", which the bridge reports as `null` (JSON) or `-`
+/// (text) — **never** as a fabricated zero or a made-up counter.
+///
+/// # Source fields (dependencies on Groups 1 / 2)
+///
+/// | This field | Expected `InputState` source | Current status |
+/// |---|---|---|
+/// | `active_pointers` | `active_pointers` | G1 adds; today `InputState::pointers` is the closest field |
+/// | `cancelled_count` | `cancelled_count` | G1 adds |
+/// | `capture_lost_count` | `capture_lost_count` | G1 adds (terminal `CaptureLost`) |
+/// | `last_gesture` | `last_gesture` (`Debug` string) | G1 adds |
+/// | `last_manipulation` | `last_manipulation` (`Debug` string) | G1 adds |
+/// | `last_inertia` | `last_inertia` (velocity tuple) | G1 adds |
+/// | `focused_key` | `focused_key` | G2 adds (today `active_focus` / `focused`) |
+/// | `palm_rejected_count` | `palm_rejected_count` | G1 adds |
+///
+/// Until those fields exist in `InputState`, hosts leave the corresponding
+/// member `None` and the bridge reports the honest "unavailable" form.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PointerObservability {
+    /// Active touch contacts (`InputState.active_pointers`).
+    pub active_pointers: Option<usize>,
+    /// Total pointer cancellations observed (`InputState.cancelled_count`).
+    pub cancelled_count: Option<usize>,
+    /// Total terminal capture losses observed (`InputState.capture_lost_count`).
+    pub capture_lost_count: Option<usize>,
+    /// Last recognized static gesture, `Debug` name (`InputState.last_gesture`).
+    pub last_gesture: Option<String>,
+    /// Last manipulation delta, `Debug` text (`InputState.last_manipulation`).
+    pub last_manipulation: Option<String>,
+    /// Last manipulation-end velocity `(vx, vy)` (`InputState.last_inertia`).
+    pub last_inertia: Option<(f32, f32)>,
+    /// Key currently holding behavioural focus (`InputState.focused_key`).
+    pub focused_key: Option<String>,
+    /// Contacts rejected by the palm heuristic (`InputState.palm_rejected_count`).
+    pub palm_rejected_count: Option<usize>,
+}
 
 /// 当前输入状态 —— 由 [`zephyra_core::input::InputRouter`] 产出。
 ///
@@ -608,7 +655,7 @@ pub struct Frame {
     ///
     /// ⚠ 不能用它跨帧跳过回放 —— flip model 下 `Present` 之后后缓冲内容未定义，
     /// 任何要 present 的帧都必须重画整个目标。详见
-    /// [`zephyra_core::frame`](zephyra_core::frame) 模块文档。
+    /// [`zephyra_core::frame`] 模块文档。
     pub damage: Damage,
     /// 本帧是否真的画了并上屏了。
     ///

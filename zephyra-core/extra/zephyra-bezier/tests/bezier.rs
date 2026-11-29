@@ -7,26 +7,21 @@
 
 use zephyra_bezier::Bezier;
 
-/// 官方 WinUI 四条曲线的控制点必须与 `docs/developer/animation.md` §1 一致。
+/// 官方 WinUI 三条曲线的控制点必须与 `docs/developer/animation.md` §1 一致。
 ///
-/// 这条钉的是**来源**而不是形状：改动画必须先改文档，而文档改了就该红。
+/// 形状只在 `zephyra_bezier` 的 canonical 构造器里定义一次；右侧字面量是
+/// 「对着文档抄的期望值」，不是第二份定义。改动画必须先改文档，文档改了这条就该红。
 #[test]
 fn official_control_points_are_pinned() {
     // 「直接入口 / 直接退出」cubic-bezier(0,0,0,1)
-    assert_eq!(
-        Bezier::new(0.0, 0.0, 0.0, 1.0).control_points(),
-        (0.0, 0.0, 0.0, 1.0)
-    );
+    assert_eq!(Bezier::direct().control_points(), (0.0, 0.0, 0.0, 1.0));
     // 「点到点」cubic-bezier(0.55,0.55,0,1)
     assert_eq!(
-        Bezier::new(0.55, 0.55, 0.0, 1.0).control_points(),
+        Bezier::point_to_point().control_points(),
         (0.55, 0.55, 0.0, 1.0)
     );
     // 「平缓退出」cubic-bezier(1,0,1,1)
-    assert_eq!(
-        Bezier::new(1.0, 0.0, 1.0, 1.0).control_points(),
-        (0.0 + 1.0, 0.0, 1.0, 1.0)
-    );
+    assert_eq!(Bezier::soft_exit().control_points(), (1.0, 0.0, 1.0, 1.0));
 }
 
 /// 端点必须是 `(0,0)` 与 `(1,1)` —— 不动点。
@@ -41,8 +36,8 @@ fn endpoints_are_fixed_points() {
         Bezier::ease_in(),
         Bezier::ease_out(),
         Bezier::ease_in_out(),
-        Bezier::new(0.0, 0.0, 0.0, 1.0),
-        Bezier::new(1.0, 0.0, 1.0, 1.0),
+        Bezier::direct(),
+        Bezier::soft_exit(),
     ] {
         assert!(b.at(0.0).abs() < 1e-4, "{b:?} at(0) = {}", b.at(0.0));
         assert!(
@@ -60,7 +55,7 @@ fn endpoints_are_fixed_points() {
 /// 症状是曲线在 t=0.03 附近"倒退"，而那与"参数选错"症状完全不同。
 #[test]
 fn cubic_x_axis_stays_monotonic() {
-    let b = Bezier::new(0.0, 0.0, 0.0, 1.0);
+    let b = Bezier::direct();
     let mut prev = -1.0;
     for i in 0..=1000 {
         let t = i as f32 / 1000.0;
@@ -157,7 +152,7 @@ fn monotonicity_only_constrains_x() {
         "y>1 合法"
     );
     assert!(Bezier::linear().is_monotonic());
-    assert!(Bezier::new(0.0, 0.0, 0.0, 1.0).is_monotonic());
+    assert!(Bezier::direct().is_monotonic());
     // x 越界是配置错误（时间轴不再单调）。
     assert!(!Bezier::new(1.5, 0.0, 0.5, 1.0).is_monotonic());
     assert!(!Bezier::new(-0.1, 0.0, 0.5, 1.0).is_monotonic());

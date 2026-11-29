@@ -155,6 +155,81 @@ fn integer_range_without_bounds_clamps_to_type_limits() {
 }
 
 #[test]
+fn invalid_bounds_and_nan_never_panic() {
+    // min > max：归一化后交换，而不是让 clamp 断言失败。
+    let flipped = ControlRange::Integer {
+        value: 0,
+        min: Some(100),
+        max: Some(0),
+        step: None,
+        default: None,
+    };
+    assert_eq!(
+        flipped.clamp(ControlValue::Integer(50)),
+        ControlValue::Integer(50)
+    );
+    assert_eq!(
+        flipped.clamp(ControlValue::Integer(-1)),
+        ControlValue::Integer(0)
+    );
+
+    let nan_bounds = ControlRange::Float {
+        value: 0.0,
+        min: Some(f64::NAN),
+        max: Some(f64::NAN),
+        step: None,
+        default: None,
+    };
+    assert_eq!(
+        nan_bounds.clamp(ControlValue::Float(2.5)),
+        ControlValue::Float(2.5)
+    );
+    let nan_value = nan_bounds.clamp(ControlValue::Float(f64::NAN));
+    assert!(matches!(nan_value, ControlValue::Float(v) if v.is_nan()));
+}
+
+#[test]
+fn enum_clamp_handles_i64_extremes_without_overflow() {
+    let range = ControlRange::Enum {
+        value: 0,
+        possible: vec![i64::MIN, i64::MAX],
+        default: None,
+    };
+    assert_eq!(
+        range.clamp(ControlValue::Enum(i64::MAX)),
+        ControlValue::Enum(i64::MAX)
+    );
+    assert_eq!(
+        range.clamp(ControlValue::Enum(i64::MIN)),
+        ControlValue::Enum(i64::MIN)
+    );
+    // 0 到两端的距离相等，取先列出的 i64::MIN；关键是这里不能 panic。
+    let _ = range.clamp(ControlValue::Enum(0));
+}
+
+#[test]
+fn write_only_controls_are_writable() {
+    let write_only = ControlFlags {
+        write_only: true,
+        ..ControlFlags::default()
+    };
+    assert!(write_only.can_write());
+    let read_write = ControlFlags::default();
+    assert!(read_write.can_write());
+    let read_only = ControlFlags {
+        read_only: true,
+        ..ControlFlags::default()
+    };
+    assert!(!read_only.can_write());
+    let disabled_write_only = ControlFlags {
+        write_only: true,
+        disabled: true,
+        ..ControlFlags::default()
+    };
+    assert!(!disabled_write_only.can_write());
+}
+
+#[test]
 fn boolean_and_float_ranges_report_values() {
     let boolean = ControlRange::Boolean {
         value: true,

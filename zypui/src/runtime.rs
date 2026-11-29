@@ -1,51 +1,31 @@
-//! Per-element build cache runtime (P1 foundation).
+//! 依赖分析与运行时（WP-D）。
 //!
-//! P1 目标：在 zypui `Use`/元素边界复用构建输出，core `diff/style/layout/paint` 不改。
-//! 本文件先提供 `DepMask` 分析、缓存存储和 `UiRuntime` API；实际命中路径
-//! 以 `instantiate` 的全量语义为 oracle，逐步接入。
+//! 这里保留加载期的 `DepMask` 分析（`CachePolicy` 分类的依据）、`UiMasks`
+//! 与 `UiRuntime`。构建结果不再进任何全局表：它挂在 `Node` 的专用槽上，
+//! 见 [`crate::node_cache`]；页解码走 [`crate::page_table`] 的按需 LRU。
+//! `instantiate` 的全量语义始终是 oracle。
 
 use crate::expr::Expr;
 use crate::instantiate::Host;
 use crate::intern::Interner;
 use crate::ir::{ClassTok, Node, RawUi};
+use crate::node_cache::{BindingReverseGraph, CachePolicy, RetainedView, ZypuiNodeCache};
+use crate::page_table::PageTable;
 use crate::val::Val;
 use crate::ZypuiError;
 use std::collections::HashMap;
 use std::sync::Arc;
 use zephyra_core::element::Element;
+use zephyra_core::node::{Node as CoreNode, NodeCacheSlot};
 
-/// 稳定槽位 ID（由 IR 结构路径派生，If/For 分支稳定）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SiteId(pub u64);
-
-/// 缓存身份变体。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum CacheVariant {
-    Single,
-    Key(&'static str),
-    Index(usize),
-}
-
-/// 元素缓存身份：必须包含 `site`，避免重复 key/无 key Use 串身份。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CacheId {
-    pub parent: u64,
-    pub site: SiteId,
-    pub variant: CacheVariant,
-}
-
-#[allow(dead_code)]
+/// 稳定结构路径混合（非密码学）；用于 IR 的 `DomId` 路径与页块身份。
 pub fn mix_site(parent: u64, index: u64, tag: u64) -> u64 {
-    // 简单稳定混合（非密码学）；用于 IR 结构路径身份。
     let mut x = parent ^ index.rotate_left(17) ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51afd7ed558ccd);
     x ^= x >> 33;
     x
 }
-
-#[allow(dead_code)]
-fn _placeholder() {}
 
 /// 静态依赖掩码（加载期从 IR 计算，不改 `.zypui.bin` 格式）。
 #[derive(Debug, Clone, Default)]
@@ -222,131 +202,6 @@ pub fn mask_nodes(nodes: &[Node], comps: &HashMap<&'static str, usize>, raw: &Ra
     m
 }
 
-/// 依赖快照：保留值做 `PartialEq` 比较，revision 仅作可选加速。
-#[derive(Debug, Clone, PartialEq)]
-pub struct DepSnapshot {
-    pub host_scope: u64,
-    pub state_rev: Option<u64>,
-    pub bindings: Vec<(&'static str, Option<u64>, Option<Val>)>,
-    pub hover: bool,
-    pub press: bool,
-    pub focused: bool,
-    pub cur_key: &'static str,
-    pub args: Vec<(&'static str, Val)>,
-}
-
-pub fn take_snapshot(
-    mask: &DepMask,
-    host: &dyn Host,
-    cur_key: &'static str,
-    args: Vec<(&'static str, Val)>,
-) -> DepSnapshot {
-    let host_scope = host.cache_scope();
-    let state_rev = host.state_revision();
-    let mut bindings = Vec::with_capacity(mask.bindings.len());
-    for name in &mask.bindings {
-        let rev = host.binding_revision(name);
-        let val = host.binding(name).or(Some(Val::B(false)));
-        bindings.push((*name, rev, val));
-    }
-    DepSnapshot {
-        host_scope,
-        state_rev,
-        bindings,
-        hover: if mask.uses_hover || mask.dynamic_interaction {
-            host.hovers(cur_key)
-        } else {
-            false
-        },
-        press: if mask.uses_press || mask.dynamic_interaction {
-            host.holds(cur_key)
-        } else {
-            false
-        },
-        focused: if mask.uses_focused || mask.dynamic_interaction {
-            host.is_focused(cur_key)
-        } else {
-            false
-        },
-        cur_key,
-        args,
-    }
-}
-
-#[derive(Clone)]
-pub struct CacheEntry {
-    pub snapshot: DepSnapshot,
-    pub output: Vec<Arc<Element>>,
-    pub generation: u32,
-}
-
-#[derive(Default)]
-pub struct ElementCacheStore {
-    map: HashMap<CacheId, CacheEntry>,
-    generation: u32,
-    pub hits: u64,
-    pub misses: u64,
-    /// 由依赖/结构失效显式标脏的条目数（P1 统计）。
-    pub invalidations: u64,
-}
-
-impl ElementCacheStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn begin_frame(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    pub fn get(&mut self, id: &CacheId, snapshot: &DepSnapshot) -> Option<&[Arc<Element>]> {
-        if let Some(e) = self.map.get_mut(id) {
-            if &e.snapshot == snapshot {
-                e.generation = self.generation;
-                self.hits += 1;
-                return Some(&e.output);
-            }
-            self.invalidations += 1;
-        }
-        self.misses += 1;
-        None
-    }
-
-    pub fn insert(&mut self, id: CacheId, snapshot: DepSnapshot, output: Vec<Arc<Element>>) {
-        self.map.insert(
-            id,
-            CacheEntry {
-                snapshot,
-                output,
-                generation: self.generation,
-            },
-        );
-    }
-
-    /// 显式失效：dep 变更可调用；P1 主要依赖 snapshot 比较，保留此口供后续 composition_dirty 传播。
-    pub fn invalidate(&mut self, id: &CacheId) -> bool {
-        let removed = self.map.remove(id).is_some();
-        if removed {
-            self.invalidations += 1;
-        }
-        removed
-    }
-
-    pub fn sweep(&mut self) {
-        let g = self.generation;
-        self.map
-            .retain(|_, e| e.generation == g || e.generation.wrapping_add(1) == g);
-    }
-}
-
 /// 组件名/页面名索引 + 静态 mask。
 pub struct UiMasks {
     pub comp_idx: HashMap<&'static str, usize>,
@@ -387,59 +242,291 @@ pub struct CacheStats {
     pub entries: usize,
 }
 
-/// P1 运行时。保持 `Ui::build` 为 oracle；默认走 per-element build cache。
+/// 一页的保留 DOM：缓存住在根节点的 zypui 槽里。
+struct RetainedPage {
+    root: CoreNode,
+}
+
+/// WP-D 运行时：页按需解码 + DOM 槽缓存，不再有全局元素表。
 pub struct UiRuntime {
+    /// 完整 IR（dev / oracle 路径）。
     pub ui: crate::Ui,
+    /// 加载期静态依赖掩码，供 `CachePolicy` 分类与绑定收集使用。
     pub masks: UiMasks,
-    pub cache: ElementCacheStore,
+    /// release：ZYP2 blob + TOC 的按需页表；dev 为 `None`。
+    page_table: Option<PageTable>,
+    /// WP-F: ZYP2 末尾的编译期烘焙表（release 从 blob 读，dev 为 `None`）。
+    baked: Option<zephyra_core::layout::plan::BakedTable>,
+    /// 每页一棵保留树，缓存物理挂在其 `Node` 上。
+    retained: HashMap<&'static str, RetainedPage>,
+    /// 模板代次（热重载换模板时 +1）。
+    pub template_gen: u64,
+    /// 样式代次（热重载换样式表时 +1）。
+    pub sheet_gen: u64,
+    /// `binding → DomId` 反向图。
+    pub reverse: BindingReverseGraph,
+    /// 上一帧各绑定的 revision，用于检测变化。
+    binding_revs: HashMap<&'static str, Option<u64>>,
+    stats: CacheStats,
     /// debug：命中路径与 oracle 全量构建结果不一致时 panic（昂贵，仅测试用）。
     oracle_check: bool,
 }
 
 impl UiRuntime {
+    /// dev / 文本路径：从完整 IR 构造。
     pub fn new(raw: RawUi) -> Result<Self, ZypuiError> {
         let masks = UiMasks::new(&raw)?;
         let ui = crate::Ui::new(raw)?;
-        Ok(Self {
+        Ok(Self::finish(ui, masks, None, None))
+    }
+
+    /// release / ZYP2 路径：只读 TOC，页按需解码。
+    pub fn from_blob(blob: Vec<u8>) -> Result<Self, ZypuiError> {
+        let baked = crate::decode::baked_table(&blob);
+        let full = crate::decode::decode(&blob)?;
+        let masks = UiMasks::new(&full)?;
+        let ui = crate::Ui::new(full)?;
+        let table = PageTable::new(blob)?;
+        Ok(Self::finish(ui, masks, Some(table), baked))
+    }
+
+    fn finish(
+        ui: crate::Ui,
+        masks: UiMasks,
+        page_table: Option<PageTable>,
+        baked: Option<zephyra_core::layout::plan::BakedTable>,
+    ) -> Self {
+        Self {
             ui,
             masks,
-            cache: ElementCacheStore::new(),
+            page_table,
+            baked,
+            retained: HashMap::new(),
+            template_gen: 1,
+            sheet_gen: 1,
+            reverse: BindingReverseGraph::new(),
+            binding_revs: HashMap::new(),
+            stats: CacheStats::default(),
             oracle_check: false,
-        })
+        }
     }
 
     pub fn set_oracle_check(&mut self, enabled: bool) {
         self.oracle_check = enabled;
     }
 
-    pub fn cache_stats(&self) -> CacheStats {
-        CacheStats {
-            hits: self.cache.hits,
-            misses: self.cache.misses,
-            invalidations: self.cache.invalidations,
-            entries: self.cache.len(),
+    /// 递增模板代次：所有节点槽里的缓存立即过期。
+    pub fn bump_template_gen(&mut self) {
+        self.template_gen = self.template_gen.wrapping_add(1);
+        self.drop_baked();
+    }
+
+    /// 递增样式代次：所有节点槽里的缓存立即过期。
+    pub fn bump_sheet_gen(&mut self) {
+        self.sheet_gen = self.sheet_gen.wrapping_add(1);
+        self.drop_baked();
+    }
+
+    /// 烘焙数据按修订号命中；热重载换代后必须整体失效。
+    fn drop_baked(&mut self) {
+        self.baked = None;
+        for page in self.retained.values_mut() {
+            clear_baked_rec(&mut page.root);
         }
     }
 
-    /// P1 per-element resolve：Use 边界缓存命中时复用子树，miss 回退全量展开。
+    /// 当前烘焙修订号（供门禁诊断）。
+    pub fn bake_revision(&self) -> Option<u64> {
+        self.baked.as_ref().map(|b| b.revision)
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        let mut s = self.stats;
+        s.entries = self
+            .retained
+            .values()
+            .filter(|p| {
+                p.root
+                    .zypui_cache_slot()
+                    .is_some_and(|slot| slot.payload.is_some())
+            })
+            .count();
+        s
+    }
+
+    /// 页表读统计（命中 / 未命中）。
+    pub fn page_table_stats(&self) -> (u64, u64) {
+        self.page_table
+            .as_ref()
+            .map(PageTable::stats)
+            .unwrap_or((0, 0))
+    }
+
+    /// 显式按绑定失效（结构 / 易变输入变化时由调用方驱动）。
+    pub fn invalidate_binding(&mut self, name: &str) -> usize {
+        let mut cleared = 0;
+        for retained in self.retained.values_mut() {
+            cleared += self.reverse.invalidate_dependents(name, &mut retained.root);
+        }
+        if cleared > 0 {
+            self.stats.invalidations += cleared as u64;
+        }
+        cleared
+    }
+
+    fn stable_sig(page: &str, template_gen: u64, sheet_gen: u64) -> u64 {
+        let mut h = crate::ir::fnv1a64(page.as_bytes());
+        for v in [template_gen, sheet_gen] {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// 每帧的易变输入指纹：宿主作用域、状态修订号与本页依赖的绑定值。
+    ///
+    /// 动画 / 交互 / 动态文本都可能改绑定值而不改模板代次；把这些值折进签名，
+    /// 变化即未命中，绝不把上一帧的外观发布成这一帧的结果。
+    fn volatile_sig(host: &dyn Host, deps: &[&'static str]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        mix_u64(&mut h, host.cache_scope());
+        mix_u64(&mut h, host.state_revision().unwrap_or(0));
+        for name in deps {
+            mix_u64(&mut h, crate::ir::fnv1a64(name.as_bytes()));
+            if let Some(v) = host.binding(name) {
+                hash_val(&mut h, &v);
+            } else {
+                mix_u64(&mut h, 0x5A17_0000_0000_0000);
+            }
+        }
+        h
+    }
+
+    /// 解析一页：命中 DOM 槽则直接复用，否则全量展开并写回。
     pub fn resolve_page(
         &mut self,
         page: &str,
         host: &dyn Host,
         it: &mut Interner,
     ) -> Result<Arc<Element>, ZypuiError> {
-        self.cache.begin_frame();
-        let mut els =
-            self.ui
-                .build_cached(page, host, it, Some(&self.masks), Some(&mut self.cache))?;
-        self.cache.sweep();
+        let deps: Vec<&'static str> = self
+            .masks
+            .page_masks
+            .get(page)
+            .map(|m| m.bindings.clone())
+            .unwrap_or_default();
+        let sig = Self::stable_sig(page, self.template_gen, self.sheet_gen)
+            ^ Self::volatile_sig(host, &deps);
+
+        // 绑定 revision 变化 → 按反向图精确清槽。
+        for d in &deps {
+            let rev = host.binding_revision(d);
+            let changed = self.binding_revs.get(*d).copied().flatten() != rev
+                && self.binding_revs.contains_key(*d);
+            if changed {
+                let mut n = 0;
+                for retained in self.retained.values_mut() {
+                    n += self.reverse.invalidate_dependents(d, &mut retained.root);
+                }
+                self.stats.invalidations += n as u64;
+            }
+            self.binding_revs.insert(*d, rev);
+        }
+
+        let hit = self
+            .retained
+            .get(page)
+            .and_then(|r| {
+                let dom = r.root.dom_id();
+                r.root
+                    .zypui_cache_slot()
+                    .and_then(|s| ZypuiNodeCache::from_slot(s, dom))
+                    .map(|c| {
+                        c.is_valid_for_anim(
+                            dom,
+                            r.root.epoch(),
+                            self.template_gen,
+                            self.sheet_gen,
+                            sig,
+                            crate::node_cache::anim_bits(&r.root),
+                        )
+                    })
+            })
+            .unwrap_or(false);
+        if hit {
+            self.stats.hits += 1;
+            let r = self.retained.get(page).unwrap();
+            let dom = r.root.dom_id();
+            let cached = r
+                .root
+                .zypui_cache_slot()
+                .and_then(|s| ZypuiNodeCache::from_slot(s, dom))
+                .unwrap()
+                .stable_element
+                .clone();
+            return Ok(cached);
+        }
+
+        self.stats.misses += 1;
+        let mut els = if let Some(table) = self.page_table.as_mut() {
+            let raw = table.page(page)?;
+            crate::Ui::build_from(raw, page, host, it)?
+        } else {
+            self.ui.build(page, host, it)?
+        };
         if els.len() != 1 {
             return crate::err(format!(
                 "页 `{page}` 应恰好产出 1 个根元素，实际 {}",
                 els.len()
             ));
         }
-        let out = Arc::new(els.remove(0));
+        let root_el = els.remove(0);
+
+        // 保留树形状变了就重建（旧槽随旧节点一起丢弃）。
+        let need_rebuild = self
+            .retained
+            .get(page)
+            .is_none_or(|r| count_nodes(&r.root) != count_nodes_from_element(&root_el));
+        if need_rebuild {
+            let baked_entries = self.baked.as_ref().and_then(|t| t.page(page)).cloned();
+            let baked_revision = self.baked.as_ref().map(|t| t.revision);
+            let mut root = CoreNode::from_element(&root_el);
+            if let (Some(entries), Some(revision)) = (baked_entries, baked_revision) {
+                attach_baked_rec(&mut root, &entries.nodes, revision);
+            }
+            let leaked: &'static str = Box::leak(page.to_string().into_boxed_str());
+            self.retained.insert(leaked, RetainedPage { root });
+        }
+        let retained = self.retained.get_mut(page).unwrap();
+        let dom = retained.root.dom_id();
+        let epoch = retained.root.epoch();
+        let anim_bits = crate::node_cache::anim_bits(&retained.root);
+        let policy = if deps.is_empty() {
+            CachePolicy::Stable
+        } else {
+            CachePolicy::Uncacheable
+        };
+        let slot = retained
+            .root
+            .zypui_cache_slot_mut()
+            .get_or_insert_with(|| NodeCacheSlot::new(epoch));
+        slot.epoch = epoch;
+        slot.payload = Some(Box::new(
+            ZypuiNodeCache::new(
+                dom,
+                epoch,
+                self.template_gen,
+                self.sheet_gen,
+                sig,
+                Arc::new(root_el.clone()),
+                deps.clone(),
+                policy,
+            )
+            .with_anim_bits(anim_bits),
+        ));
+        self.reverse.replace(dom, &deps);
+
+        let out = Arc::new(root_el);
         if self.oracle_check {
             let mut it2 = Interner::new();
             let oracle = self.ui.build(page, host, &mut it2)?;
@@ -447,15 +534,69 @@ impl UiRuntime {
             debug_assert_eq!(
                 element_fingerprint(&oracle[0]),
                 element_fingerprint(out.as_ref()),
-                "UiRuntime cache result diverged from oracle build for page `{page}` (hits={} misses={})",
-                self.cache.hits,
-                self.cache.misses
+                "UiRuntime cache result diverged from oracle build for page `{page}`"
             );
         }
         Ok(out)
     }
 
-    /// 兼容旧形状：返回 `Vec<Element>`。
+    /// 测试 / 调用方持有的保留树：直接走 `RetainedView` 消费 zypui 槽。
+    pub fn resolve_page_retained(
+        &mut self,
+        page: &str,
+        host: &dyn Host,
+        it: &mut Interner,
+        root: &mut CoreNode,
+    ) -> Result<Arc<Element>, ZypuiError> {
+        let dom = root.dom_id();
+        let epoch = root.epoch();
+        // 必须在 RetainedView 之前取：view 持有整棵树槽位的可变借用。
+        let anim_bits = crate::node_cache::anim_bits(root);
+        let mut view = RetainedView::new(root);
+        let slot = view.next_slot().expect("保留树至少有一个槽");
+        let deps: Vec<&'static str> = self
+            .masks
+            .page_masks
+            .get(page)
+            .map(|m| m.bindings.clone())
+            .unwrap_or_default();
+        let sig = Self::stable_sig(page, self.template_gen, self.sheet_gen)
+            ^ Self::volatile_sig(host, &deps);
+        if let Some(s) = slot.as_ref() {
+            if let Some(c) = ZypuiNodeCache::from_slot(s, dom) {
+                if c.is_valid_for_anim(
+                    dom,
+                    epoch,
+                    self.template_gen,
+                    self.sheet_gen,
+                    sig,
+                    anim_bits,
+                ) {
+                    self.stats.hits += 1;
+                    return Ok(c.stable_element.clone());
+                }
+            }
+        }
+        self.stats.misses += 1;
+        let out = self.resolve_page(page, host, it)?;
+        *slot = Some(NodeCacheSlot::new(epoch));
+        slot.as_mut().unwrap().payload = Some(Box::new(
+            ZypuiNodeCache::new(
+                dom,
+                epoch,
+                self.template_gen,
+                self.sheet_gen,
+                sig,
+                out.clone(),
+                Vec::new(),
+                CachePolicy::Stable,
+            )
+            .with_anim_bits(anim_bits),
+        ));
+        Ok(out)
+    }
+
+    /// 兼容旧形状：返回 `Vec<Element>`（永远全量，oracle 路径）。
     pub fn build(
         &mut self,
         page: &str,
@@ -464,6 +605,81 @@ impl UiRuntime {
     ) -> Result<Vec<Element>, ZypuiError> {
         self.ui.build(page, host, it)
     }
+}
+
+fn mix_u64(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+fn hash_val(h: &mut u64, v: &Val) {
+    match v {
+        Val::S(s) => {
+            mix_u64(h, crate::ir::fnv1a64(s.as_bytes()));
+        }
+        Val::F(f) => mix_u64(h, u64::from(f.to_bits())),
+        Val::B(b) => mix_u64(h, u64::from(*b)),
+        Val::L(items) => {
+            mix_u64(h, items.len() as u64);
+            for item in items {
+                hash_val(h, item);
+            }
+        }
+        Val::Rec(fields) => {
+            mix_u64(h, fields.len() as u64);
+            for (name, value) in fields {
+                mix_u64(h, crate::ir::fnv1a64(name.as_bytes()));
+                hash_val(h, value);
+            }
+        }
+        Val::Raw(pv) => mix_u64(h, crate::ir::fnv1a64(format!("{pv:?}").as_bytes())),
+    }
+}
+
+fn count_nodes(node: &CoreNode) -> usize {
+    1 + node.children().iter().map(count_nodes).sum::<usize>()
+}
+
+/// 清掉节点子树上的烘焙结果（WP-F）；`bump_template_gen` / `bump_sheet_gen` 调用。
+fn clear_baked_rec(node: &mut CoreNode) {
+    node.clear_baked();
+    for child in node.children_mut() {
+        clear_baked_rec(child);
+    }
+}
+
+/// 按结构路径把烘焙表条目附加到刚建好的保留树上（WP-F）。
+fn attach_baked_rec(
+    node: &mut CoreNode,
+    entries: &[zephyra_core::layout::plan::BakedNode],
+    revision: u64,
+) {
+    for entry in entries {
+        attach_baked_at(node, &entry.path, revision, &entry.profile, &entry.plan);
+    }
+}
+
+fn attach_baked_at(
+    node: &mut CoreNode,
+    path: &[u32],
+    revision: u64,
+    profile: &Option<zephyra_core::layout::plan::BakedStyleProfile>,
+    plan: &Option<zephyra_core::layout::plan::LayoutPlan>,
+) {
+    if path.is_empty() {
+        node.set_baked(revision, profile.clone(), plan.clone());
+        return;
+    }
+    if let Some(child) = node.children_mut().get_mut(path[0] as usize) {
+        attach_baked_at(child, &path[1..], revision, profile, plan);
+    }
+}
+
+fn count_nodes_from_element(el: &Element) -> usize {
+    1 + el
+        .child_elements()
+        .map(count_nodes_from_element)
+        .sum::<usize>()
 }
 
 pub fn val_to_cache_key(v: Val, it: &mut Interner) -> &'static str {

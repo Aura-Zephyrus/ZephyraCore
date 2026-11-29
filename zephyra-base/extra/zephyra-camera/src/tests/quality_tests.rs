@@ -356,6 +356,36 @@ fn frame_buffer_pool_respects_capacity() {
 }
 
 #[test]
+fn frame_buffer_pool_multiple_clients_release_with_one_lease() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let pool = FrameBufferPool::new(1);
+    let producer = pool.reserve().expect("slot");
+    let id = producer.buffer_id();
+    let released = Arc::new(AtomicU64::new(0));
+    let released_clone = Arc::clone(&released);
+    let consumer = pool
+        .hold_for_consumers(
+            producer,
+            3,
+            Some(Box::new(move |buffer_id| {
+                released_clone.store(buffer_id, Ordering::SeqCst);
+            })),
+        )
+        .expect("handoff");
+    assert_eq!(pool.slot_count(), 1);
+    drop(consumer);
+    // 单个租约代表全部 3 个消费者：一次 drop 必须把 ConsumerHeld(3) 清零，
+    // 否则槽永久停在 ConsumerHeld(2)，reserve 永远拿不到它。
+    assert_eq!(released.load(Ordering::SeqCst), id);
+    assert!(
+        pool.reserve().is_some(),
+        "slot must be reusable after release"
+    );
+}
+
+#[test]
 fn adaptive_selector_exploration_period_shortens_cooldown() {
     let policy = AdaptivePolicy {
         min_fps: 15,
@@ -419,9 +449,14 @@ fn adaptive_selector_smooths_load_and_respects_cooldown() {
     // 第 3 帧冷却期满，平滑值仍 >= 1.0 → 推荐降档。
     let recommended = selector.update(1.5).expect("recommendation");
     assert_eq!(recommended.resolution, Resolution::new(640, 480));
-    assert_eq!(selector.current(), Some(recommended));
-    // 立刻再次喂数：冷却期内不重复推荐。
+    // 建议不等于已应用：只有 set_current 才推进 current。
+    assert_eq!(selector.current(), None);
+    assert_eq!(selector.pending(), Some(recommended));
+    // 立刻再次喂数：挂起未确认 + 冷却期内不重复推荐。
     assert_eq!(selector.update(0.1), None);
+    selector.set_current(recommended);
+    assert_eq!(selector.current(), Some(recommended));
+    assert_eq!(selector.pending(), None);
 }
 
 #[test]
@@ -433,6 +468,48 @@ fn adaptive_selector_set_current_syncs_state() {
     selector.reset();
     assert_eq!(selector.current(), Some(format)); // reset 不清 current
     assert_eq!(selector.smoothed_load(), 1.0);
+}
+
+#[test]
+fn adaptive_selector_failed_switch_keeps_current_and_retries() {
+    let policy = AdaptivePolicy {
+        min_fps: 15,
+        max_fps: 30,
+        min_pixels: 0,
+        max_pixels: 0,
+        scale_up_below: 0.5,
+        scale_down_above: 1.0,
+        cooldown_frames: 1,
+        exploration_frames: 2,
+        scale_up_proving_frames: 5,
+        prefer_nv12: true,
+    };
+    let formats = vec![
+        FormatInfo::new(Resolution::new(640, 480), PixelFormat::Nv12, 30),
+        FormatInfo::new(Resolution::new(1920, 1080), PixelFormat::Nv12, 30),
+    ];
+    let current = FormatInfo::new(Resolution::new(1920, 1080), PixelFormat::Nv12, 30);
+    let mut selector = AdaptiveSelector::new(policy);
+    selector.set_formats(formats);
+    selector.set_current(current);
+
+    let recommended = selector.update(2.0).expect("downgrade recommended");
+    assert_ne!(recommended, current);
+    // 建议阶段不得推进 current：切换可能失败。
+    assert_eq!(selector.current(), Some(current));
+    assert_eq!(selector.pending(), Some(recommended));
+    // 模拟 set_format 失败：选择器仍停留在旧格式，且可再次尝试。
+    selector.reject(recommended);
+    assert_eq!(selector.current(), Some(current));
+    assert_eq!(selector.pending(), None);
+    assert_eq!(
+        selector.update(2.0),
+        Some(recommended),
+        "retry after rejection"
+    );
+    // 成功后才前进。
+    selector.set_current(recommended);
+    assert_eq!(selector.current(), Some(recommended));
 }
 
 #[test]

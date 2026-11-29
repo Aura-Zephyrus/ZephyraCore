@@ -1,11 +1,20 @@
 //! 端到端回放测试：打开真实 MP4（H.264 + AAC），验证轨道识别与出帧。
+//!
+//! 本文件**不调用 ffmpeg**：fixture 来自 `include_bytes!("data/test.mp4")`，
+//! 只是落盘给 `MediaPlayer::open` 用。写独立临时目录是为了不与 `stress.rs`
+//! 里那个 ffmpeg 生成的 `test.mp4` 撞路径（cargo test 默认并行）。
 
 use std::io::Write;
 
 use zephyra_media::{MediaPlayer, PlayerOptions};
 
+/// 每个测试独立目录（pid + 线程），杜绝并行写同一个文件。
 fn fixture_path() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("zephyra-media-test");
+    let tid = format!("{:?}", std::thread::current().id());
+    let tid: String = tid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let dir = std::env::temp_dir()
+        .join("zephyra-media-test")
+        .join(format!("{}-{}", std::process::id(), tid));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("test.mp4");
     let mut f = std::fs::File::create(&path).unwrap();

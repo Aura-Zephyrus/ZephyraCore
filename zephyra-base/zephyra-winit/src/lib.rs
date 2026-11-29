@@ -61,7 +61,7 @@ use zephyra_core::diff::DiffStats;
 use zephyra_core::element::Element;
 use zephyra_core::frame::{Damage, FrameCache, FrameOutcome};
 use zephyra_core::id::NodeTag;
-use zephyra_core::input::{PointerPhase, RoutedEvent, RoutedEvents};
+use zephyra_core::input::{FocusState, InputRouter, PointerPhase, RoutedEvent, RoutedEvents};
 use zephyra_core::property::PropertyValue;
 use zephyra_core::props;
 use zephyra_core::theme::Theme;
@@ -207,6 +207,11 @@ pub struct HostWindow<V: View> {
     /// 现在这一帧画什么只有 core 一个地方决定（[`FrameCache::frame`]），本 crate
     /// 只回答另一个问题：要不要把它推上屏。
     cache: FrameCache,
+    /// 最近一帧由 core 接缝并行展开出的顶点流（`None` = 并行关闭 / 串行回退）。
+    ///
+    /// GPU 提交仍由 [`Renderer::render`] 单线程完成；这份批次是同一帧的
+    /// CPU 侧权威展开产物，供诊断与逐字节对照使用。
+    parallel_batch: Option<zephyra_fx::cpu_only::SendQuadBatch>,
     router: zephyra_core::input::InputRouter,
     pointer: Option<u32>,
     /// 桥注入的「主指针按住」状态。断连收尾靠它判断要不要补一次抬起
@@ -352,7 +357,13 @@ impl<V: View> HostWindow<V> {
         opts: zephyra_app_config::WindowOpts,
     ) -> Self {
         let config = zephyra_app_config::load_from_current_dir();
+        // WP1-CONFIG: config → core conversion lives in the base layer
+        // (`ParallelConfig::to_core`); `zephyra-core` never sees config files.
+        // No `parallel` section ⇒ disabled ⇒ existing projects keep their
+        // exact serial frame behaviour.
+        let parallel = config.parallel.to_core();
         let transparent = opts.resolve_transparent(&config);
+
         let frameless = opts.resolve_frameless(&config);
         let resizable = opts.resolve_resizable(&config);
         let title = opts
@@ -448,6 +459,9 @@ impl<V: View> HostWindow<V> {
         let theme: &'static Theme = Box::leak(Box::new(Theme::dark()));
         let present_interval = refresh_interval(&window);
 
+        let mut render_frame = FrameCache::new();
+        render_frame.set_parallel(parallel);
+
         Self {
             last_frame_at: None,
             window,
@@ -458,7 +472,8 @@ impl<V: View> HostWindow<V> {
             renderer,
             view,
             theme,
-            cache: FrameCache::new(),
+            cache: render_frame,
+            parallel_batch: None,
             router: zephyra_core::input::InputRouter::new(),
             pointer: None,
             #[cfg(debug_assertions)]
@@ -994,6 +1009,35 @@ impl<V: View> HostWindow<V> {
         }
     }
 
+    /// 本帧的并行展开产物（`None` = 运行时关闭或走了串行回退）。
+    ///
+    /// 与 [`Self::frame`] 返回的 `RenderReport` 同源同帧；诊断桥可以据此确认
+    /// "并行展开真的跑了"，而不是只看配置开关。
+    pub fn parallel_batch(&self) -> Option<&zephyra_fx::cpu_only::SendQuadBatch> {
+        self.parallel_batch.as_ref()
+    }
+
+    /// 在 GPU 提交之前展开本帧 `DisplayList`。
+    ///
+    /// 运行时未启用时 core 的接缝直接返回 `None`，这里连快照都不做 —— 原串行
+    /// 路径一字不变。启用时 `quad::expand_parallel` 在私有线程池上按不相交
+    /// 区间展开并有序合并；纹理只以只读谓词借给 worker，图集 / 纹理绑定留在
+    /// 主线程，所以 GPU 提交仍是单线程。
+    fn expand_vertices_parallel(&mut self, size: (u32, u32)) {
+        if self.cache.parallel_runtime().is_none() {
+            self.parallel_batch = None;
+            return;
+        }
+        let list = self.cache.list();
+        let predicate = zephyra_fx::cpu_only::sync_texture_predicate(list, &|name| {
+            self.textures.contains(name)
+        });
+        let expander = zephyra_fx::cpu_only::FxVertexExpander::new(predicate);
+        self.parallel_batch =
+            self.cache
+                .expand_vertices_parallel(&expander, size, zephyra_core::core::Point::ZERO);
+    }
+
     /// 取本帧渲染目标并回放 `DisplayList`。
     /// 取本帧渲染目标并回放 `DisplayList`。
     ///
@@ -1016,6 +1060,9 @@ impl<V: View> HostWindow<V> {
         _damage: Damage,
         capture: Option<&mut Vec<u8>>,
     ) -> RenderReport {
+        // WP3-CORE：展开与 GPU 提交分离。先在 CPU 侧跑并行展开（只借只读纹理
+        // 谓词），随后下面的 renderer 调用全程单线程提交。
+        self.expand_vertices_parallel(self.surface.size());
         // 拆开借用：`Renderer::render` 要 `&mut self.renderer`，而取 RTV 要
         // `&self.surface`。整体借用 `self` 会在第一个就撞上借用检查器。
         let rtv = match self.surface.current_rtv() {
@@ -1219,20 +1266,51 @@ impl<V: View> HostWindow<V> {
         let mut out = RoutedEvents::new();
         self.router
             .on_pointer(node, ev, Context::new(theme), &mut out);
-        // 点击设焦点：`RoutedEvent::Click` 是「按下 + 抬起在同一节点」。
-        // 焦点设给被点到的那个 key —— 文本框点进去获得键盘焦点。
-        let click_target: Option<zephyra_core::id::ElementKey> = out.iter().find_map(|e| match e {
-            RoutedEvent::Click(key) => Some(key.clone()),
-            _ => None,
-        });
-        if let Some(target) = click_target {
-            if let Some(node) = self.cache.node_mut() {
-                self.focus.focus(node, Some(&target), Context::new(theme));
-                self.dirty = true;
-            }
-        }
+        // 点击设焦点：鼠标与触摸共用同一份实现（C11 触摸点文本框不聚焦）。
+        self.apply_click_focus(&out, theme, false);
         self.collect_routed(&out);
         !out.is_empty()
+    }
+
+    /// 把 `RoutedEvent::Click` 的目标写成**行为焦点**（鼠标 / 触摸共用）。
+    ///
+    /// 焦点写进两处：`FocusState`（`FOCUSED` 属性 / 键盘事件收件人）与
+    /// `InputRouter`（G1 的 `focused_key`，桥 `stats` 读它）。两条路必须同源，
+    /// 否则「桥说没焦点、键盘却送进了文本框」这类分叉无法诊断。
+    ///
+    /// `from_touch=true` 时，若焦点落在**可聚焦的文本输入**上，再调一次
+    /// [`Self::request_touch_keyboard`] 宿主钩子（桌面默认空实现）。
+    fn apply_click_focus(&mut self, out: &RoutedEvents, theme: &Theme, from_touch: bool) -> bool {
+        let Some(target) = click_target(out) else {
+            return false;
+        };
+        let is_text = self
+            .cache
+            .node()
+            .map(|root| touch_focus_is_text(root, &target, theme))
+            .unwrap_or(false);
+        let Some(node) = self.cache.node_mut() else {
+            return false;
+        };
+        let changed = apply_click_focus_to(&mut self.focus, &mut self.router, node, out, theme);
+        self.dirty = true;
+        // 重复点同一个输入框也要给钩子一次机会（平台可能已收起面板）。
+        if from_touch && is_text {
+            self.request_touch_keyboard();
+        }
+        changed
+    }
+
+    /// 触摸点中可聚焦文本输入后的宿主钩子。
+    ///
+    /// # 桌面默认：什么都不做
+    ///
+    /// winit 宿主没有 Win32 `InputPane` / 移动端软键盘的直接句柄，而且显示软键盘
+    /// 是**平台相关**行为（C12）：桌面鼠标/笔/触控屏都不该自动弹面板。这里刻意
+    /// 留一个空实现作为扩展点——Win32 / 移动端宿主可以在自己的封装层替换它。
+    /// **不要**据此声称本实现会弹出 `InputPane`。
+    pub fn request_touch_keyboard(&mut self) {
+        // 默认空实现：见上面的平台边界说明。
     }
 
     /// 处理一次**触摸**事件（多点触控的主入口）。
@@ -1277,21 +1355,27 @@ impl<V: View> HostWindow<V> {
             contact_height,
         );
         let fx_phase = match ev.phase {
-            PointerPhase::Down => zephyra_fx::PointerInputPhase::Down,
-            PointerPhase::Move => zephyra_fx::PointerInputPhase::Move,
-            PointerPhase::Up => zephyra_fx::PointerInputPhase::Up,
-            PointerPhase::Cancel => zephyra_fx::PointerInputPhase::Cancel,
+            PointerPhase::Down => Some(zephyra_fx::PointerInputPhase::Down),
+            PointerPhase::Move => Some(zephyra_fx::PointerInputPhase::Move),
+            PointerPhase::Up => Some(zephyra_fx::PointerInputPhase::Up),
+            PointerPhase::Cancel => Some(zephyra_fx::PointerInputPhase::Cancel),
+            // 捕获丢失由 core 路由计数 / 发专用事件，不塞进 fx 的 `pointer_events`：
+            // fx 的 `PointerInputPhase` 没有这个变体，塞成 Cancel 会伪造一次
+            // 「系统抢走手势」（A19）—— 两条路必须保持可区分。
+            PointerPhase::CaptureLost => None,
         };
-        self.pending_pointer_events.push(zephyra_fx::PointerInput {
-            id: ev.id,
-            x,
-            y,
-            phase: fx_phase,
-            source: ev.source,
-            pressure: ev.pressure,
-            contact_width: ev.contact_width,
-            contact_height: ev.contact_height,
-        });
+        if let Some(fx_phase) = fx_phase {
+            self.pending_pointer_events.push(zephyra_fx::PointerInput {
+                id: ev.id,
+                x,
+                y,
+                phase: fx_phase,
+                source: ev.source,
+                pressure: ev.pressure,
+                contact_width: ev.contact_width,
+                contact_height: ev.contact_height,
+            });
+        }
         // 触控也要更新「指针当前位置」—— IME 插入点用它当代理。
         self.pointer_pos = (x, y);
         let Some(node) = self.cache.node() else {
@@ -1306,6 +1390,34 @@ impl<V: View> HostWindow<V> {
         if changed {
             self.dirty = true;
         }
+        // C11：触摸抬起产生的 Click 必须跟鼠标一样设焦点，否则文本框拿不到
+        // 键盘事件，软键盘钩子也永远不会被触发。
+        self.apply_click_focus(&out, theme, true);
+        self.collect_routed(&out);
+        changed
+    }
+
+    /// 走 core 的 `PointerPhase::CaptureLost` 通道（A06），与 `Cancel` 分开。
+    ///
+    /// 坐标取最后一次指针位置：桥的 `capturelost <id>` 只带 id，捕获丢失本身
+    /// 不携带坐标。压力 / 接触几何沿用 winit 能给的默认值，不伪造测量值。
+    pub fn on_capture_lost(&mut self, id: u64) -> bool {
+        self.mark_input();
+        let (x, y) = self.pointer_pos;
+        let ev = self.pointer_translator.capture_lost(id, x, y);
+        let Some(node) = self.cache.node() else {
+            return false;
+        };
+        let theme = self.theme;
+        let before = self.router.revision();
+        let mut out = RoutedEvents::new();
+        self.router
+            .on_pointer(node, ev, Context::new(theme), &mut out);
+        let changed = self.router.revision() != before;
+        if changed {
+            self.dirty = true;
+        }
+        // 捕获丢失不合成 Click：这里刻意**不**调 `apply_click_focus`。
         self.collect_routed(&out);
         changed
     }
@@ -1503,6 +1615,32 @@ impl<V: View> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
         self.cache.node()
     }
 
+    /// 快速路径：按 key 找中心点。
+    /// 优先用 router 的缓存命中测试结果（上一次悬停/按下的元素），避免全树查找。
+    fn center_by_key(&self, key: &str) -> Option<(f32, f32)> {
+        let root = self.root()?;
+        let ctx = zephyra_core::context::Context::new(self.theme);
+
+        // 尝试用 router 的缓存快速命中 - 直接用 key 字符串查找
+        let element_key =
+            zephyra_core::id::ElementKey::Name(Box::leak(key.to_string().into_boxed_str()));
+
+        if let Some(hit) = self.router.hit_test_key(&element_key, root, ctx) {
+            if let Some(target) = hit.target() {
+                if let Some(id) = &target.id {
+                    if id.as_name() == Some(key) {
+                        let r = target.rect;
+                        return Some((r.x + r.width / 2.0, r.y + r.height / 2.0));
+                    }
+                }
+            }
+        }
+        // 回退到默认实现：按名字遍历树查找
+        use zephyra_fx::bridge::{node_center, nodes_by_key_name};
+        let node = nodes_by_key_name(root, key).into_iter().next()?;
+        Some(node_center(node))
+    }
+
     /// 渲染过的帧数（`wait_frames` 按它算）。
     fn rendered_frames(&self) -> u64 {
         self.rendered_frames
@@ -1553,14 +1691,14 @@ impl<V: View> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
     }
 
     fn inject_click(&mut self, x: f32, y: f32) {
-        // Keep down and up in separate view updates so pressed-state click handlers
-        // observe both edges even when the bridge polls only once for this command.
+        // Coalesce the full click sequence (move → down → up) into ONE sync_input pass.
+        // Previously this called sync_input 2 times (down, up), each running
+        // the full input pipeline (hit-test, router, view.on_input).
         self.on_cursor_moved(x, y);
         self.on_pointer_down();
-        self.sync_input();
         self.on_pointer_up();
-        self.sync_input();
         self.dirty = true;
+        self.sync_input(); // Single pass: router sees Press + Release + Click together
     }
 
     fn inject_pointer_down(&mut self) {
@@ -1654,6 +1792,18 @@ impl<V: View> zephyra_fx::bridge::BridgeHost for HostWindow<V> {
         );
         self.dirty = true;
         Ok(())
+    }
+
+    /// 桥 `capturelost <id>`：走 G1 的 `CaptureLost`，与 `touch ... cancel`（A19）分开。
+    fn inject_capture_lost(&mut self, id: u64) -> Result<(), String> {
+        self.on_capture_lost(id);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// `stats` 的八项触控可观测字段（数据源：`InputRouter::observability()`）。
+    fn pointer_observability(&self) -> Option<zephyra_fx::PointerObservability> {
+        Some(pointer_observability_of(&self.router))
     }
 
     fn screenshot(&mut self, _opts: zephyra_fx::bridge::ShotOptions) -> Option<Vec<u8>> {
@@ -1823,6 +1973,7 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                         if let Some(node) = self.cache.node_mut() {
                             let theme = self.theme;
                             self.focus.tab(node, shift, Context::new(theme));
+                            self.router.set_focused_key(self.focus.focused().cloned());
                             self.dirty = true;
                         }
                     }
@@ -1872,6 +2023,7 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
                     // 一致）：否则失焦时若 Space 正按着，`held` 一直指着旧节点。
                     if let Some(node) = self.cache.node_mut() {
                         self.focus.clear(Some(node));
+                        self.router.set_focused_key(None);
                         self.dirty = true;
                     }
                     self.activation.clear();
@@ -2069,6 +2221,18 @@ impl<V: View + 'static> WindowHost for HostWindow<V> {
         }
     }
 
+    fn teardown(&mut self) {
+        // 窗口销毁前摘掉 UIA：恢复窗口过程、通知 UIA 移除提供者映射，
+        // 并放掉本线程那份 COM 引用。不摘的话 UIA 的映射表会一直攥着
+        // 我们的提供者，且窗口过程链里还留着 uia_proc。
+        // `take()` 保证重复调用（WindowSet 移除 + run_with 收尾）只卸一次。
+        if self.uia.take().is_some() {
+            if let Some(hwnd) = self.hwnd {
+                zephyra_uia::uninstall(hwnd);
+            }
+        }
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
@@ -2135,7 +2299,11 @@ pub fn run_with<V: View + 'static>(app: HostWindow<V>) -> Result<(), winit::erro
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = app;
-    event_loop.run_app(&mut app)
+    let result = event_loop.run_app(&mut app);
+    // 单窗口兼容路径不经过 `WindowSet::remove`，显式收尾：否则 UIA 子类
+    // 与 COM 公寓一直挂着直到进程退出。
+    app.teardown();
+    result
 }
 
 /// 用**已有**的 `EventLoop` 跑窗口宿主。
@@ -2149,7 +2317,10 @@ pub fn run_with_on<V: View + 'static>(
 ) -> Result<(), winit::error::EventLoopError> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = app;
-    event_loop.run_app(&mut app)
+    let result = event_loop.run_app(&mut app);
+    // 同 `run_with`：单窗口路径补上 teardown（`WindowSet` 不会替我们调）。
+    app.teardown();
+    result
 }
 
 /// 便捷构造：一个带背景、圆角与尺寸的元素。
@@ -2182,6 +2353,204 @@ pub fn clear_color(transparent: bool, surface: Color) -> Color {
 // `srgb_bytes` 已搬到 `zephyra_fx::pixels`（它与后端无关）。上面的
 // `pub use zephyra_fx::srgb_bytes` 让调用点不用改。
 
+/// 从路由结果里取 `Click` 目标（按下 + 抬起落在同一节点）。
+fn click_target(out: &RoutedEvents) -> Option<zephyra_core::id::ElementKey> {
+    out.iter().find_map(|e| match e {
+        RoutedEvent::Click(key) => Some(key.clone()),
+        _ => None,
+    })
+}
+
+/// 焦点写入的**纯函数**（宿主方法与单元测试共用同一份语义）。
+fn apply_click_focus_to(
+    focus: &mut FocusState,
+    router: &mut InputRouter,
+    root: &mut zephyra_core::node::Node,
+    out: &RoutedEvents,
+    theme: &Theme,
+) -> bool {
+    let Some(target) = click_target(out) else {
+        return false;
+    };
+    let changed = focus.focus(root, Some(&target), Context::new(theme));
+    // G1：`focused_key` 是宿主写进 core 的行为焦点，不是核心猜的。
+    router.set_focused_key(focus.focused().cloned());
+    changed
+}
+
+/// 焦点目标是不是**可聚焦的文本输入**。
+///
+/// 宿主侧不认识控件层类型，用保留树里的结构判据：目标本身 `FOCUSABLE`，且
+/// 子树里有名为 `cursor` 的光标节点 —— 与 `ime_caret()` 定位 IME 候选窗用的
+/// 是同一个判据，不会把普通按钮误判成文本框。
+fn touch_focus_is_text(
+    root: &zephyra_core::node::Node,
+    target: &zephyra_core::id::ElementKey,
+    theme: &Theme,
+) -> bool {
+    let Some(field) = root.find(target) else {
+        return false;
+    };
+    if !field.is_focusable(Context::new(theme)) {
+        return false;
+    }
+    field
+        .find(&zephyra_core::id::ElementKey::Name("cursor"))
+        .is_some()
+}
+
+/// 把 core 的 `InputObservability` 原样抄进桥的快照。
+///
+/// 数据源是 `InputRouter::observability()`（G1 明确指定宿主抄它，再进
+/// `InputState`），所以这里没有任何估算 / 默认值冒充：`None` 就是「还没有」。
+fn pointer_observability_of(router: &InputRouter) -> zephyra_fx::PointerObservability {
+    let o = router.observability();
+    zephyra_fx::PointerObservability {
+        active_pointers: Some(o.active_pointers),
+        cancelled_count: Some(o.cancelled_count),
+        capture_lost_count: Some(o.capture_lost_count),
+        last_gesture: o.last_gesture.map(|g| format!("{g:?}")),
+        last_manipulation: o.last_manipulation.map(|m| format!("{m:?}")),
+        last_inertia: o.inertia_velocity(),
+        focused_key: o.focused_key.as_ref().map(|k| k.to_string()),
+        palm_rejected_count: Some(o.palm_rejected_count),
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/lib_tests.rs"]
 mod tests;
+
+/// Group 2：触摸焦点 / 捕获丢失 / 可观测快照的宿主级单元测试。
+#[cfg(test)]
+mod touch_focus_tests {
+    use super::*;
+    use zephyra_core::context::dark_context;
+    use zephyra_core::core::Rect;
+    use zephyra_core::element::Element;
+    use zephyra_core::id::{ElementKey, NodeTag};
+    use zephyra_core::layout::{layout, Direction};
+    use zephyra_core::node::Node;
+    use zephyra_core::property::PropertyValue;
+    use zephyra_core::props;
+
+    /// 一棵 200×200 的树，里面有一个可聚焦 / 可交互的文本框（带光标子节点）。
+    fn text_field_tree() -> Node {
+        let element = Element::new(NodeTag::Box)
+            .with_key("root")
+            .with(
+                &props::DIRECTION,
+                PropertyValue::direction(Direction::Horizontal),
+            )
+            .with(&props::SPACING, PropertyValue::float(0.0))
+            .with(&props::PADDING, PropertyValue::float(0.0))
+            .with_children([Element::new(NodeTag::Control)
+                .with_key("text:field")
+                .with(&props::FOCUSABLE, PropertyValue::bool(true))
+                .with(&props::INTERACTIVE, PropertyValue::bool(true))
+                .with(&props::WIDTH, PropertyValue::float(80.0))
+                .with(&props::HEIGHT, PropertyValue::float(40.0))
+                .with_children([Element::new(NodeTag::Text).with_key("cursor")])]);
+        let mut node = Node::from_element(&element);
+        layout(&mut node, Rect::new(0.0, 0.0, 200.0, 200.0), dark_context());
+        node
+    }
+
+    /// 合成一次触摸 Down + Up（同一根手指、同一坐标），产出 `Click`。
+    #[test]
+    fn synthetic_touch_down_up_focuses_click_target() {
+        let theme = Theme::dark();
+        let mut root = text_field_tree();
+        let mut router = InputRouter::new();
+        let translator = zephyra_winit_input::PointerTranslator::new();
+        let mut out = RoutedEvents::new();
+        for phase in [
+            winit::event::TouchPhase::Started,
+            winit::event::TouchPhase::Ended,
+        ] {
+            let ev = translator.touch_with_details(
+                phase,
+                9,
+                20.0,
+                20.0,
+                zephyra_winit_input::PointerTranslator::pressure_from_force(None),
+                0.0,
+                0.0,
+            );
+            router.on_pointer(&root, ev, Context::new(&theme), &mut out);
+        }
+        let target = click_target(&out).expect("同一位置 Down+Up 必须产生 Click");
+        assert_eq!(target.as_name(), Some("text:field"));
+
+        let mut focus = FocusState::new();
+        assert!(apply_click_focus_to(
+            &mut focus,
+            &mut router,
+            &mut root,
+            &out,
+            &theme
+        ));
+        // `focused_key` 就是 Click 目标：桥读回与键盘收件人一致。
+        assert_eq!(focus.focused(), Some(&target));
+        assert_eq!(router.focused_key(), Some(&target));
+        assert_eq!(
+            router.focused_key().map(|k| k.to_string()),
+            Some("text:field".into())
+        );
+        assert_eq!(
+            pointer_observability_of(&router).focused_key,
+            Some("text:field".into())
+        );
+    }
+
+    /// 软键盘钩子只在「可聚焦文本输入」上被选中（默认实现仍为空）。
+    #[test]
+    fn touch_keyboard_hook_selects_only_focusable_text() {
+        let theme = Theme::dark();
+        let root = text_field_tree();
+        assert!(touch_focus_is_text(
+            &root,
+            &ElementKey::Name("text:field"),
+            &theme
+        ));
+        assert!(!touch_focus_is_text(
+            &root,
+            &ElementKey::Name("cursor"),
+            &theme
+        ));
+        assert!(!touch_focus_is_text(
+            &root,
+            &ElementKey::Name("root"),
+            &theme
+        ));
+    }
+
+    /// 捕获丢失与取消是两条独立通道：计数不串，且都不合成 Click。
+    #[test]
+    fn capture_lost_never_clicks_and_never_counts_as_cancel() {
+        let theme = Theme::dark();
+        let root = text_field_tree();
+        let mut router = InputRouter::new();
+        let translator = zephyra_winit_input::PointerTranslator::new();
+        let mut out = RoutedEvents::new();
+
+        let cancelled = translator.touch(winit::event::TouchPhase::Cancelled, 9, 20.0, 20.0);
+        router.on_pointer(&root, cancelled, Context::new(&theme), &mut out);
+        assert_eq!(router.observability().cancelled_count, 1);
+        assert_eq!(router.observability().capture_lost_count, 0);
+
+        let lost = translator.capture_lost(9, 20.0, 20.0);
+        assert_eq!(lost.phase, PointerPhase::CaptureLost);
+        router.on_pointer(&root, lost, Context::new(&theme), &mut out);
+        assert_eq!(router.observability().cancelled_count, 1);
+        assert_eq!(router.observability().capture_lost_count, 1);
+        assert!(
+            !out.iter().any(|e| matches!(e, RoutedEvent::Click(_))),
+            "取消 / 捕获丢失都不允许合成点击"
+        );
+
+        let snap = pointer_observability_of(&router);
+        assert_eq!(snap.cancelled_count, Some(1));
+        assert_eq!(snap.capture_lost_count, Some(1));
+    }
+}

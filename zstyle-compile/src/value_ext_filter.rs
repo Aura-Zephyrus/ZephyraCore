@@ -169,6 +169,8 @@ enum FirstToken {
     Function(String),
     NoneKeyword,
     Separator,
+    /// A8：既不是函数也不是分隔符的 token —— 未注册语法，必须拒绝。
+    Garbage,
     End,
 }
 
@@ -177,6 +179,7 @@ enum FilterToken {
     Function(String),
     NoneKeyword,
     Separator,
+    Garbage,
     End,
 }
 
@@ -185,7 +188,9 @@ fn read_filter_token(input: &mut Parser) -> FilterToken {
         Ok(Token::Ident(w)) if w.eq_ignore_ascii_case("none") => FilterToken::NoneKeyword,
         Ok(Token::Function(name)) => FilterToken::Function(name.as_ref().to_ascii_lowercase()),
         Ok(Token::Comma) => FilterToken::Separator,
-        Ok(_) | Err(_) => FilterToken::End,
+        // A8：EOF 才是正常结束；其它 token 是链尾垃圾，不能被当成 End 吞掉。
+        Ok(_) => FilterToken::Garbage,
+        Err(_) => FilterToken::End,
     }
 }
 
@@ -212,7 +217,8 @@ pub(crate) fn parse_filter_chain_ext(
         Ok(Token::Ident(w)) if w.eq_ignore_ascii_case("none") => FirstToken::NoneKeyword,
         Ok(Token::Function(name)) => FirstToken::Function(name.as_ref().to_ascii_lowercase()),
         Ok(Token::Comma) => FirstToken::Separator,
-        Ok(_) | Err(_) => FirstToken::End,
+        Ok(_) => FirstToken::Garbage,
+        Err(_) => FirstToken::End,
     };
 
     if let FirstToken::Number(n) = first {
@@ -224,6 +230,7 @@ pub(crate) fn parse_filter_chain_ext(
         FirstToken::NoneKeyword => FilterToken::NoneKeyword,
         FirstToken::Function(name) => FilterToken::Function(name),
         FirstToken::Separator => FilterToken::Separator,
+        FirstToken::Garbage => FilterToken::Garbage,
         FirstToken::End | FirstToken::Number(_) => FilterToken::End,
     };
 
@@ -235,6 +242,22 @@ pub(crate) fn parse_filter_chain_ext(
             }
             FilterToken::Separator => {
                 token = read_filter_token(input);
+            }
+            FilterToken::Garbage => {
+                // A8 gate：未注册的 motion-*/state-selector 等裸 token 不许
+                // 被当作链尾静默吞掉。
+                p.errors.push(unexpected(
+                    p,
+                    line,
+                    "unregistered syntax in filter chain is rejected.",
+                    &[
+                        "blur(4px)",
+                        "drop-shadow(0px 4px 6px #000000a0)",
+                        "pixel-offset(6px, 14px)",
+                        "none",
+                    ],
+                ));
+                return Err(());
             }
             FilterToken::End => break,
             FilterToken::Function(name) => {
@@ -263,6 +286,16 @@ pub(crate) fn parse_filter_chain_ext(
                 token = read_filter_token(input);
             }
         }
+    }
+    // A8 gate：链解析完必须吃干净整段输入，否则 trailing garbage 会静默通过。
+    if !input.is_exhausted() {
+        p.errors.push(unexpected(
+            p,
+            line,
+            "unregistered syntax after filter chain is rejected.",
+            &["blur(4px)", "drop-shadow(0px 4px 6px #000000a0)", "none"],
+        ));
+        return Err(());
     }
     Ok(PropertyValue::filter(FilterChain::new(filters)))
 }

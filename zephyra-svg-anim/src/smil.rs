@@ -24,27 +24,40 @@ use zephyra_vector::icon::{parse_path_data, parse_svg, FillRule, PaintMode};
 use crate::types::*;
 
 /// `#rgb` / `#rrggbb` / `#rrggbbaa` → RGBA(0..1)。
+///
+/// # 必须先逐字符校验
+///
+/// 旧实现用 `hex.len()`（**字节**数）决定 3/6/8 位，再用 `&hex[i..i+n]` 切片。
+/// 对 `fill="#aé"` 这类非 ASCII 输入，`é` 占 2 字节：字节数可能刚好等于 6/8，
+/// 而切片下标落在 UTF-8 字符中间 ⇒ **`str` 切片越界 panic**，且入口是公开的
+/// `parse_animated_svg(text)`。改为先验证每个字符都是 ASCII 十六进制数字，
+/// 再按字符收集 nibble —— 非法输入一律返回 `None`，永不 panic。
 fn parse_hex_rgba(s: &str) -> Option<[f32; 4]> {
     let hex = s.strip_prefix('#')?;
-    let ch = |i: usize, n: usize| u8::from_str_radix(&hex[i..i + n], 16).ok();
-    match hex.len() {
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digit =
+        |i: usize| -> u8 { hex.chars().nth(i).and_then(|c| c.to_digit(16)).unwrap_or(0) as u8 };
+    let pair = |i: usize| -> u8 { digit(i) * 16 + digit(i + 1) };
+    match hex.chars().count() {
         3 => Some([
-            ch(0, 1)? as f32 / 15.0,
-            ch(1, 1)? as f32 / 15.0,
-            ch(2, 1)? as f32 / 15.0,
+            digit(0) as f32 / 15.0,
+            digit(1) as f32 / 15.0,
+            digit(2) as f32 / 15.0,
             1.0,
         ]),
         6 => Some([
-            ch(0, 2)? as f32 / 255.0,
-            ch(2, 2)? as f32 / 255.0,
-            ch(4, 2)? as f32 / 255.0,
+            pair(0) as f32 / 255.0,
+            pair(2) as f32 / 255.0,
+            pair(4) as f32 / 255.0,
             1.0,
         ]),
         8 => Some([
-            ch(0, 2)? as f32 / 255.0,
-            ch(2, 2)? as f32 / 255.0,
-            ch(4, 2)? as f32 / 255.0,
-            ch(6, 2)? as f32 / 255.0,
+            pair(0) as f32 / 255.0,
+            pair(2) as f32 / 255.0,
+            pair(4) as f32 / 255.0,
+            pair(6) as f32 / 255.0,
         ]),
         _ => None,
     }
@@ -629,29 +642,9 @@ fn parse_color_values(attrs: &str) -> Option<Values<[f32; 4]>> {
                 ]);
             }
         }
-        let hex = s.strip_prefix('#')?;
-        let ch = |i: usize, n: usize| u8::from_str_radix(&hex[i..i + n], 16).ok();
-        match hex.len() {
-            3 => Some([
-                ch(0, 1)? as f32 / 15.0,
-                ch(1, 1)? as f32 / 15.0,
-                ch(2, 1)? as f32 / 15.0,
-                1.0,
-            ]),
-            6 => Some([
-                ch(0, 2)? as f32 / 255.0,
-                ch(2, 2)? as f32 / 255.0,
-                ch(4, 2)? as f32 / 255.0,
-                1.0,
-            ]),
-            8 => Some([
-                ch(0, 2)? as f32 / 255.0,
-                ch(2, 2)? as f32 / 255.0,
-                ch(4, 2)? as f32 / 255.0,
-                ch(6, 2)? as f32 / 255.0,
-            ]),
-            _ => None,
-        }
+        // 与 `<path fill>` 共用同一份逐字符解析：非 ASCII / 非法位数一律 None，
+        // 绝不再按字节切片（那会在公开入口 `parse_animated_svg` 里 panic）。
+        parse_hex_rgba(s)
     };
     if let Some(v) = attr(attrs, "values") {
         // 注意：颜色值里没有分号冲突，`;` 是 SMIL 的分隔符。
@@ -1272,5 +1265,52 @@ mod tests {
         assert!(close(c[0], 1.0) && close(c[3], 128.0 / 255.0));
         assert_eq!(parse_hex_rgba("fff"), None);
         assert_eq!(parse_hex_rgba("#12345"), None);
+    }
+
+    /// 回归：旧代码用**字节**长度选 3/6/8 分支，再在字节下标上切片。
+    /// 去掉 `#` 后 `"aé"` 恰为 3 字节、`"aééa"` 恰为 6 字节、
+    /// `"aéééa"` 恰为 8 字节 —— 三种分支都会切到 `é` 中间而 panic。
+    #[test]
+    fn parse_hex_rgba_never_panics_on_non_ascii_or_bad_lengths() {
+        for bad in [
+            "#aé",
+            "#aééa",
+            "#aéééa", // 旧实现的三个 panic 点（字节数 = 3/6/8）
+            "#é",
+            "#éé",
+            "#ééé",
+            "#ffé",
+            "#fffé",
+            "#ffffé",
+            "#ffffffé", // 其它非 ASCII 组合
+            "#gggggg",
+            "#12345",
+            "",
+            "#",
+            "#fffff",
+            "#fffffffff", // 非法位数/字符
+        ] {
+            assert_eq!(parse_hex_rgba(bad), None, "输入 {bad:?} 应安全返回 None");
+        }
+        // 合法 ASCII 路径未回退。
+        assert_eq!(
+            parse_hex_rgba("#abc"),
+            Some([10.0 / 15.0, 11.0 / 15.0, 12.0 / 15.0, 1.0])
+        );
+        assert_eq!(parse_hex_rgba("#000000"), Some([0.0, 0.0, 0.0, 1.0]));
+    }
+
+    /// 公开入口的 panic 回归：`<set to>` / `<animate values>` 的非 ASCII 色值
+    /// 走本文件的 `parse_color` → `parse_hex_rgba`，必须安全忽略。
+    ///
+    /// 注意 `<path fill>` 用合法值：上游 `zephyra_vector::icon::parse_svg`
+    /// 会先解析它，那里有同样的按字节切片实现（不在本文件的所有权内）。
+    #[test]
+    fn parse_animated_svg_non_ascii_colors_never_panic() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path d="M0 0L10 10" fill="#fff"><set attributeName="fill" to="#aééé" dur="1s"/><animate attributeName="fill" values="#aé;#fff" dur="1s"/></path></svg>"##;
+        assert!(parse_animated_svg(svg).is_ok());
+
+        let svg_short = r##"<svg viewBox="0 0 10 10"><path d="M0 0L10 10" fill="#fff"><animate attributeName="fill" to="#aé" dur="1s"/></svg>"##;
+        assert!(parse_animated_svg(svg_short).is_ok());
     }
 }

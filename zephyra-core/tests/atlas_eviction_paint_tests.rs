@@ -142,9 +142,10 @@ fn render_tree(element: &Element, theme: &Theme, engine: &RefCell<TrackingEngine
 
 #[test]
 fn all_text_quads_share_final_revision_after_eviction() {
-    // 图集容量：px=14 ⇒ tier 64 ⇒ padded 32×32=1024px²/字形。
-    // 224² ≈ 50K ⇒ 约 49 个字形。每帧 40 个能装下，但两帧累计 80 个会淘汰。
-    let inner = TextStack::with_atlas_size(DistinctSource, 224);
+    // 图集容量：R1 起最小 tier 为 128 ⇒ px=14 落该档 ⇒ padded 48×48=2304px²/字形。
+    // 224² ≈ 50K ⇒ 仅约 21 个字形，装不下每帧 40 个，导致每帧都淘汰、revision 无法收敛；
+    // 取 384（≥~304）以容纳两帧累计字形，使淘汰只发生在第二帧并能收敛到最终 revision。
+    let inner = TextStack::with_atlas_size(DistinctSource, 384);
     let engine = RefCell::new(TrackingEngine {
         inner,
         last_rev: RefCell::new(HashMap::new()),

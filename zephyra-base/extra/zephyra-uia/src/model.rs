@@ -142,7 +142,16 @@ impl Snapshot {
     }
 
     /// 按事件路由身份（控件的 `key`）取元素。
+    ///
+    /// **空 key 永远查不到任何元素** —— 窗口根的 key 也是 `""`，让
+    /// `find_by_key("")` 命中它会形成一个隐蔽的自指环：无 key 控件的导航
+    /// 目标解析成根，根的第一个孩子又是那个控件，屏读器在两者之间绕圈。
+    /// 根只能通过 [`Snapshot::root_element`] 取；无 key 控件由规则层发合成
+    /// key（见 `rules::build`），两条路都不需要这个方法认空串。
     pub fn find_by_key(&self, key: &str) -> Option<&Element> {
+        if key.is_empty() {
+            return None;
+        }
         self.elements.iter().find(|e| e.key == key)
     }
 
@@ -196,5 +205,47 @@ mod tests {
         assert_eq!(snap.find_by_key("check:alpha").unwrap().id, 1);
         assert!(snap.find_by_key("nope").is_none());
         assert_eq!(snap.root_element().unwrap().role, Role::Window);
+    }
+
+    /// 空 key 不许绕过根：它既不能命中根，也不能命中任何无 key 控件。
+    #[test]
+    fn an_empty_key_never_resolves_to_the_root() {
+        let mut snap = Snapshot::default();
+        snap.elements.push(Element {
+            id: 0,
+            parent: None,
+            key: String::new(),
+            name: "window".into(),
+            role: Role::Window,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            children: vec![1],
+        });
+        snap.elements.push(Element {
+            id: 1,
+            parent: Some(0),
+            key: String::new(), // 故意留空：规则层之前就是这么产的
+            name: "keyless".into(),
+            role: Role::Button,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            children: vec![],
+        });
+
+        assert!(
+            snap.find_by_key("").is_none(),
+            "find_by_key(\"\") 不能返回根 —— 那是无 key 控件自指环的根源"
+        );
+        assert_eq!(
+            snap.root_element().unwrap().id,
+            0,
+            "根仍必须能通过 root_element 取到"
+        );
     }
 }

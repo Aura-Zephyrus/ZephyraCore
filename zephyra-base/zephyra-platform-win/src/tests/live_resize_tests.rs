@@ -401,3 +401,131 @@ fn reentry_flag_is_per_window() {
     restore(a);
     restore(b);
 }
+
+/// `WM_SIZE` 不能吞：原过程（winit 的 WndProc）靠它更新 `inner_size`。
+///
+/// 原实现自定义渲染完就 `return LRESULT(0)`，画面跟手了，但 winit 记着的
+/// 客户区尺寸还是旧的 —— 布局、交换链、`client_size()` 全停在拖动前。
+#[test]
+fn wm_size_is_forwarded_to_the_original_procedure() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    clear_hooks();
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    static RENDERED: AtomicU32 = AtomicU32::new(0);
+    SEEN.store(0, Ordering::Relaxed);
+    RENDERED.store(0, Ordering::Relaxed);
+
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+    // 类名必须与别处不同：同名窗口类沿用**第一次**注册的窗口过程，
+    // 那会让计数过程根本没被调用，测试变成假阳性/假阴性。
+    const CLASS: &[u16] = &[
+        90u16, 101, 112, 104, 121, 114, 97, 76, 105, 118, 70, 119, 100, 84, 101, 115, 116, 0,
+    ];
+    static TITLE_BUF: [u16; 2] = [116, 0];
+
+    unsafe extern "system" fn counting_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if m == WM_SIZE {
+            SEEN.fetch_add(1, Ordering::Relaxed);
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).expect("拿不到模块句柄");
+        let cls = RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(counting_proc),
+            hInstance: HINSTANCE(hinst.0),
+            lpszClassName: windows::core::PCWSTR(CLASS.as_ptr()),
+            ..Default::default()
+        });
+        assert!(
+            cls != 0
+                || windows::Win32::Foundation::GetLastError()
+                    == windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS,
+            "注册计数窗口类失败"
+        );
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            windows::core::PCWSTR(CLASS.as_ptr()),
+            windows::core::PCWSTR(TITLE_BUF.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            16,
+            16,
+            None,
+            None,
+            Some(HINSTANCE(hinst.0)),
+            None,
+        )
+        .expect("建不出计数窗口");
+        assert!(!hwnd.0.is_null());
+
+        let key = hwnd.0 as isize;
+        set_render_hook(
+            key,
+            std::sync::Arc::new(|| {
+                RENDERED.fetch_add(1, Ordering::Relaxed);
+                true
+            }),
+        );
+        install(key).expect("安装窗口过程");
+        send_wm_size(key);
+
+        assert_eq!(RENDERED.load(Ordering::Relaxed), 1, "自定义渲染仍须发生");
+        assert_eq!(
+            SEEN.load(Ordering::Relaxed),
+            1,
+            "WM_SIZE 必须转给原过程 —— winit 靠它更新 inner_size"
+        );
+        restore(key);
+    }
+}
+
+/// 渲染回调 panic 之后 `in_hook` 必须复位，后续 `WM_SIZE` 不能永久被跳过。
+#[test]
+fn a_panicking_render_hook_does_not_latch_in_hook() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    clear_hooks();
+    COUNT.store(0, Ordering::Relaxed);
+    let Some(hwnd) = make_window() else {
+        panic!("建不出测试窗口");
+    };
+    set_render_hook(
+        hwnd,
+        std::sync::Arc::new(|| panic!("模拟 D3D12 渲染钩子 panic")),
+    );
+    install(hwnd).expect("安装窗口过程");
+
+    // panic 在窗口过程内被 catch_unwind 接住，不会冒到测试线程。
+    send_wm_size(hwnd);
+    let latched = HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == hwnd)
+        .is_some_and(|(_, entry)| entry.in_hook);
+    assert!(!latched, "panic 之后 in_hook 必须复位");
+    let skipped_before = wm_size_skipped();
+    assert_eq!(wm_size_skipped(), skipped_before, "panic 不算重入跳过");
+
+    // 换一个正常钩子：下一帧必须照常渲染（旧实现里这一帧会被永久跳过）。
+    set_render_hook(
+        hwnd,
+        std::sync::Arc::new(|| {
+            COUNT.fetch_add(1, Ordering::Relaxed);
+            true
+        }),
+    );
+    send_wm_size(hwnd);
+    assert_eq!(
+        COUNT.load(Ordering::Relaxed),
+        1,
+        "panic 之后后续 WM_SIZE 仍须渲染"
+    );
+    restore(hwnd);
+}

@@ -305,6 +305,30 @@ fn box_shadow_dedicated_key_is_claimed_by_name() {
 }
 
 // ---------------------------------------------------------------------------
+// A8 — trailing garbage / unregistered syntax
+// ---------------------------------------------------------------------------
+
+/// A8 gate：函数链之后出现未注册的 motion-* / state-selector 裸 token 时必须
+/// 报错。旧实现把它们当成链尾直接 break，语法静默通过但没人消费。
+#[test]
+fn filter_chain_rejects_trailing_unregistered_syntax() {
+    for bad in [
+        "blur(2px) motion-enter",
+        "blur(2px) state-selected",
+        "blur(2px) :hovered",
+        "motion-enter",
+    ] {
+        let (out, errors) = run(bad, &props::FILTER);
+        assert!(out.is_err(), "unregistered syntax '{bad}' must be rejected");
+        assert_eq!(errors.len(), 1, "'{bad}' must report exactly one error");
+    }
+    // 合法的链仍要逐字节通过（门禁不能靠「一律报错」取巧）。
+    let (out, errors) = run("blur(2px) drop-shadow(0 4px 6px #00000080)", &props::FILTER);
+    assert!(out.is_ok());
+    assert!(errors.is_empty());
+}
+
+// ---------------------------------------------------------------------------
 // G44 — text-shadow @token
 // ---------------------------------------------------------------------------
 

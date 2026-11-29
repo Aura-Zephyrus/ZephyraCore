@@ -59,6 +59,24 @@ pub struct HitNode {
 }
 
 pub fn hit_test(node: &Node, req: HitTestRequest, ctx: Context<'_>, out: &mut HitResult) -> bool {
+    hit_test_with_min_target(node, req, ctx, out, None)
+}
+
+/// 带**最小触控热区**的命中测试（A26）。
+///
+/// `min_target` 是扩展后的最小可触摸边长（物理 px，由 `responsive::touch_px`
+/// 换算）；`None` 表示不扩展 —— 鼠标 / 笔沿用视觉矩形。扩展只作用于
+/// `interactive` 节点，围绕矩形中心对称扩张，**不会缩小**本来更大的控件。
+///
+/// 保留原 `hit_test` 签名是为了不动所有既有调用点；只有触控输入路径
+/// （`InputRouter::hit_target`）会走这里。
+pub fn hit_test_with_min_target(
+    node: &Node,
+    req: HitTestRequest,
+    ctx: Context<'_>,
+    out: &mut HitResult,
+    min_target: Option<f32>,
+) -> bool {
     out.clear();
     let mut best: Option<(Layer, i32, u32, Vec<HitNode>)> = None;
     let mut preorder: u32 = 0;
@@ -69,6 +87,7 @@ pub fn hit_test(node: &Node, req: HitTestRequest, ctx: Context<'_>, out: &mut Hi
         ctx,
         VisualState::ROOT,
         None,
+        min_target,
         &mut preorder,
         &mut ancestors,
         &mut best,
@@ -106,6 +125,7 @@ fn walk(
     ctx: Context<'_>,
     parent: VisualState,
     clip: ClipRegion,
+    min_target: Option<f32>,
     preorder: &mut u32,
     ancestors: &mut Vec<HitNode>,
     best: &mut Option<(Layer, i32, u32, Vec<HitNode>)>,
@@ -115,14 +135,21 @@ fn walk(
     }
     let (state, own_translate) = visual::enter(node, ctx, parent);
     let vrect = visual::visual_rect(node, ctx, own_translate);
-    let inside = rect_contains(vrect, point) && clip.is_none_or(|c| rect_contains(c, point));
+    let interactive = node.is_interactive(ctx);
+    // A26：触控源才扩大热区，且只扩可交互节点 —— 容器被扩大只会让「点在
+    // 容器外却算命中它的空白区」，那种误命中比小目标更难排查。
+    let hit_rect = match min_target {
+        Some(min) if interactive => expand_to_min(vrect, min),
+        _ => vrect,
+    };
+    let inside = rect_contains(hit_rect, point) && clip.is_none_or(|c| rect_contains(c, point));
     let order = *preorder;
     *preorder = preorder.saturating_add(1);
 
     ancestors.push(HitNode {
         id: node.key().cloned(),
         rect: vrect,
-        interactive: node.is_interactive(ctx),
+        interactive,
         drag_region: node
             .value(&crate::props::WINDOW_DRAG, ctx)
             .and_then(|v| v.get::<bool>())
@@ -165,10 +192,28 @@ fn walk(
     // 但**祖先的裁剪区**仍然生效（上面那个 `child_clip`）。
     for child in node.children() {
         walk(
-            child, point, ctx, state, child_clip, preorder, ancestors, best,
+            child, point, ctx, state, child_clip, min_target, preorder, ancestors, best,
         );
     }
     ancestors.pop();
+}
+
+/// 把矩形围绕中心对称扩到至少 `min` 边长（`None` / 非有限 / ≤0 ⇒ 原样）。
+///
+/// 只放大不缩小：本来 80×40 的按钮在 `min=40` 下保持 80×40，只有短边被补到
+/// 40，长边不动。
+fn expand_to_min(rect: Rect, min: f32) -> Rect {
+    if !min.is_finite() || min <= 0.0 {
+        return rect;
+    }
+    let width = rect.width.max(min);
+    let height = rect.height.max(min);
+    Rect::new(
+        rect.x + (rect.width - width) * 0.5,
+        rect.y + (rect.height - height) * 0.5,
+        width,
+        height,
+    )
 }
 
 /// 两个矩形的交集（空交集返回零尺寸矩形 —— 那意味着「里面什么都没有」）。

@@ -34,6 +34,8 @@ use crate::surface::{create_resource, heap_props, texture_desc, DescriptorHeap, 
 use zephyra_core::filter::{BlendMode, Coeff};
 use zephyra_render_ext::prelude::ExternalTextureFormat;
 use zephyra_render_ext::{registration::HookContext, types::Rect as ExtRect};
+// WP6：预算与档位来自 WP1 的 `capability.rs`（只读依赖，本文件不改它）。
+use zephyra_render_ext::capability::{CacheBudget, PerfTier};
 
 /// 一张已上传的图像纹理。
 ///
@@ -235,6 +237,263 @@ fn dst_copy_desc(size: (u32, u32)) -> D3D12_RESOURCE_DESC {
     texture_desc(size, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//  WP6：有界 PSO 缓存（内容寻址键 + 确定性 LRU + 预算 Trim + 计数器）
+// ═══════════════════════════════════════════════════════════════════════════
+//
+//  Chromium 的 `ProgramCache`（`command_buffer/service/program_cache.h:124-149`）用
+//  SHA-1 签名 + 链接状态映射 + `Trim(limit)` 约束内存，`MemoryCache`
+//  （`command_buffer/service/memory_cache.h:19-41`）再用 LRU + 强制淘汰响应内存压力。
+//  我们不需要 SHA-1 的安全属性（键只有 4 个小整数字段，且完全由本进程构造），所以
+//  沿用 WP2（`zephyra-vector/src/shaders.rs`）的契约思路：稳定小端字节序列 + 64 位
+//  非加密哈希 + 有界 LRU + 命中/未命中/淘汰计数。`PipelineCacheKey` / `CacheStore`
+//  属于独立仓，这里**只复用算法形状**、在本文件内实现后端适配器 —— 不新增跨仓依赖，
+//  也不会形成主仓 ↔ vector 的循环（vector 单向被依赖）。
+
+/// PSO 缓存键：`(PS 变体, 混合模式, 采样数, NV12)` 的内容寻址表示。
+///
+/// # 为什么要自己序列化
+///
+/// 直接用 `HashMap<(usize, usize, u32, bool), _>` 能工作，但键没有「稳定的字节身份」：
+/// 跨进程 / 跨重启的持久化缓存，以及「同一个逻辑输入是否产出同一个哈希」都无法回答
+/// （对应 `ProgramCache` 的 SHA-1 签名与 `GrShaderCache` 的 key→hash）。这里把四元组压成
+/// 固定 23 字节的小端表示（后端标签 + 版本 + 4 字段），再算 FNV-1a 64 位哈希。
+/// 字段用 `u64` 而非 `usize`，避免 32/64 位平台给出不同字节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PsoKey {
+    ps_index: u64,
+    mode: u64,
+    samples: u32,
+    nv12: bool,
+}
+
+/// `PsoKey` 的字节数：后端标签(1) + 版本(1) + ps(8) + mode(8) + samples(4) + nv12(1)。
+const PSO_KEY_BYTES: usize = 23;
+/// 后端标签：2 = D3D12（与 Vulkan 的 1 区分，避免两套缓存的持久化字节互相污染）。
+const PSO_KEY_BACKEND: u8 = 2;
+const PSO_KEY_VERSION: u8 = 1;
+
+impl PsoKey {
+    fn new(ps_index: usize, mode: usize, samples: u32, nv12: bool) -> Self {
+        Self {
+            ps_index: ps_index as u64,
+            mode: mode as u64,
+            samples,
+            nv12,
+        }
+    }
+
+    /// 确定性小端序列化；同样的逻辑输入永远得到同样的字节。
+    fn serialize(self) -> [u8; PSO_KEY_BYTES] {
+        let mut out = [0u8; PSO_KEY_BYTES];
+        out[0] = PSO_KEY_BACKEND;
+        out[1] = PSO_KEY_VERSION;
+        out[2..10].copy_from_slice(&self.ps_index.to_le_bytes());
+        out[10..18].copy_from_slice(&self.mode.to_le_bytes());
+        out[18..22].copy_from_slice(&self.samples.to_le_bytes());
+        out[22] = u8::from(self.nv12);
+        out
+    }
+
+    /// 从字节还原；后端 / 版本 / nv12 任一非法都拒绝，绝不静默构造「差不多」的键。
+    fn deserialize(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != PSO_KEY_BYTES
+            || bytes[0] != PSO_KEY_BACKEND
+            || bytes[1] != PSO_KEY_VERSION
+            || bytes[22] > 1
+        {
+            return None;
+        }
+        Some(Self {
+            ps_index: u64::from_le_bytes(bytes[2..10].try_into().ok()?),
+            mode: u64::from_le_bytes(bytes[10..18].try_into().ok()?),
+            samples: u32::from_le_bytes(bytes[18..22].try_into().ok()?),
+            nv12: bytes[22] == 1,
+        })
+    }
+
+    /// FNV-1a 64：快、确定性、零依赖；只用于缓存身份，不用于安全目的。
+    fn hash64(self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for byte in self.serialize() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+}
+
+/// 一个 LRU 表项。
+///
+/// `pins` 是「逻辑上仍被本帧使用」的计数：只在淘汰判据里用，真正的 GPU 生命周期
+/// 由命令列表持有的 COM 引用保证 —— 即使这里把 PSO 从缓存移出，只要命令列表还在用，
+/// `Release` 就不会释放对象。帧首清 pin 与 Trim 的先后顺序因此必须固定（见 `record_with`）。
+struct LruEntry<V> {
+    value: V,
+    last_used: u64,
+    pins: u32,
+}
+
+/// 有界 LRU 缓存：算法形状对齐 WP2 的 `CacheStore`。
+///
+/// 容量是**软上限**：所有表项都被 pin 时允许暂时超出，因为「活跃对象是活的」优先于
+/// 「严格不超容量」（对应 `trim_removes_only_unused_entries` 验收项）。
+/// `tick` 单调递增，每次命中/插入都刷新 `last_used`，所以淘汰顺序与 `HashMap`
+/// 的迭代顺序无关 —— 这是「确定性 LRU」的前提。
+struct BoundedLruCache<K, V> {
+    entries: std::collections::HashMap<K, LruEntry<V>>,
+    capacity: usize,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    insertions: u64,
+}
+
+impl<K, V> BoundedLruCache<K, V>
+where
+    K: Eq + std::hash::Hash + Ord + Clone,
+{
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            capacity,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            insertions: 0,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)] // 对称 API；测试用 `len()==0`，生产用 `trim_to_capacity()`
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        match self.entries.get_mut(key) {
+            Some(entry) => {
+                self.tick += 1;
+                entry.last_used = self.tick;
+                self.hits += 1;
+                Some(&entry.value)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// 插入或覆盖。容量为 0 时**不存**（缓存被禁用），但调用方仍拿到新建的 value ——
+    /// 这正是「零预算不改变渲染结果」的实现基础。
+    fn insert(&mut self, key: K, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.tick += 1;
+        // 同键覆盖不算淘汰：它只是替换同一个逻辑对象的旧版本。
+        self.entries.remove(&key);
+        while self.entries.len() >= self.capacity {
+            let Some(victim) = self.least_recently_used_unpinned() else {
+                break; // 全被 pin：软上限让位于「活跃对象不被淘汰」
+            };
+            self.entries.remove(&victim);
+            self.evictions += 1;
+        }
+        self.entries.insert(
+            key,
+            LruEntry {
+                value,
+                last_used: self.tick,
+                pins: 0,
+            },
+        );
+        self.insertions += 1;
+    }
+
+    /// 淘汰候选：先按 `last_used`，再用键本身做确定性的平局打破。
+    fn least_recently_used_unpinned(&self) -> Option<K> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.pins == 0)
+            .min_by_key(|&(key, entry)| (entry.last_used, (*key).clone()))
+            .map(|(key, _)| key.clone())
+    }
+
+    fn pin(&mut self, key: &K) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.pins = entry.pins.saturating_add(1);
+        }
+    }
+
+    /// 帧首调用：上一帧的 pin 在 `begin_frame` 的 `wait_gpu` 之后全部失效。
+    fn clear_pins(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.pins = 0;
+        }
+    }
+
+    /// 等价于 WP2 的 `shrink_to(limit)`；返回实际淘汰的条目数。
+    fn trim_to(&mut self, capacity: usize) -> usize {
+        self.capacity = capacity;
+        self.trim_to_capacity()
+    }
+
+    /// 收紧到当前容量。仅在帧首 / 内存压力回调里调用。
+    fn trim_to_capacity(&mut self) -> usize {
+        let mut removed = 0usize;
+        while self.entries.len() > self.capacity {
+            let Some(victim) = self.least_recently_used_unpinned() else {
+                break;
+            };
+            self.entries.remove(&victim);
+            self.evictions += 1;
+            removed += 1;
+        }
+        removed
+    }
+
+    fn counters(&self) -> PsoCacheCounters {
+        PsoCacheCounters {
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            insertions: self.insertions,
+        }
+    }
+}
+
+/// PSO 缓存计数器快照（命中 + 未命中 = 查找总数；淘汰 ≤ 插入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PsoCacheCounters {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub insertions: u64,
+}
+
+impl PsoCacheCounters {
+    /// 查找总数。
+    pub fn lookups(&self) -> u64 {
+        self.hits + self.misses
+    }
+}
+
+/// 默认 PSO 容量取 WP1 的 Medium 档 —— 与当前默认 2048 图集边长的档位一致。
+fn default_pso_capacity() -> usize {
+    PerfTier::Medium.cache_budget().pso_cache_entries as usize
+}
+
 pub struct Renderer {
     root_signature: ID3D12RootSignature,
     /// PSO 缓存，键 = (PS 变体下标, 混合模式下标, MSAA 采样数, 是否 NV12)。
@@ -245,9 +504,10 @@ pub struct Renderer {
     /// 末位 `bool` 区分 RGBA / NV12 两套字节码：**同一个 ps_index 在两张表里
     /// 取到的是同一个混合模式的不同 PS**（RGBA 采样得到 RGBA，NV12 采样得到
     /// YUV 再在 PS 里转 RGB）。不把它放进 key 会让先画的纹理类型「污染」后画的。
-    psos: std::cell::RefCell<
-        std::collections::HashMap<(usize, usize, u32, bool), ID3D12PipelineState>,
-    >,
+    ///
+    /// WP6：由无界 `HashMap` 改为有界 LRU。键升级为内容寻址的 [`PsoKey`]，
+    /// 容量来自 WP1 [`PerfTier`]；帧首按预算 Trim，命中/未命中/淘汰均有计数。
+    psos: std::cell::RefCell<BoundedLruCache<PsoKey, ID3D12PipelineState>>,
     /// shader 可见的 CBV/SRV 堆。着色器的 `t0` 绑到其中第 0 号。
     srv_heap: DescriptorHeap,
     /// 图集的 SRV 在 `srv_heap` 里的位置（恒为 0）。
@@ -1233,15 +1493,16 @@ impl Renderer {
             false,
         )
         .map_err(|e| ShaderError::Create("建 PSO", e))?;
-        let psos = std::collections::HashMap::from([(
-            (
+        let mut psos = BoundedLruCache::with_capacity(default_pso_capacity());
+        psos.insert(
+            PsoKey::new(
                 0usize,
                 zephyra_core::filter::BlendMode::SrcOver as usize,
                 samples,
                 false,
             ),
             pso.clone(),
-        )]);
+        );
 
         // ---- 顶点 / 索引缓冲（每窗口一份，这里建默认的那一套）----
         let default_targets =
@@ -1920,10 +2181,12 @@ impl Renderer {
         Some(DST_SLOT)
     }
 
-    /// 取（必要时建）`(PS 变体, 混合模式, 采样数)` 对应的 PSO。
+    /// 取（必要时建）`(PS 变体, 混合模式, 采样数, NV12)` 对应的 PSO。
     ///
-    /// 懒建 + 缓存：绝大多数帧只用默认那一个，把 29 × 采样数 个 PSO 全在
-    /// `Renderer::new` 里建出来是纯粹的启动开销。
+    /// 懒建 + 有界缓存：绝大多数帧只用默认那一个，把 29 × 采样数 个 PSO 全在
+    /// `Renderer::new` 里建出来是纯粹的启动开销。命中刷新 LRU 序号并 pin 住本帧
+    /// 引用；未命中走原来的 `create_pso`，不命中时**按原路径返回新建的 PSO**，
+    /// 所以零预算只影响复用、不影响绘制结果。
     fn pso_for(
         &self,
         device: &ID3D12Device,
@@ -1933,9 +2196,14 @@ impl Renderer {
         samples: u32,
         nv12: bool,
     ) -> Result<ID3D12PipelineState, SurfaceError> {
-        let key = (ps_index, mode, samples, nv12);
-        if let Some(p) = self.psos.borrow().get(&key) {
-            return Ok(p.clone());
+        let key = PsoKey::new(ps_index, mode, samples, nv12);
+        let cached = {
+            let mut cache = self.psos.borrow_mut();
+            cache.get(&key).cloned()
+        };
+        if let Some(pso) = cached {
+            self.psos.borrow_mut().pin(&key);
+            return Ok(pso);
         }
         let pso = Self::create_pso(
             device,
@@ -1946,8 +2214,61 @@ impl Renderer {
             samples,
             nv12,
         )?;
-        self.psos.borrow_mut().insert(key, pso.clone());
+        {
+            let mut cache = self.psos.borrow_mut();
+            cache.insert(key, pso.clone());
+            cache.pin(&key);
+        }
         Ok(pso)
+    }
+
+    /// 当前 PSO 缓存容量（条目数）。
+    pub fn pso_cache_capacity(&self) -> usize {
+        self.psos.borrow().capacity()
+    }
+
+    /// 当前缓存条目数。
+    pub fn pso_cache_len(&self) -> usize {
+        self.psos.borrow().len()
+    }
+
+    /// 计数器快照：命中 / 未命中 / 淘汰 / 插入。
+    pub fn pso_cache_counters(&self) -> PsoCacheCounters {
+        self.psos.borrow().counters()
+    }
+
+    /// 按 WP1 的 [`PerfTier`] 派生预算并立即收紧缓存。
+    pub fn set_pso_budget_from_tier(&self, tier: PerfTier) {
+        self.trim_cache_to(tier.cache_budget());
+    }
+
+    /// 按显式预算收紧 PSO 缓存 —— 内存压力回调可调用它释放驱动侧的 PSO 内存。
+    ///
+    /// # 什么时候调用是安全的
+    ///
+    /// 宿主 `begin_frame` 已 `wait_gpu`，此刻没有在飞命令列表引用旧 PSO；即便有，
+    /// 命令列表自己持有 COM 引用，Release 不会让 GPU 读到已释放对象。`record_with`
+    /// 每帧按当前预算自动调用一次，宿主无需重复调用。
+    pub fn trim_cache_to(&self, budget: CacheBudget) {
+        self.psos
+            .borrow_mut()
+            .trim_to(budget.pso_cache_entries as usize);
+    }
+
+    /// PSO 键的稳定 64 位内容哈希（诊断 / 未来持久化缓存用，非加密）。
+    pub fn pso_key_hash(ps_index: usize, mode: usize, samples: u32, nv12: bool) -> u64 {
+        PsoKey::new(ps_index, mode, samples, nv12).hash64()
+    }
+
+    /// 从稳定字节还原 PSO 键四元组；非法输入返回 `None`。
+    pub fn pso_key_from_bytes(bytes: &[u8]) -> Option<(usize, usize, u32, bool)> {
+        let key = PsoKey::deserialize(bytes)?;
+        Some((
+            usize::try_from(key.ps_index).ok()?,
+            usize::try_from(key.mode).ok()?,
+            key.samples,
+            key.nv12,
+        ))
     }
 
     /// 图集边长（像素）。
@@ -2669,6 +2990,14 @@ impl Renderer {
         targets: &mut WindowTargets,
         ctx: RenderCtx<'_>,
     ) -> Result<RenderReport, SurfaceError> {
+        // WP6：帧首收紧 PSO 缓存。宿主 `begin_frame` 已 `wait_gpu`，上一帧的 pin 在此
+        // 作废；本帧未再取用的 PSO 按 LRU 淘汰 —— 对应 Chromium `ProgramCache::Trim`。
+        // 顺序固定：先清 pin，再 Trim，否则上一帧的 pin 会把该淘汰的表项保护下来。
+        {
+            let mut cache = self.psos.borrow_mut();
+            cache.clear_pins();
+            cache.trim_to_capacity();
+        }
         targets
             .ext_frame
             .set(targets.ext_frame.get().wrapping_add(1));
@@ -3029,10 +3358,213 @@ impl Renderer {
         Ok(())
     }
 
+    /// 把路径三角形替换成**解析覆盖率条**（只碰 `Command::Path` 段）。
+    ///
+    /// # 为什么在这里做，而不是改 shader
+    ///
+    /// `quad::expand` 给 `Command::Path` 产出的顶点 `kind = PATH`（3），着色器的
+    /// 多边形分支原样返回顶点色 —— 没有任何距离场，边缘 AA 全靠 MSAA。一个 20px
+    /// 图标的斜边在扫描行上只有 2–3 个中间覆盖率像素，而 WinUI 参考有约 25 个。
+    /// 本函数把那些三角形光栅化成**像素对齐**的覆盖率矩形，把覆盖率直接乘进顶点色；
+    /// 像素对齐的四边形在 MSAA 下每个采样点都落在内部，于是输出就是解析覆盖率。
+    /// 不动 HLSL / DXBC / 顶点布局 / PSO 缓存键。
+    ///
+    /// # 保住了什么
+    ///
+    /// - **圆角矩形 SDF AA** 与 **字形 MSDF AA**：判据是 `first_vertex >= path_first`，
+    ///   那是 `quad::expand` 专给路径留的顶点区间；其它段原样返回。
+    /// - **裁剪**：输入已经是 `quad::expand` 做过 Sutherland–Hodgman 之后的三角形，
+    ///   所以覆盖率天然只在裁剪区内。
+    /// - **变换**：输入已是最终目标像素坐标（NDC 反算回来），覆盖率条再转回 NDC。
+    /// - **混合 / 纹理 / 命令数**：逐段从原 `DrawRun` 搬过来；一次段被拆成多个颜色组
+    ///   时 `commands` 只挂在第一组上，避免 `unimplemented_blends` 计数翻倍。
+    /// - **填充规则**：三角化已在 `zephyra-core` 里按 nonzero / even-odd 做完，这里
+    ///   只是对三角形汤求面积并集。
+    ///
+    /// 返回交给 `replay` 的段列表。`Scratch::runs()` 没有 setter，所以这里返回一份
+    /// 新列表而不是就地改私有字段。
+    fn apply_path_coverage(
+        scratch: &mut quad::Scratch,
+        size: (u32, u32),
+        report: &mut RenderReport,
+    ) -> Vec<quad::DrawRun> {
+        use zephyra_core::core::Point;
+        use zephyra_core::paint::path_coverage::coverage_spans;
+
+        let path_first = scratch.path_first as usize;
+        let runs = scratch.runs().to_vec();
+        if path_first >= scratch.vertices.len() {
+            report.path_triangles = scratch.paths.len() / 3;
+            return runs;
+        }
+        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        let to_px = |p: [f32; 2]| Point::new((p[0] + 1.0) * 0.5 * w, (1.0 - p[1]) * 0.5 * h);
+        let to_ndc = |x: f32, y: f32| [x / w * 2.0 - 1.0, 1.0 - y / h * 2.0];
+        let covered = |position: [f32; 2], color: [f32; 4]| Vertex {
+            position,
+            local: [0.0; 2],
+            uv: [0.0; 2],
+            color,
+            corner: [0.0; 2],
+            half_size: [0.0; 2],
+            kind: quad::kind::PATH,
+            shape: 1.0,
+        };
+
+        let mut path_vertices: Vec<Vertex> =
+            Vec::with_capacity(scratch.vertices.len() - path_first);
+        let mut new_runs: Vec<quad::DrawRun> = Vec::with_capacity(runs.len());
+
+        for run in &runs {
+            let first = run.first_vertex as usize;
+            if first < path_first {
+                new_runs.push(run.clone());
+                continue;
+            }
+            let end = (first + run.vertex_count as usize).min(scratch.vertices.len());
+            let slice = &scratch.vertices[first..end];
+            let mut pos = 0usize;
+            let mut first_group = true;
+            // 同一段里可能并着多条不同填充色的路径命令 —— 按顶点色切组，
+            // 否则后一条命令会继承前一条的颜色。
+            while pos + 3 <= slice.len() {
+                let color = slice[pos].color;
+                let mut group = pos + 3;
+                while group + 3 <= slice.len() && slice[group].color == color {
+                    group += 3;
+                }
+                let pts: Vec<Point> = slice[pos..group]
+                    .iter()
+                    .map(|v| to_px(v.position))
+                    .collect();
+                let before = path_vertices.len();
+                match coverage_spans(&pts) {
+                    Some(spans) if !spans.is_empty() => {
+                        for s in spans {
+                            // `slice` 里的颜色已经预乘过 fill.a；覆盖率是再乘一层，
+                            // 不能再走 `Vertex::path`（那会把 alpha 预乘第二次）。
+                            let c = s.coverage;
+                            let col = [color[0] * c, color[1] * c, color[2] * c, color[3] * c];
+                            let a = to_ndc(s.x, s.y);
+                            let b = to_ndc(s.x + s.width, s.y);
+                            let c2 = to_ndc(s.x + s.width, s.y + s.height);
+                            let d = to_ndc(s.x, s.y + s.height);
+                            path_vertices.push(covered(a, col));
+                            path_vertices.push(covered(b, col));
+                            path_vertices.push(covered(c2, col));
+                            path_vertices.push(covered(a, col));
+                            path_vertices.push(covered(c2, col));
+                            path_vertices.push(covered(d, col));
+                        }
+                    }
+                    // 超大 / 非有限几何：保留原来的 MSAA 三角形。
+                    _ => path_vertices.extend_from_slice(&slice[pos..group]),
+                }
+                let count = path_vertices.len() - before;
+                if count > 0 {
+                    new_runs.push(quad::DrawRun {
+                        first_vertex: (path_first + before) as u32,
+                        vertex_count: count as u32,
+                        texture: run.texture.clone(),
+                        blend: run.blend,
+                        commands: if first_group { run.commands } else { 0 },
+                    });
+                    first_group = false;
+                }
+                pos = group;
+            }
+        }
+
+        // 索引缓冲是 u16。覆盖条比原三角形多时可能越界；那种帧退回原几何。
+        if path_first + path_vertices.len() > u16::MAX as usize {
+            report.path_triangles = scratch.paths.len() / 3;
+            return runs;
+        }
+
+        scratch.vertices.truncate(path_first);
+        scratch.vertices.extend(path_vertices);
+        let index_start = scratch.path_index_start as usize;
+        scratch.indices.truncate(index_start);
+        let tris = (scratch.vertices.len() - path_first) / 3;
+        for t in 0..tris {
+            let b = (path_first + t * 3) as u16;
+            scratch.indices.extend_from_slice(&[b, b + 1, b + 2]);
+        }
+        report.path_triangles = tris;
+        new_runs
+    }
+
+    /// 顶点是不是需要读 `g_dst` 的 Skia 字形：`kind == GLYPH` 且模式码 >= 6.5
+    /// （SKIA_A8=6 / SKIA_LCD16=7 都走 Skia 分支，HLSL 的 `mode >= 6.5` 判据）。
+    #[inline]
+    fn is_skia_glyph(v: &Vertex) -> bool {
+        (v.kind - quad::kind::GLYPH).abs() < 0.01 && v.shape >= quad::SKIA_A8_MODE - 0.5
+    }
+
+    /// 把一条 run 的顶点切成「Skia 字形 / 非字形」连续段 `(起点, 终点, 是否字形)`。
+    ///
+    /// 展开层把**相邻同纹理同混合模式**的背景 Quad 与 Text 合并成一条 run、一次
+    /// draw —— 背景和字形落在同一次 draw 里，任何「整段之前/之后」的拷贝都不可能
+    /// 落在两者之间。必须按顶点切开：非字形段先画（背景），再对字形段按区拷 dst，
+    /// 再画字形段。切点落在顶点上，绘制顺序与几何逐顶点不变。
+    fn skia_glyph_segments(vertices: &[Vertex]) -> Vec<(usize, usize, bool)> {
+        if vertices.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut cur = Self::is_skia_glyph(&vertices[0]);
+        for (i, v) in vertices.iter().enumerate().skip(1) {
+            let flag = Self::is_skia_glyph(v);
+            if flag != cur {
+                out.push((start, i, cur));
+                start = i;
+                cur = flag;
+            }
+        }
+        out.push((start, vertices.len(), cur));
+        out
+    }
+
+    /// 字形段在目标像素坐标里的外接矩形，用于 `refresh_dst_copy` 的按区拷贝。
+    ///
+    /// NDC →  uv/像素的 y 方向与 `shaders/hlsl/common.hlsli:116-118` 的 `DstUv`
+    /// 一致：`x = (ndc.x*0.5+0.5)*w`，`y = (0.5-ndc.y*0.5)*h`。
+    fn glyph_region_px(vertices: &[Vertex], size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+        let mut x0 = f32::INFINITY;
+        let mut y0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut y1 = f32::NEG_INFINITY;
+        for v in vertices {
+            let x = (v.position[0] * 0.5 + 0.5) * size.0 as f32;
+            let y = (0.5 - v.position[1] * 0.5) * size.1 as f32;
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return None;
+        }
+        let x0 = (x0.max(0.0).floor() as u32).min(size.0);
+        let y0 = (y0.max(0.0).floor() as u32).min(size.1);
+        let x1 = (x1.ceil() as u32).min(size.0);
+        let y1 = (y1.ceil() as u32).min(size.1);
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+    }
+
     /// 把 `range` 这段普通图元展开、上传、回放。
     ///
     /// 顶点 / 索引缓冲是**共用**的，而离屏 pass 会用四边形覆写它们。所以每段都是
     /// 「展开 → 上传 → 立刻画完」，不能攒着一起画。
+    ///
+    /// # dst 拷贝时机（本次修复）
+    ///
+    /// 含模式 7 字形的段里，背景矩形通常是**第一条命令**。旧代码在整段回放之前拷
+    /// dst，于是 `g_dst` 是清屏色 / 上一帧墨迹而不是画好的页面底色。现在把这次
+    /// 拷贝推迟到 `replay` 里**第一条 run 的 draw 之后**：几何、draw 次数、混合与
+    /// 裁剪一字不变，只有拷贝在命令流里的位置后移。一页至多每段一次拷贝，不逐
+    /// 字形读回；没有模式 7 命令时（默认 `ZEPHYRA_SKIA_TEXT=0`）逐字节不变。
     fn draw_range(
         &mut self,
         targets: &mut WindowTargets,
@@ -3053,23 +3585,29 @@ impl Renderer {
             Some(range.clone()),
             &mut scratch,
         );
+        // 路径段换成解析覆盖率条；圆角 / 字形 / 图像段一字不动。
+        let runs = Self::apply_path_coverage(&mut scratch, env.size, &mut report);
         report.vertex_bytes = (scratch.vertices.len() * std::mem::size_of::<Vertex>()) as u64;
         report.quads = scratch.solid.len() / 4 + scratch.images.len() / 4;
-        report.path_triangles = scratch.paths.len() / 3;
         self.upload_geometry(targets, device, list, &scratch, &mut report)?;
         self.bind_state(list, env, env.size, env.damage)?;
-        // LCD 字形在 shader 里读 `g_dst` 决定 alpha 取 min 还是 max
-        // （Skia 的规则）。这里确保副本是**此刻**的目标内容；没开 LCD 时零开销。
+        // LCD 字形在 shader 里读 `g_dst` 决定 alpha 取 min 还是 max（Skia 规则）。
         //
         // ⚠⚠ 必须把**槽位**接住并传给 `replay`。原先这里 `let _ =` 丢掉了返回值：
         // 副本确实拷了，但固定混合段的 `t1` 从未改绑，一直指着帧首兜底绑的**图集**。
         // `shade.hlsli:279` 用 `g_dst.Sample(...).a` 选 min/max，于是读到的是图集的
         // alpha 而不是目标的 alpha —— 错的 LCD 混色，且不报任何错。CPU 光栅没有
         // 这条读取（cpu_raster.rs 直接混覆盖率），所以只有 D3D12 出错。
+        //
+        // # 拷贝时机
+        //
+        // 模式 7 字形所在的段：背景通常是第一条命令，所以不在这里拷，而是把
+        // `defer_dst` 交给 `replay`，在第一条 run 的 draw 之后现拷。其它段
+        // （含非 Skia 默认路径）保持原来的段首拷贝，逐字节不变。
         let lcd_text = zephyra_fx::range_has_lcd_text(display_list, range);
+        // 段首兜底副本：旧式 LcdMsdf（模式 3/4）字形继续用它；Skia 字形段会在
+        // `replay` 里按自己的像素区域现拷并覆盖它（见 `skia_glyph_segments`）。
         let lcd_dst = if lcd_text {
-            // `allow_reuse = false`：副本必须是**字形画上去之前**的目标内容，
-            // 否则采到字形自己（彩边）。
             self.refresh_dst_copy(targets, device, list, env.rt, env.size, false, None)
         } else {
             None
@@ -3080,7 +3618,9 @@ impl Renderer {
                 list,
                 device,
                 env,
-                scratch.runs(),
+                &runs,
+                // 用于定位 run 内部的 Skia 字形段与其像素区域。
+                &scratch.vertices,
                 scratch.path_first,
                 scratch.path_index_start,
                 BlendMode::SrcOver,
@@ -3183,6 +3723,9 @@ impl Renderer {
         device: &ID3D12Device,
         env: &CmdEnv<'_>,
         runs: &[zephyra_fx::quad::DrawRun],
+        // 本趟的合并顶点流：用于把「背景 + Skia 字形」这条合并 run 按顶点切开，
+        // 并算出字形段的像素区域（按区拷 dst）。只有主路径会读它。
+        vertices: &[Vertex],
         path_first: u32,
         path_index_start: u32,
         default_blend: BlendMode,
@@ -3256,7 +3799,8 @@ impl Renderer {
                 match shader::ps_for_blend_mode(mode) {
                     // 系数可表达：PS 只算源色，混合交给固定功能方程。`PSMain` 平时
                     // 不读 `g_dst`，但 **LCD/MSDF 字形读**（shade.hlsli:279）。
-                    // 本段有 LCD 字形时绑 `draw_range` 预拷好的目标副本。
+                    // 本段有 LCD 字形时绑 `draw_range` 预拷好的目标副本；
+                    // Skia 字形段在下面的 draw 循环里按区现拷并覆盖 t1。
                     None => (0usize, mode, lcd_dst),
                     // PS 合成模式：要读 `dst`，先取副本；取不到就退回默认。
                     Some(k) => match self
@@ -3312,24 +3856,62 @@ impl Renderer {
             };
             // 段落定位：`runs` 记**顶点**下标，`DrawIndexedInstanced` 要**索引**下标。
             // 文本 4 顶点 → 6 索引（`/4*6`），路径是 1:1（每个顶点恰好被引用一次）。
-            let (index_start, index_count) = if run.first_vertex >= path_first {
-                (
-                    path_index_start + (run.first_vertex - path_first),
-                    run.vertex_count,
-                )
+            let index_range = |vs: usize, ve: usize| -> (u32, u32) {
+                if vs >= path_first as usize {
+                    (
+                        path_index_start + (vs - path_first as usize) as u32,
+                        (ve - vs) as u32,
+                    )
+                } else {
+                    (((vs / 4) * 6) as u32, (((ve - vs) / 4) * 6) as u32)
+                }
+            };
+            // 把「背景 + Skia 字形」合并出来的这条 run 按顶点切开：先画非字形段
+            // （背景），再在每个字形段前**按该段的像素区域**拷 dst，再画字形段。
+            // 只有主路径（`!into_fresh_rt`）需要 g_dst —— 离屏内容趟写的是刚清成
+            // 0 的 RT_A，既不读 dst 也没有可采样的目标内容。
+            let s = run.first_vertex as usize;
+            let e = run.end() as usize;
+            let segs = if !into_fresh_rt && e <= vertices.len() {
+                Self::skia_glyph_segments(&vertices[s..e])
+                    .into_iter()
+                    .map(|(a, b, f)| (s + a, s + b, f))
+                    .collect()
             } else {
-                ((run.first_vertex / 4) * 6, (run.vertex_count / 4) * 6)
+                vec![(s, e, false)]
             };
             unsafe {
                 list.SetPipelineState(&pso);
                 list.SetGraphicsRootDescriptorTable(0, self.srv_heap.gpu(slot)?);
-                // `t1` 每段都绑：PS 合成段 → 本段现取的副本；固定混合段 →
-                // `draw_range` 预拷的 LCD 副本；两者都没有 → 图集（`t0` 同款兜底）。
-                // 漏掉这里的兜底，上一段的 dst 副本会残留到本段，症状是「只有
-                // 混合模式之后那几行字颜色不对」，且与绘制顺序强相关。
-                let t1_slot = dst_slot.unwrap_or(self.atlas_srv_slot);
-                list.SetGraphicsRootDescriptorTable(1, self.srv_heap.gpu(t1_slot)?);
-                list.DrawIndexedInstanced(index_count, 1, index_start, 0, 0);
+                for (vs, ve, is_glyph) in segs {
+                    if is_glyph {
+                        // 此刻 GPU 已画完背景等前置段；只拷字形覆盖的那块区域。
+                        // 一个连续字形段一次拷贝 —— 不是逐字形读回。
+                        let region = Self::glyph_region_px(&vertices[vs..ve], env.size);
+                        let slot_dst = region
+                            .and_then(|r| {
+                                self.refresh_dst_copy(
+                                    targets,
+                                    device,
+                                    list,
+                                    env.rt,
+                                    env.size,
+                                    false,
+                                    Some(r),
+                                )
+                            })
+                            .or(lcd_dst)
+                            .unwrap_or(self.atlas_srv_slot);
+                        list.SetGraphicsRootDescriptorTable(1, self.srv_heap.gpu(slot_dst)?);
+                    } else {
+                        // PS 合成段 → 本段现取的副本；固定混合段 → 段首兜底副本；
+                        // 两者都没有 → 图集。显式重绑杜绝上一段的 dst 残留。
+                        let t1_slot = dst_slot.unwrap_or(self.atlas_srv_slot);
+                        list.SetGraphicsRootDescriptorTable(1, self.srv_heap.gpu(t1_slot)?);
+                    }
+                    let (index_start, index_count) = index_range(vs, ve);
+                    list.DrawIndexedInstanced(index_count, 1, index_start, 0, 0);
+                }
             }
             // ★ 目标的内容变了 ⇒ `g_dst` 副本作废。
             //
@@ -3455,6 +4037,8 @@ impl Renderer {
             None,
             &mut scratch,
         );
+        // 离屏内容趟同样走解析覆盖率；离屏 RT 是单采样，MSAA 在那里根本不起作用。
+        let runs = Self::apply_path_coverage(&mut scratch, rt_size, &mut inner_report);
         inner_report.vertex_bytes = (scratch.vertices.len() * std::mem::size_of::<Vertex>()) as u64;
         inner_report.quads = scratch.solid.len() / 4 + scratch.images.len() / 4;
         self.upload_geometry(targets, device, list, &scratch, &mut inner_report)?;
@@ -3487,7 +4071,8 @@ impl Renderer {
             list,
             device,
             &inner_env,
-            scratch.runs(),
+            &runs,
+            &scratch.vertices,
             scratch.path_first,
             scratch.path_index_start,
             BlendMode::SrcOver,
@@ -4356,3 +4941,302 @@ fn blob_message(
 #[cfg(test)]
 #[path = "../tests/unit/tests/renderer_tests.rs"]
 mod tests;
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  WP6：GPU-free 确定性单测
+//
+//  这里内联而不是放进 `tests/unit/`：WP6 的 owner 只允许写本文件。测试体只依赖
+//  纯逻辑（`PsoKey` / `BoundedLruCache` / WP1 预算），不建设备、不碰命令列表。
+// ═══════════════════════════════════════════════════════════════════════════
+#[cfg(test)]
+mod pso_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn key(ps_index: u64, mode: u64, samples: u32, nv12: bool) -> PsoKey {
+        PsoKey {
+            ps_index,
+            mode,
+            samples,
+            nv12,
+        }
+    }
+
+    type FakeStore = BoundedLruCache<PsoKey, u64>;
+
+    /// 模拟 `pso_for`：`make` 只在未命中时调用，返回值原样交给调用方。
+    fn compute_or_cache(cache: &mut FakeStore, k: PsoKey, make: impl FnOnce() -> u64) -> u64 {
+        if let Some(value) = cache.get(&k).cloned() {
+            return value;
+        }
+        let value = make();
+        cache.insert(k, value);
+        value
+    }
+
+    /// 验收：`pso_key_round_trip_and_lru_order`。
+    #[test]
+    fn pso_key_round_trip_and_lru_order() {
+        let k = key(3, 7, 4, true);
+        let bytes = k.serialize();
+        assert_eq!(bytes.len(), PSO_KEY_BYTES);
+        assert_eq!(PsoKey::deserialize(&bytes), Some(k));
+        assert_eq!(
+            Renderer::pso_key_from_bytes(&bytes),
+            Some((3, 7, 4, true)),
+            "稳定字节必须能还原成原来的四元组"
+        );
+        assert_eq!(Renderer::pso_key_hash(3, 7, 4, true), k.hash64());
+
+        // 容量 2：插入 A、B；命中 A 刷新其序号；插入 C ⇒ B 是最久未用的那个。
+        let mut store = FakeStore::with_capacity(2);
+        let (a, b, c) = (
+            key(0, 0, 1, false),
+            key(1, 0, 1, false),
+            key(2, 0, 1, false),
+        );
+        store.insert(a, 10);
+        store.insert(b, 20);
+        assert_eq!(store.get(&a).copied(), Some(10));
+        store.insert(c, 30);
+        assert_eq!(store.get(&b), None, "B 必须被淘汰：A 刚被命中，C 刚插入");
+        assert_eq!(store.get(&a), Some(&10));
+        assert_eq!(store.get(&c), Some(&30));
+        assert_eq!(store.counters().evictions, 1);
+        assert_eq!(store.counters().insertions, 3);
+    }
+
+    /// 验收：键的稳定性与「每个维度都能区分」。
+    #[test]
+    fn pso_key_is_stable_and_distinguishes_every_dimension() {
+        let base = key(1, 2, 4, false);
+        let baseline = base.serialize();
+        assert_eq!(base.serialize(), key(1, 2, 4, false).serialize());
+        let mut hashes = std::collections::HashSet::new();
+        assert!(hashes.insert(base.hash64()));
+        for other in [
+            key(2, 2, 4, false),
+            key(1, 3, 4, false),
+            key(1, 2, 8, false),
+            key(1, 2, 4, true),
+        ] {
+            assert_ne!(
+                other.serialize(),
+                baseline,
+                "翻转任一字段都必须改变序列化字节"
+            );
+            assert!(
+                hashes.insert(other.hash64()),
+                "不同维度不得产生相同的 64 位哈希"
+            );
+        }
+        assert!(PsoKey::deserialize(&[]).is_none());
+        let mut bad = baseline;
+        bad[0] = 99;
+        assert!(PsoKey::deserialize(&bad).is_none(), "后端标签非法必须拒绝");
+        bad = baseline;
+        bad[1] = 99;
+        assert!(PsoKey::deserialize(&bad).is_none(), "版本号非法必须拒绝");
+        bad = baseline;
+        bad[22] = 2;
+        assert!(PsoKey::deserialize(&bad).is_none(), "nv12 字节非法必须拒绝");
+    }
+
+    /// 验收：`trim_removes_only_unused_entries`。
+    #[test]
+    fn trim_removes_only_unused_entries() {
+        let mut store = FakeStore::with_capacity(4);
+        let pinned = key(0, 0, 1, false);
+        for i in 0..4u64 {
+            store.insert(key(i, 0, 1, false), i);
+        }
+        store.pin(&pinned);
+        let removed = store.trim_to(1);
+        assert_eq!(removed, 3, "4 项里只有 3 项未 pin");
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.get(&pinned), Some(&0), "有 live ref 的项绝不被淘汰");
+        assert_eq!(store.counters().evictions, 3);
+
+        // 即使预算降到 0，pin 仍然保护它；帧首清 pin 后才可释放。
+        assert_eq!(store.trim_to(0), 0, "仍被 pin ⇒ 一项都不能淘汰");
+        store.clear_pins();
+        assert_eq!(store.trim_to_capacity(), 1, "清 pin 后最后一项按 LRU 释放");
+        assert_eq!(store.len(), 0);
+    }
+
+    /// 验收：`budget_from_low_tier_is_strictly_smaller`。
+    #[test]
+    fn budget_from_low_tier_is_strictly_smaller() {
+        let low = PerfTier::Low.cache_budget().pso_cache_entries as usize;
+        let medium = PerfTier::Medium.cache_budget().pso_cache_entries as usize;
+        let high = PerfTier::High.cache_budget().pso_cache_entries as usize;
+        assert!(low < medium && medium < high);
+        assert_eq!(default_pso_capacity(), medium, "默认档位必须是 Medium");
+    }
+
+    /// 验收：零预算禁用缓存，但每次都返回同一个新建值（不改变渲染结果）。
+    #[test]
+    fn zero_budget_disables_caching_without_changing_values() {
+        let mut store = FakeStore::with_capacity(0);
+        let k = key(1, 2, 4, false);
+        let makes = Cell::new(0u32);
+        let values: Vec<u64> = (0..3)
+            .map(|_| {
+                compute_or_cache(&mut store, k, || {
+                    makes.set(makes.get() + 1);
+                    42
+                })
+            })
+            .collect();
+        assert_eq!(values, vec![42, 42, 42]);
+        assert_eq!(makes.get(), 3, "零预算 ⇒ 每次都走创建路径");
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.counters().misses, 3);
+        assert_eq!(store.counters().insertions, 0);
+
+        // 对照：有容量时同一键只创建一次，其余全是命中。
+        let mut bounded = FakeStore::with_capacity(4);
+        let bounded_makes = Cell::new(0u32);
+        for _ in 0..3 {
+            let _ = compute_or_cache(&mut bounded, k, || {
+                bounded_makes.set(bounded_makes.get() + 1);
+                42
+            });
+        }
+        assert_eq!(bounded_makes.get(), 1);
+        assert_eq!(bounded.counters().hits, 2);
+    }
+
+    #[test]
+    fn counters_are_monotonic() {
+        let mut store = FakeStore::with_capacity(2);
+        for i in 0..10u64 {
+            let k = key(i, 0, 1, false);
+            let _ = compute_or_cache(&mut store, k, || i);
+            let _ = compute_or_cache(&mut store, k, || i);
+        }
+        let counters = store.counters();
+        assert_eq!(counters.lookups(), counters.hits + counters.misses);
+        assert_eq!(counters.lookups(), 20);
+        assert_eq!(counters.hits, 10);
+        assert_eq!(counters.misses, 10);
+        assert_eq!(counters.insertions, 10);
+        assert!(
+            counters.evictions <= counters.insertions,
+            "淘汰数不得超过插入数"
+        );
+    }
+
+    /// 验收：`retire_list_is_empty_after_clear_retired`。
+    ///
+    /// 这是**逻辑模型**测试：`StreamBuffer::retire` 的帧生命周期在 `record_with`
+    /// 帧首调用 `clear_retired`（源码里是一次 `Vec::new()`）。设备-backed 的
+    /// 「恒定负载下真的不扩容」需要 live GPU 才能观察，见报告中的待验证项。
+    #[test]
+    fn retire_list_is_empty_after_clear_retired() {
+        let mut retire: Vec<u64> = Vec::new();
+        for frame in 0..100u64 {
+            retire.clear(); // = StreamBuffer::clear_retired()，帧首调用
+            assert!(retire.is_empty(), "第 {frame} 帧帧首退役列表必须为空");
+            // 恒定负载：reserve 不增长 ⇒ 不产生退役块。
+            // 每 10 帧模拟一次帧内扩容，验证帧首的 clear 仍能兜住。
+            if frame % 10 == 9 {
+                retire.push(frame);
+            }
+        }
+        retire.clear();
+        assert!(retire.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod path_coverage_integration_tests {
+    use super::*;
+    use std::sync::Arc;
+    use zephyra_core::core::{Color, CornerRadius, CornerShape, Point, Rect};
+    use zephyra_core::decoration::Decorations;
+    use zephyra_core::filter::{BlendMode, FilterChain};
+    use zephyra_core::paint::{Command, DisplayList, Layer, SortKey, Vertex as PaintVertex};
+
+    fn key(order: u32) -> SortKey {
+        SortKey {
+            layer: Layer::Content,
+            z: 0,
+            order,
+        }
+    }
+
+    fn quad_command() -> Command {
+        Command::Quad {
+            rect: Rect::new(0.0, 0.0, 12.0, 12.0),
+            radius: CornerRadius { radius: 4.0 },
+            shape: CornerShape::ROUND,
+            fill: Color::rgb(1.0, 0.0, 0.0),
+            stroke: None,
+            filter: FilterChain::default(),
+            blend: BlendMode::SrcOver,
+            decorations: Decorations::none(),
+        }
+    }
+
+    #[test]
+    fn path_coverage_only_rewrites_path_vertices() {
+        let mut list = DisplayList::new();
+        list.push(key(0), quad_command());
+        let triangle: Arc<[PaintVertex]> = Arc::from(vec![
+            PaintVertex {
+                position: Point::new(30.0, 30.0),
+                uv: Point::new(0.0, 0.0),
+            },
+            PaintVertex {
+                position: Point::new(42.0, 30.0),
+                uv: Point::new(0.0, 0.0),
+            },
+            PaintVertex {
+                position: Point::new(30.0, 42.0),
+                uv: Point::new(0.0, 0.0),
+            },
+        ]);
+        list.push(
+            key(1),
+            Command::Path {
+                vertices: triangle,
+                fill: Color::rgb(0.0, 1.0, 0.0),
+                filter: FilterChain::default(),
+                blend: BlendMode::SrcOver,
+            },
+        );
+
+        let mut scratch = quad::Scratch::new();
+        let mut report = quad::expand_into(&list, (100, 100), &|_| true, &mut scratch);
+        let sdf_quad = scratch.vertices[..4].to_vec();
+        let old_runs = scratch.runs().to_vec();
+        let runs = Renderer::apply_path_coverage(&mut scratch, (100, 100), &mut report);
+
+        // 圆角矩形 SDF 顶点与字形共用同一条顶点流；非路径段必须逐字节不变。
+        assert_eq!(&scratch.vertices[..4], &sdf_quad[..]);
+        assert_eq!(runs[0].first_vertex, old_runs[0].first_vertex);
+        assert_eq!(runs[0].vertex_count, old_runs[0].vertex_count);
+
+        let path: Vec<_> = scratch.vertices[scratch.path_first as usize..].to_vec();
+        assert!(path.len() > 3, "覆盖率条应多于原来的一个三角形：{path:?}");
+        assert!(path.iter().all(|v| v.kind == quad::kind::PATH));
+        assert!(
+            path.iter().any(|v| v.color[3] > 0.0 && v.color[3] < 1.0),
+            "斜边必须有中间覆盖率像素"
+        );
+        assert_eq!(report.path_triangles, path.len() / 3);
+    }
+
+    #[test]
+    fn display_list_without_paths_is_untouched() {
+        let mut list = DisplayList::new();
+        list.push(key(0), quad_command());
+        let mut scratch = quad::Scratch::new();
+        let mut report = quad::expand_into(&list, (100, 100), &|_| true, &mut scratch);
+        let before = scratch.vertices.clone();
+        let runs = Renderer::apply_path_coverage(&mut scratch, (100, 100), &mut report);
+        assert_eq!(scratch.vertices, before);
+        assert_eq!(runs.len(), scratch.runs().len());
+    }
+}

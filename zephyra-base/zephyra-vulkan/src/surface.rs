@@ -3,8 +3,8 @@
 //!
 //! # 与 wgpu 版的差异
 //!
-//! wgpu 版（`zephyra-winit-vk::surface`）把设备+队列+swapchain 合在一个 `Gpu`
-//! 结构里，因为 wgpu 的 `Device`/`Queue` 是不可分割的一对。裸 Vulkan 这边拆成
+//! wgpu 呈现路径把设备+队列+swapchain 合在一个结构里，因为 wgpu 的 `Device`/`Queue`
+//! 是不可分割的一对。裸 Vulkan 这边拆成
 //! 进程级 [`Device`]（`ash::Instance` + `ash::Device` + `vk::Queue` + 命令池）与
 //! 每窗口 [`Surface`]（`VkSurfaceKHR` + `VkSwapchainKHR` + 格式）——多窗口下
 //! 前者只能有一份，后者必须每个窗口一份。
@@ -50,6 +50,350 @@ impl fmt::Display for SurfaceError {
 }
 
 impl std::error::Error for SurfaceError {}
+
+// ─────────────────────────── WP4：可复用对象池 ───────────────────────────
+//
+// 对应 Chromium `vulkan_swap_chain.h:115-122,152-157,198-204` 的
+// per-image 信号量池，以及 `mappable_buffer_ahb.cc:101-104` 的 pooled
+// staging。两者的共同点：对象在「每帧/每次捕获」这个固定节奏上以**相同参数**
+// 创建，所以应当由池持有、借出、归还，而不是在热点路径上 create/destroy。
+
+/// acquire 信号量的额外余量：一帧已经 acquire、但调用方尚未归还时，下一帧
+/// 仍要能立刻拿到信号量，不必为这种短暂的 in-flight 重叠反复新建对象。
+const ACQUIRE_SEMAPHORE_SLACK: usize = 2;
+
+/// 与句柄类型无关的有界复用池。
+///
+/// 池**只在对象空闲时持有所有权**：`try_lease` 之后句柄归调用方，直到
+/// `release` 才回到池里。创建 / 销毁通过闭包交给调用方完成 —— 状态机本身
+/// 完全不碰 Vulkan，因此可以在无设备环境下做确定性单测（见文件末尾 `tests`）。
+///
+/// # 归还语义（为什么 `drain_idle` 只销毁空闲对象）
+///
+/// 租出的句柄属于调用方。Linux 的 GPU 测试
+/// （`renderer_tests.rs:339-341`）会自己 `destroy_semaphore(wait_sem)`；
+/// 那条路径从不归还，因此池在析构时必须**只**销毁自己持有的空闲对象，
+/// 否则会 double-free。生产侧由宿主要在 present 之后归还（见
+/// [`Surface::return_acquire_semaphore`]）。
+#[derive(Debug)]
+struct ReusablePool<H> {
+    /// 可立即租出的空闲句柄。
+    idle: Vec<H>,
+    /// 已租出、尚未归还的句柄数。
+    leased: usize,
+    /// 池创建且仍在跟踪的句柄总数（空闲 + 租出）。
+    live: usize,
+    /// 空闲对象保留上限；归还时超出此数的对象立即销毁。
+    capacity: usize,
+}
+
+impl<H> ReusablePool<H> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            idle: Vec::new(),
+            leased: 0,
+            live: 0,
+            capacity,
+        }
+    }
+
+    /// 租一个句柄：优先复用空闲对象，没有空闲对象时才调用 `create`。
+    fn try_lease<E>(&mut self, create: impl FnOnce() -> Result<H, E>) -> Result<H, E> {
+        if let Some(handle) = self.idle.pop() {
+            self.leased += 1;
+            Ok(handle)
+        } else {
+            let handle = create()?;
+            self.live += 1;
+            self.leased += 1;
+            Ok(handle)
+        }
+    }
+
+    /// 归还租出的句柄：容量内留在池里，超出容量则立刻销毁。
+    fn release(&mut self, handle: H, destroy: impl FnOnce(H)) {
+        debug_assert!(self.leased > 0, "归还了未租出的句柄");
+        self.leased = self.leased.saturating_sub(1);
+        if self.idle.len() < self.capacity {
+            self.idle.push(handle);
+        } else {
+            destroy(handle);
+            self.live = self.live.saturating_sub(1);
+        }
+    }
+
+    /// 调整空闲上限并销毁超出的空闲对象（resize 后图像数变化时用）。
+    fn set_capacity(&mut self, capacity: usize, mut destroy: impl FnMut(H)) {
+        self.capacity = capacity;
+        while self.idle.len() > self.capacity {
+            if let Some(handle) = self.idle.pop() {
+                destroy(handle);
+                self.live = self.live.saturating_sub(1);
+            }
+        }
+    }
+
+    /// 销毁全部**空闲**句柄。租出的句柄归调用方所有，池不碰。
+    fn drain_idle(&mut self, mut destroy: impl FnMut(H)) {
+        for handle in self.idle.drain(..) {
+            destroy(handle);
+            self.live = self.live.saturating_sub(1);
+        }
+    }
+
+    #[cfg(test)]
+    fn lease(&mut self, create: impl FnOnce() -> H) -> H {
+        self.try_lease(|| Ok::<H, std::convert::Infallible>(create()))
+            .expect("infallible")
+    }
+
+    #[cfg(test)]
+    fn live(&self) -> usize {
+        self.live
+    }
+    #[cfg(test)]
+    fn leased(&self) -> usize {
+        self.leased
+    }
+    #[cfg(test)]
+    fn idle(&self) -> usize {
+        self.idle.len()
+    }
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+/// 单枚围栏的等待上限（10 秒）。提交失败时围栏**永远**不会发信号 —— 绝不能
+/// 用 `u64::MAX` 去等它（那正是「下一帧永久卡死」的根因）。正常帧远快于这个
+/// 上限，超时即按设备丢失处理：不退役、不回收、不复用命令缓冲。
+pub(crate) const FENCE_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
+
+/// CPU 侧的「按代次延迟销毁」状态机。
+///
+/// 一个资源若被第 `g` 次提交引用，就必须等第 `g` 次提交的围栏**确认发信号**
+/// 之后才能销毁。本结构只持有泛型句柄与它依赖的代次，真正的 `vkDestroy*`
+/// 交给调用方的闭包；因此完全不碰 Vulkan，可在无 GPU 环境下做确定性单测。
+///
+/// # 不变量
+///
+/// - `defer(g, ..)` 之后，条目只在 `drain_through(k)` 且 `k >= g` 时才回收；
+/// - `retired_through` 单调，重复 / 倒退的 `drain_through` 是空操作（幂等）；
+/// - `drain_all` 只用于停机路径：调用方必须已经等过相关围栏。
+#[derive(Debug)]
+pub(crate) struct GenerationRetire<R> {
+    entries: Vec<(u64, R)>,
+    retired_through: Option<u64>,
+}
+
+impl<R> Default for GenerationRetire<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R> GenerationRetire<R> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            retired_through: None,
+        }
+    }
+
+    /// 把资源排到「第 `after_generation` 次提交结束」之后销毁。
+    ///
+    /// 若该代次已经确认完成，就不必排队，经 `destroy` 立即回收。
+    pub(crate) fn defer(&mut self, after_generation: u64, resource: R, destroy: impl FnOnce(R)) {
+        if self.retired_through.is_some_and(|r| after_generation <= r) {
+            destroy(resource);
+        } else {
+            self.entries.push((after_generation, resource));
+        }
+    }
+
+    /// 围栏确认第 `generation` 次提交（及其之前）已完成：回收所有依赖代次
+    /// `<= generation` 的资源，返回被回收的代次列表。
+    pub(crate) fn drain_through(
+        &mut self,
+        generation: u64,
+        mut destroy: impl FnMut(R),
+    ) -> Vec<u64> {
+        if self.retired_through.is_some_and(|r| generation <= r) {
+            return Vec::new();
+        }
+        let mut drained = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for (gen, resource) in self.entries.drain(..) {
+            if gen <= generation {
+                destroy(resource);
+                drained.push(gen);
+            } else {
+                kept.push((gen, resource));
+            }
+        }
+        self.entries = kept;
+        self.retired_through = Some(generation);
+        drained
+    }
+
+    /// 停机路径：回收全部条目。调用方必须先等过相关围栏。
+    pub(crate) fn drain_all(&mut self, mut destroy: impl FnMut(R)) -> Vec<u64> {
+        let mut drained = Vec::with_capacity(self.entries.len());
+        for (gen, resource) in self.entries.drain(..) {
+            destroy(resource);
+            drained.push(gen);
+        }
+        drained
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+    #[cfg(test)]
+    fn retired_through(&self) -> Option<u64> {
+        self.retired_through
+    }
+}
+
+/// 读回 staging 的足迹：缓冲按多大的行距 / 总字节数分配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StagingFootprint {
+    /// 每行字节数（= `buffer_row_length * 4`）。
+    row_pitch: u32,
+    /// 缓冲总容量（字节）。
+    byte_width: vk::DeviceSize,
+}
+
+/// 纯判断：缓存的 staging 能否服务新的 `(width, height)` 捕获。
+///
+/// 与 D3D12 的 `readback_can_reuse`（`zephyra-winit-d3d12/src/swapchain.rs:45-55`）
+/// 使用同一个真值表，连 `pitch * (h - 1) + width * 4` 的边界都一致 —— 用
+/// `byte_width >= pitch * h` 判断会因为最后一行 padding 而否定每一块缓存，
+/// 把缓存悄悄退化成「每次捕获都分配」（那正是 D3D12 连续截图 OOM 的根因）。
+fn readback_can_reuse(
+    cached_row_pitch: u32,
+    cached_byte_width: vk::DeviceSize,
+    needed_row_pitch: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let tight = u64::from(width) * 4;
+    let needed = u64::from(cached_row_pitch) * u64::from(height.saturating_sub(1)) + tight;
+    cached_row_pitch >= needed_row_pitch && cached_byte_width >= needed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingDecision {
+    Reuse,
+    Allocate { footprint: StagingFootprint },
+}
+
+/// 决策纯函数：复用旧 staging，还是按新足迹分配一套新的。
+fn staging_decision(cached: Option<StagingFootprint>, w: u32, h: u32) -> StagingDecision {
+    let needed = StagingFootprint {
+        row_pitch: w.saturating_mul(4),
+        byte_width: u64::from(w) * u64::from(h) * 4,
+    };
+    match cached {
+        Some(c) if readback_can_reuse(c.row_pitch, c.byte_width, needed.row_pitch, w, h) => {
+            StagingDecision::Reuse
+        }
+        _ => StagingDecision::Allocate { footprint: needed },
+    }
+}
+
+/// `VkBufferImageCopy` 的拷贝区参数。显式写出 `bufferRowLength` /
+/// `bufferImageHeight`，让「新视口的行距传到拷贝区」成为可单测的纯数据，
+/// 而不是藏在 Vulkan 调用里。单位为 texel（B8G8R8A8 每 texel 4 字节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopyExtent {
+    buffer_row_length: u32,
+    buffer_image_height: u32,
+    width: u32,
+    height: u32,
+}
+
+fn copy_extent(w: u32, h: u32) -> CopyExtent {
+    CopyExtent {
+        buffer_row_length: w,
+        buffer_image_height: h,
+        width: w,
+        height: h,
+    }
+}
+
+impl CopyExtent {
+    #[cfg(test)]
+    fn byte_pitch(self) -> u32 {
+        self.buffer_row_length * 4
+    }
+}
+
+/// 布局往返的两道 barrier：`PRESENT_SRC → TRANSFER_SRC_OPTIMAL → PRESENT_SRC`。
+/// 抽成纯函数，使「复用路径仍然发出两道 barrier」可在无 GPU 环境断言。
+fn readback_barriers(image: vk::Image) -> (vk::ImageMemoryBarrier, vk::ImageMemoryBarrier) {
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_transfer = vk::ImageMemoryBarrier::builder()
+        .src_access_mask(vk::AccessFlags::MEMORY_READ)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+        .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range)
+        .build();
+    let to_present = vk::ImageMemoryBarrier::builder()
+        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ)
+        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range)
+        .build();
+    (to_transfer, to_present)
+}
+
+/// 跨捕获缓存的读回资源：buffer + memory + command buffer + fence。
+/// 只在 `Surface` 内持有，不泄漏到其它后端。
+struct CachedStaging {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    footprint: StagingFootprint,
+    /// 上次提交尚未经围栏确认完成。true 时**不得**重录 cmd，也不得销毁这套
+    /// 资源；下一次读回 / Drop 会先等该围栏（有上限），再继续。
+    busy: bool,
+}
+
+impl CachedStaging {
+    /// 所有对象都在 `Surface::drop` / `resize` / 足迹变大时销毁。
+    /// 调用方必须先保证 `fence` 已发信号（见 `busy`）。
+    fn destroy(self, device: &ash::Device, command_pool: vk::CommandPool) {
+        unsafe {
+            device.destroy_fence(self.fence, None);
+            device.free_command_buffers(command_pool, &[self.cmd]);
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
 
 // ─────────────────────────── 验证层（ZEPHYRA_VK_DEBUG=1） ───────────────────────────
 
@@ -268,7 +612,21 @@ pub struct Surface {
     pub(crate) format: vk::Format,
     pub(crate) extent: (u32, u32),
     pub(crate) present_mode: vk::PresentModeKHR,
+    /// `Resized(0,0)` 期间为 true：没有可用的交换链图，禁止 acquire / present。
+    /// 旧交换链句柄仍被持有（对称地在恢复时销毁），所以 Drop 不会重复释放。
+    suspended: bool,
+    /// 等待所属代次围栏后再销毁的旧交换链。resize 时必须先把它从字段里摘掉，
+    /// 再入队 —— 否则 Drop 会二次销毁同一个句柄。
+    retired_swapchains: GenerationRetire<vk::SwapchainKHR>,
     pub(crate) device_dead: bool,
+    /// WP4：`acquire()` 租出的信号量池。容量为图像数 + [`ACQUIRE_SEMAPHORE_SLACK`]。
+    /// `Drop` 时没有 `&Device` 可用，故用 `Mutex` 做内部可变性（`Surface` 的办法都是 `&self`）。
+    acquire_pool: Mutex<ReusablePool<vk::Semaphore>>,
+    /// WP4：跨捕获复用的读回 staging（buffer + memory + cmd + fence）。
+    staging: Mutex<Option<CachedStaging>>,
+    /// WP4：释放池对象用的裸设备句柄 / 命令池（`Drop` 里拿不到 `&Device`）。
+    ash_device: ash::Device,
+    command_pool: vk::CommandPool,
 }
 
 impl fmt::Debug for Surface {
@@ -283,12 +641,57 @@ impl fmt::Debug for Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        // WP4：先释放池对象，再拆交换链 / surface。池只销毁自己持有的空闲
+        // 信号量；租出未归还的属于调用方（见 `ReusablePool` 文档）。
+        {
+            let mut guard = self
+                .staging
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut safe_to_destroy = true;
+            if let Some(s) = guard.as_mut() {
+                // 读回有自己的围栏；若上次提交还没确认完成，先等（有上限）。
+                // 等不到就放弃这套资源（进程退出时统一回收），绝不拿在途的
+                // buffer / cmd 去 vkDestroy*。
+                if s.busy {
+                    safe_to_destroy = unsafe {
+                        self.ash_device
+                            .wait_for_fences(&[s.fence], true, FENCE_WAIT_TIMEOUT_NS)
+                            .is_ok()
+                    };
+                    if safe_to_destroy {
+                        s.busy = false;
+                    }
+                }
+            }
+            if safe_to_destroy {
+                if let Some(staging) = guard.take() {
+                    staging.destroy(&self.ash_device, self.command_pool);
+                }
+            }
+        }
+        {
+            let mut pool = self
+                .acquire_pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let device = self.ash_device.clone();
+            pool.drain_idle(|sem| unsafe { device.destroy_semaphore(sem, None) });
+        }
         // ⚠ 必须先于 `Device` 析构：`HostWindow` 里 `surface` 声明在共享设备之前
         // （字段按声明顺序析构）。顺序反了就是「拿已销毁的 instance 去 destroy」。
         unsafe {
+            // 延迟队列里的旧交换链：正常路径由宿主在围栏确认后 drain 掉，
+            // 这里是兜底（例如 surface 单独析构）。先队列、后当前句柄，
+            // 每个句柄只会被销毁一次（resize 时已经从字段里摘掉）。
+            let khr = &self.khr_swapchain;
+            self.retired_swapchains
+                .drain_all(|sc| khr.destroy_swapchain(sc, None));
             if self.swapchain != vk::SwapchainKHR::null() {
-                self.khr_swapchain.destroy_swapchain(self.swapchain, None);
+                khr.destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
             }
+            self.images.clear();
             if self.surface != vk::SurfaceKHR::null() {
                 self.khr_surface.destroy_surface(self.surface, None);
             }
@@ -695,6 +1098,8 @@ impl Surface {
             })?;
         let images = unsafe { device.khr_swapchain.get_swapchain_images(swapchain) }
             .map_err(|e| SurfaceError::new("get_swapchain_images", e.to_string()))?;
+        // WP4：池容量按实际图像数定，并留一点 in-flight 余量。
+        let semaphore_capacity = images.len().saturating_add(ACQUIRE_SEMAPHORE_SLACK).max(1);
 
         Ok(Self {
             khr_surface: ash::extensions::khr::Surface::new(&device.entry, &device.instance),
@@ -705,23 +1110,54 @@ impl Surface {
             format,
             extent: (w, h),
             present_mode: vk::PresentModeKHR::FIFO,
+            suspended: false,
+            retired_swapchains: GenerationRetire::new(),
             device_dead: false,
+            acquire_pool: Mutex::new(ReusablePool::new(semaphore_capacity)),
+            staging: Mutex::new(None),
+            ash_device: device.device.clone(),
+            command_pool: device.command_pool,
         })
     }
 
     /// 重新创建 swapchain（窗口 resize 后调用）。
-    pub fn resize(&mut self, device: &Device, window: &Window) -> Result<(), SurfaceError> {
-        // 销毁旧 swapchain。
-        unsafe {
-            self.khr_swapchain.destroy_swapchain(self.swapchain, None);
-        }
+    ///
+    /// `safe_after` 是「最近一次提交」的代次：`Some(g)` 表示第 `g` 次提交的围栏
+    /// 尚未确认发信号，旧交换链必须延迟到那之后才能销毁；`None` 表示没有在途
+    /// 提交，可以立刻销毁。宿主负责在围栏确认后调用
+    /// [`Surface::retire_swapchains_through`]。
+    pub(crate) fn resize_with_retire(
+        &mut self,
+        device: &Device,
+        window: &Window,
+        safe_after: Option<u64>,
+    ) -> Result<(), SurfaceError> {
+        // ⚠ 0×0 必须在任何销毁之前处理。最小化时旧交换链仍可能被上一次提交
+        // 引用，而且恢复时还要用它做 create 的 oldSwapchain 参考 —— 这里既不
+        // 销毁、也不清空字段，只把 surface 标记为挂起（acquire 直接报错）。
         let (w, h) = {
             let s = window.inner_size();
             (s.width, s.height)
         };
         if w == 0 || h == 0 {
+            self.suspended = true;
             return Ok(());
         }
+
+        // 先把旧句柄从字段里摘掉，再入延迟队列（或立即销毁）。顺序反了就是
+        // 「字段还持有已销毁句柄」→ Drop 二次释放 + present 用悬垂图。
+        let old = std::mem::replace(&mut self.swapchain, vk::SwapchainKHR::null());
+        self.images.clear();
+        if old != vk::SwapchainKHR::null() {
+            let khr = &self.khr_swapchain;
+            match safe_after {
+                Some(gen) => self
+                    .retired_swapchains
+                    .defer(gen, old, |sc| unsafe { khr.destroy_swapchain(sc, None) }),
+                None => unsafe { khr.destroy_swapchain(old, None) },
+            }
+        }
+
         let caps = unsafe {
             self.khr_surface
                 .get_physical_device_surface_capabilities(device.physical, self.surface)
@@ -759,26 +1195,153 @@ impl Surface {
         .map_err(|e| SurfaceError::new("vkCreateSwapchainKHR", e.to_string()))?;
         self.images = unsafe { self.khr_swapchain.get_swapchain_images(self.swapchain) }
             .map_err(|e| SurfaceError::new("get_swapchain_images", e.to_string()))?;
+        self.suspended = false;
+
+        // WP4：图像数可能变化 → 收缩 acquire 池；读回 staging 与视口绑定，
+        // resize 时一并销毁，下一捕获按新足迹重建。busy 的 staging 仍被上次
+        // 提交引用，留在池里等下一次读回 / Drop 先等围栏再回收。
+        let capacity = self
+            .images
+            .len()
+            .saturating_add(ACQUIRE_SEMAPHORE_SLACK)
+            .max(1);
+        {
+            let mut pool = self
+                .acquire_pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dev = self.ash_device.clone();
+            pool.set_capacity(capacity, |sem| unsafe { dev.destroy_semaphore(sem, None) });
+        }
+        {
+            let mut guard = self
+                .staging
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !guard.as_ref().is_some_and(|s| s.busy) {
+                if let Some(staging) = guard.take() {
+                    staging.destroy(&self.ash_device, self.command_pool);
+                }
+            }
+        }
         Ok(())
     }
 
+    /// 兼容入口：没有在途提交时立即销毁旧交换链。
+    pub fn resize(&mut self, device: &Device, window: &Window) -> Result<(), SurfaceError> {
+        self.resize_with_retire(device, window, None)
+    }
+
+    /// 0×0 resize 期间为 true：没有可呈现 / 读回的交换链图。
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// 第 `generation` 次提交的围栏已确认发信号：销毁所有依赖代次 ≤ 它的旧交换链。
+    pub(crate) fn retire_swapchains_through(&mut self, generation: u64) {
+        let khr = &self.khr_swapchain;
+        self.retired_swapchains
+            .drain_through(generation, |sc| unsafe { khr.destroy_swapchain(sc, None) });
+    }
+
+    /// 停机兜底：调用方必须先等过相关围栏。
+    pub(crate) fn retire_swapchains_all(&mut self) {
+        let khr = &self.khr_swapchain;
+        // SAFETY: 句柄来自已退役但仍有效的交换链，调用方已等待相关围栏；khr 借用自本 surface 的激活实例。
+        self.retired_swapchains
+            .drain_all(|sc| unsafe { khr.destroy_swapchain(sc, None) });
+    }
+
+    /// 围栏等待失败时的安全降级：放弃本 surface 的全部 GPU 句柄所有权。
+    ///
+    /// 此时提交可能仍在执行；销毁任何句柄都会 use-after-free。设备是进程级
+    /// `OnceLock`，进程退出时统一回收，所以这里只清空字段，不做 `vkDestroy*`。
+    pub(crate) fn abandon_gpu_handles(&mut self) {
+        self.retired_swapchains.drain_all(|_| {});
+        self.swapchain = vk::SwapchainKHR::null();
+        self.images.clear();
+        if let Some(staging) = self
+            .staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = staging; // 有意泄漏：其 cmd / buffer 可能仍在途
+        }
+        let mut pool = self
+            .acquire_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.drain_idle(|_| {});
+    }
+
     /// 取得下一张交换链图并等待 acquire fence。
+    ///
+    /// WP4：信号量从有界池里租，不再每次 `create_semaphore`。租出的句柄归调用方，
+    /// **必须**在消费它的 present 之后调用 [`Surface::return_acquire_semaphore`]
+    /// 归还；否则池会为了维持 in-flight 而不断新建（等价于原来的泄漏）。
     pub fn acquire(&self, device: &Device) -> Result<(u32, vk::Semaphore), SurfaceError> {
-        let sem = unsafe {
-            device
-                .device
-                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        // 0×0 resize 期间没有可呈现的图；此时 acquire 会返回 out-of-date 并
+        // 让宿主拿旧 image_idx 去 present。显式拒绝，宿主直接跳过本帧。
+        if self.suspended {
+            return Err(SurfaceError::new("swapchain", "surface suspended (0x0)"));
         }
-        .map_err(|e| SurfaceError::new("create semaphore", e.to_string()))?;
-        let (idx, _) = unsafe {
-            self.khr_swapchain
-                .acquire_next_image(self.swapchain, u64::MAX, sem, vk::Fence::null())
+        let sem = {
+            let mut pool = self
+                .acquire_pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pool.try_lease(|| {
+                unsafe {
+                    device
+                        .device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                }
+                .map_err(|e| SurfaceError::new("create semaphore", e.to_string()))
+            })?
+        };
+        match unsafe {
+            self.khr_swapchain.acquire_next_image(
+                self.swapchain,
+                FENCE_WAIT_TIMEOUT_NS,
+                sem,
+                vk::Fence::null(),
+            )
+        } {
+            Ok((idx, _)) => Ok((idx, sem)),
+            Err(e) => {
+                // acquire 失败时信号量仍然有效且未被使用：立刻归还，避免
+                // 一次瞬时（如 out-of-date）错误就永久丢掉一个池对象。
+                self.return_acquire_semaphore(sem);
+                Err(SurfaceError::new("acquire_next_image", e.to_string()))
+            }
         }
-        .map_err(|e| SurfaceError::new("acquire_next_image", e.to_string()))?;
-        Ok((idx, sem))
+    }
+
+    /// 归还 [`Surface::acquire`] 租出的信号量。
+    ///
+    /// 调用方应在 `submit_and_present` 之后调用（`wait_sem` 已被提交消费）。
+    /// 池容量内则留在池中供下次 `acquire` 复用，超出容量则立即销毁 ——
+    /// 因此稳态下 live 数 ≤ 图像数 + `ACQUIRE_SEMAPHORE_SLACK`。
+    ///
+    /// 宿主侧已在 `host.rs` 的 `present()` 里接线：`queue_submit` / `queue_present`
+    /// 之后归还；acquire、取帧缓冲、提交失败等早退路径也会立即归还，避免一次
+    /// 瞬时错误就永久丢掉一个池对象。
+    pub fn return_acquire_semaphore(&self, semaphore: vk::Semaphore) {
+        let mut pool = self
+            .acquire_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.release(semaphore, |sem| unsafe {
+            self.ash_device.destroy_semaphore(sem, None);
+        });
     }
 
     /// 提交命令缓冲并 present。
+    ///
+    /// ⚠ 任何一步失败都直接返回 Err：提交失败时围栏**不会**发信号，继续
+    /// `wait_for_fences(u64::MAX)` 就是永久挂起；等待失败时也不能假定 cmd 已
+    /// 可复用。调用方据此进入降级态，不要重录同一条命令缓冲。
     pub fn submit_and_present(
         &self,
         device: &Device,
@@ -788,8 +1351,14 @@ impl Surface {
         image_idx: u32,
         fence: vk::Fence,
     ) -> Result<(), SurfaceError> {
+        if self.suspended {
+            return Err(SurfaceError::new("swapchain", "surface suspended (0x0)"));
+        }
         unsafe {
-            device.device.reset_fences(&[fence]).ok();
+            device
+                .device
+                .reset_fences(&[fence])
+                .map_err(|e| SurfaceError::new("reset_fences", e.to_string()))?;
             device
                 .device
                 .queue_submit(
@@ -802,8 +1371,11 @@ impl Surface {
                         .build()],
                     fence,
                 )
-                .ok();
-            device.device.wait_for_fences(&[fence], true, u64::MAX).ok();
+                .map_err(|e| SurfaceError::new("queue_submit", e.to_string()))?;
+            device
+                .device
+                .wait_for_fences(&[fence], true, FENCE_WAIT_TIMEOUT_NS)
+                .map_err(|e| SurfaceError::new("wait_for_fences", e.to_string()))?;
             self.khr_swapchain
                 .queue_present(
                     device.queue,
@@ -813,7 +1385,7 @@ impl Surface {
                         .image_indices(&[image_idx])
                         .build(),
                 )
-                .ok();
+                .map_err(|e| SurfaceError::new("queue_present", e.to_string()))?;
         }
         Ok(())
     }
@@ -822,6 +1394,9 @@ impl Surface {
     ///
     /// 与 D3D12 那份「MSAA 再 resolve 一次」同构：这里读的是**交换链图**，
     /// 而它只在 `PRESENT_SRC` 布局下可读 —— 所以先转到 `TRANSFER_SRC` 再拷。
+    ///
+    /// WP4：buffer / memory / command buffer / fence 跨捕获复用；足迹不变时
+    /// 零分配。布局往返的两道 barrier 每次捕获都重新发出（见 `readback_barriers`）。
     pub fn read_back(
         &self,
         device: &Device,
@@ -830,47 +1405,102 @@ impl Surface {
         h: u32,
     ) -> Result<Vec<u8>, SurfaceError> {
         let byte_len = (w * h * 4) as vk::DeviceSize;
-        let buffer = unsafe {
-            device.device.create_buffer(
-                &vk::BufferCreateInfo::builder()
-                    .size(byte_len)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .build(),
-                None,
-            )
-        }
-        .map_err(|e| SurfaceError::new("readback buffer", e.to_string()))?;
-        let breq = unsafe { device.device.get_buffer_memory_requirements(buffer) };
-        let bmem = unsafe {
-            device.device.allocate_memory(
-                &vk::MemoryAllocateInfo::builder()
-                    .allocation_size(breq.size)
-                    .memory_type_index(pick_type(
-                        &device.instance,
-                        device.physical,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )?)
-                    .build(),
-                None,
-            )
-        }
-        .map_err(|e| SurfaceError::new("readback memory", e.to_string()))?;
-        unsafe { device.device.bind_buffer_memory(buffer, bmem, 0) }.ok();
+        let mut guard = self
+            .staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let cmd = unsafe {
-            device.device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::builder()
-                    .command_pool(device.command_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1)
-                    .build(),
-            )
+        // 上次提交若失败在等待上，busy 会保持 true。此时绝不重录那条 cmd，
+        // 先（有上限地）等它的围栏；超时则直接报错，不复用、不销毁。
+        if let Some(s) = guard.as_mut() {
+            if s.busy {
+                unsafe {
+                    device
+                        .device
+                        .wait_for_fences(&[s.fence], true, FENCE_WAIT_TIMEOUT_NS)
+                        .map_err(|e| SurfaceError::new("readback fence", e.to_string()))?;
+                }
+                s.busy = false;
+            }
         }
-        .map_err(|e| SurfaceError::new("readback cmd", e.to_string()))?[0];
 
+        if let StagingDecision::Allocate { footprint } =
+            staging_decision(guard.as_ref().map(|s| s.footprint), w, h)
+        {
+            // 足迹变大（或首次捕获）：先销毁旧的一套，再按新足迹分配。
+            if let Some(old) = guard.take() {
+                old.destroy(&device.device, device.command_pool);
+            }
+            let buffer = unsafe {
+                device.device.create_buffer(
+                    &vk::BufferCreateInfo::builder()
+                        .size(footprint.byte_width)
+                        .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .build(),
+                    None,
+                )
+            }
+            .map_err(|e| SurfaceError::new("readback buffer", e.to_string()))?;
+            let breq = unsafe { device.device.get_buffer_memory_requirements(buffer) };
+            let bmem = unsafe {
+                device.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::builder()
+                        .allocation_size(breq.size)
+                        .memory_type_index(pick_type(
+                            &device.instance,
+                            device.physical,
+                            vk::MemoryPropertyFlags::HOST_VISIBLE
+                                | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        )?)
+                        .build(),
+                    None,
+                )
+            }
+            .map_err(|e| SurfaceError::new("readback memory", e.to_string()))?;
+            unsafe { device.device.bind_buffer_memory(buffer, bmem, 0) }
+                .map_err(|e| SurfaceError::new("readback bind", e.to_string()))?;
+            // 命令缓冲来自 Device 的一次性命令池，只在新建 staging 时分配一次。
+            let cmd = unsafe {
+                device.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::builder()
+                        .command_pool(device.command_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1)
+                        .build(),
+                )
+            }
+            .map_err(|e| SurfaceError::new("readback cmd", e.to_string()))?[0];
+            let fence = unsafe {
+                device
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            }
+            .map_err(|e| SurfaceError::new("readback fence", e.to_string()))?;
+            *guard = Some(CachedStaging {
+                buffer,
+                memory: bmem,
+                cmd,
+                fence,
+                footprint,
+                busy: false,
+            });
+        }
+
+        // 复制出裸句柄，避免录制期间一直占用 guard 的可变借用。
+        let (cmd, fence, memory, buffer) = {
+            let s = guard.as_ref().expect("staging ready");
+            (s.cmd, s.fence, s.memory, s.buffer)
+        };
+        let copy = copy_extent(w, h);
+        // 两道 barrier 每次都录：复用 staging 不改变图布局的往返要求。
+        let (to_transfer, to_present) = readback_barriers(image);
         unsafe {
+            // fence 跨捕获复用：每次提交前必须重置（仅在确认上一次已完成后）。
+            device
+                .device
+                .reset_fences(&[fence])
+                .map_err(|e| SurfaceError::new("readback reset_fences", e.to_string()))?;
             device
                 .device
                 .begin_command_buffer(
@@ -879,24 +1509,8 @@ impl Surface {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
                         .build(),
                 )
-                .ok();
+                .map_err(|e| SurfaceError::new("readback begin_cmd", e.to_string()))?;
             // swapchain 图当前在 PRESENT_SRC；转到 TRANSFER_SRC 才能拷。
-            let bar = vk::ImageMemoryBarrier::builder()
-                .src_access_mask(vk::AccessFlags::MEMORY_READ)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .build();
             device.device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
@@ -904,7 +1518,7 @@ impl Surface {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &[bar],
+                &[to_transfer],
             );
             device.device.cmd_copy_image_to_buffer(
                 cmd,
@@ -912,6 +1526,9 @@ impl Surface {
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 buffer,
                 &[vk::BufferImageCopy::builder()
+                    .buffer_offset(0)
+                    .buffer_row_length(copy.buffer_row_length)
+                    .buffer_image_height(copy.buffer_image_height)
                     .image_subresource(
                         vk::ImageSubresourceLayers::builder()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -920,32 +1537,14 @@ impl Surface {
                             .build(),
                     )
                     .image_extent(vk::Extent3D {
-                        width: w,
-                        height: h,
+                        width: copy.width,
+                        height: copy.height,
                         depth: 1,
                     })
                     .build()],
             );
             // ⚠ 拷完必须转回 PRESENT_SRC：调用方紧接着要 present，而布局回不去
             // 的话后续 present 是非法状态。漏掉的症状是「第一次 dump 后窗口黑屏」。
-            let sub = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let back = vk::ImageMemoryBarrier::builder()
-                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ)
-                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .subresource_range(sub)
-                .build();
-            let backs = [back];
             device.device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
@@ -953,17 +1552,12 @@ impl Surface {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &backs,
+                &[to_present],
             );
-            device.device.end_command_buffer(cmd).ok();
-        }
-        let fence = unsafe {
             device
                 .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-        }
-        .map_err(|e| SurfaceError::new("readback fence", e.to_string()))?;
-        unsafe {
+                .end_command_buffer(cmd)
+                .map_err(|e| SurfaceError::new("readback end_cmd", e.to_string()))?;
             device
                 .device
                 .queue_submit(
@@ -971,27 +1565,26 @@ impl Surface {
                     &[vk::SubmitInfo::builder().command_buffers(&[cmd]).build()],
                     fence,
                 )
-                .ok();
-            device.device.wait_for_fences(&[fence], true, u64::MAX).ok();
+                .map_err(|e| SurfaceError::new("readback queue_submit", e.to_string()))?;
+            // 提交成功 → 这条 cmd 正在被 GPU 使用，标记为 busy；等待失败时
+            // 保持 busy，下一次读回会先等围栏，绝不重录在途命令缓冲。
+            guard.as_mut().expect("staging ready").busy = true;
+            device
+                .device
+                .wait_for_fences(&[fence], true, FENCE_WAIT_TIMEOUT_NS)
+                .map_err(|e| SurfaceError::new("readback wait_for_fences", e.to_string()))?;
+            guard.as_mut().expect("staging ready").busy = false;
         }
         let ptr = unsafe {
             device
                 .device
-                .map_memory(bmem, 0, byte_len, vk::MemoryMapFlags::empty())
+                .map_memory(memory, 0, byte_len, vk::MemoryMapFlags::empty())
         }
         .map_err(|e| SurfaceError::new("map_memory", e.to_string()))?;
         let data =
             unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len as usize) }.to_vec();
-        // 清理（读回是一次性的，每次都建/销）。
-        unsafe {
-            device.device.unmap_memory(bmem);
-            device.device.destroy_fence(fence, None);
-            device
-                .device
-                .free_command_buffers(device.command_pool, &[cmd]);
-            device.device.destroy_buffer(buffer, None);
-            device.device.free_memory(bmem, None);
-        }
+        // WP4：不释放 —— buffer / memory / cmd / fence 留在池里供下次捕获复用。
+        unsafe { device.device.unmap_memory(memory) };
         Ok(data)
     }
 }
@@ -1122,5 +1715,270 @@ fn pick_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeA
         vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED
     } else {
         vk::CompositeAlphaFlagsKHR::INHERIT
+    }
+}
+
+// ─────────────────────────── WP4 单测（无 GPU / 确定性） ───────────────────────────
+//
+// 这里只测状态机与纯决策函数，不碰任何 Vulkan 调用。`reusable_pool` 用假句柄
+// （usize）+ 计数闭包，因此「创建/销毁次数」可以精确断言。
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    // ── readback_can_reuse：与 D3D12 真值表逐位一致 ──
+
+    /// 来自线上复现的精确足迹：1400x800 时 `pitch * (h - 1) + width * 4`
+    /// = 4,505,568 字节，而不是 `pitch * h` = 4,505,600。用后者判断会每次
+    /// 都否定缓存，退化成每次捕获都分配。
+    #[test]
+    fn readback_can_reuse_exact_footprint() {
+        assert!(readback_can_reuse(5632, 4_505_568, 5632, 1400, 800));
+    }
+
+    #[test]
+    fn readback_can_reuse_smaller_viewport() {
+        assert!(readback_can_reuse(5632, 4_505_568, 4096, 800, 600));
+    }
+
+    #[test]
+    fn readback_rejects_grown_viewport() {
+        assert!(!readback_can_reuse(4096, 2_458_624, 5632, 1400, 800));
+        assert!(!readback_can_reuse(5632, 4_505_568, 5632, 1400, 900));
+    }
+
+    /// 假分配器：只记录 create_buffer / allocate_memory / create_fence 的次数，
+    /// 对应 `read_back()` 里唯一的三处分配点。
+    #[derive(Default)]
+    struct FakeStagingAllocator {
+        create_buffer: usize,
+        allocate_memory: usize,
+        create_fence: usize,
+    }
+
+    impl FakeStagingAllocator {
+        /// 返回 `true` 表示复用了缓存，`false` 表示分配了一套新的。
+        fn capture(&mut self, cached: &mut Option<StagingFootprint>, w: u32, h: u32) -> bool {
+            match staging_decision(*cached, w, h) {
+                StagingDecision::Reuse => true,
+                StagingDecision::Allocate { footprint } => {
+                    self.create_buffer += 1;
+                    self.allocate_memory += 1;
+                    self.create_fence += 1;
+                    *cached = Some(footprint);
+                    false
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn staging_pool_does_not_grow_on_equal_or_smaller_capture() {
+        let mut alloc = FakeStagingAllocator::default();
+        let mut cached = None;
+        // 预热：第一次必须分配。
+        assert!(!alloc.capture(&mut cached, 1400, 800));
+        // 12 次相等或更小的捕获：必须全部复用，0 次新分配。
+        for i in 0..12 {
+            let w = 1400 - (i % 3) * 200;
+            let h = 800 - (i % 4) * 100;
+            assert!(alloc.capture(&mut cached, w, h), "capture {i} 未复用缓存");
+        }
+        assert_eq!(alloc.create_buffer, 1);
+        assert_eq!(alloc.allocate_memory, 1);
+        assert_eq!(alloc.create_fence, 1);
+    }
+
+    #[test]
+    fn staging_pool_reallocates_only_when_viewport_grows() {
+        let mut alloc = FakeStagingAllocator::default();
+        let mut cached = None;
+        assert!(!alloc.capture(&mut cached, 800, 600));
+        let small = copy_extent(800, 600);
+        assert_eq!(small.byte_pitch(), 800 * 4);
+
+        // 视口变大：必须重新分配，并把新行距写进足迹与拷贝区。
+        assert!(!alloc.capture(&mut cached, 1400, 800));
+        let grown = copy_extent(1400, 800);
+        assert_eq!(grown.byte_pitch(), 1400 * 4);
+        assert_eq!(grown.width, 1400);
+        assert_eq!(grown.height, 800);
+        assert_eq!(cached.expect("足迹应更新").row_pitch, 1400 * 4);
+
+        // 之后同尺寸再次捕获：仍然复用。
+        assert!(alloc.capture(&mut cached, 1400, 800));
+        assert_eq!(alloc.create_buffer, 2);
+    }
+
+    #[test]
+    fn layout_is_restored_on_reuse() {
+        // 复用路径发出的仍是完整的一对 barrier：PRESENT_SRC → TRANSFER_SRC → PRESENT_SRC。
+        let image = vk::Image::from_raw(42);
+        let (to_transfer, to_present) = readback_barriers(image);
+        for barrier in [to_transfer, to_present] {
+            assert_eq!(barrier.image, image);
+            assert_eq!(
+                barrier.subresource_range.aspect_mask,
+                vk::ImageAspectFlags::COLOR
+            );
+            assert_eq!(barrier.subresource_range.level_count, 1);
+            assert_eq!(barrier.subresource_range.layer_count, 1);
+        }
+        assert_eq!(to_transfer.old_layout, vk::ImageLayout::PRESENT_SRC_KHR);
+        assert_eq!(
+            to_transfer.new_layout,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        );
+        assert_eq!(to_present.old_layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        assert_eq!(to_present.new_layout, vk::ImageLayout::PRESENT_SRC_KHR);
+    }
+
+    // ── ReusablePool：租 / 还 / 容量 / 重置 / 析构 ──
+
+    #[test]
+    fn semaphore_pool_reclaims_after_return() {
+        // N = 3 张图像 + 1 余量（ACQUIRE_SEMAPHORE_SLACK = 2，这里手动取 4 作上限）。
+        let mut pool = ReusablePool::<usize>::new(4);
+        let mut created = 0usize;
+        for _ in 0..100 {
+            let handle = pool.lease(|| {
+                created += 1;
+                created
+            });
+            assert_eq!(pool.leased(), 1);
+            pool.release(handle, |_| panic!("容量未满时不应销毁"));
+        }
+        assert_eq!(created, 1, "100 次循环只应创建 1 个信号量");
+        assert!(pool.live() <= 4);
+        assert_eq!(pool.live(), 1);
+        assert_eq!(pool.idle(), 1);
+        assert_eq!(pool.leased(), 0);
+    }
+
+    #[test]
+    fn semaphore_pool_bounds_live_count_and_destroys_excess_returns() {
+        let mut pool = ReusablePool::<usize>::new(3);
+        // 8 个并发 in-flight：池来不及复用，只能全部新建。
+        for h in 1..=8usize {
+            assert_eq!(pool.try_lease(|| Ok::<usize, ()>(h)).unwrap(), h);
+        }
+        assert_eq!(pool.live(), 8);
+        assert_eq!(pool.leased(), 8);
+
+        let mut destroyed = Vec::new();
+        for h in 1..=8usize {
+            pool.release(h, |x| destroyed.push(x));
+        }
+        assert_eq!(pool.idle(), 3, "只保留容量内的空闲对象");
+        assert_eq!(pool.live(), 3, "live 数被容量封顶");
+        assert_eq!(destroyed, vec![4, 5, 6, 7, 8]);
+        assert_eq!(pool.leased(), 0);
+    }
+
+    #[test]
+    fn semaphore_pool_reset_and_drop_release_idle_only() {
+        let mut pool = ReusablePool::<usize>::new(4);
+        let a = pool.lease(|| 1);
+        let b = pool.lease(|| 2);
+        pool.release(a, |_| panic!());
+        pool.release(b, |_| panic!());
+        assert_eq!(pool.live(), 2);
+
+        // `drain_idle`（Drop 路径）：销毁全部空闲对象，租出的不受影响。
+        let mut drained = Vec::new();
+        pool.drain_idle(|h| drained.push(h));
+        assert_eq!(drained, vec![1, 2]);
+        assert_eq!((pool.live(), pool.idle(), pool.leased()), (0, 0, 0));
+
+        // `set_capacity`（resize 路径）：收缩上限并销毁超出的空闲对象。
+        let x = pool.lease(|| 10);
+        let y = pool.lease(|| 11);
+        pool.release(x, |_| panic!());
+        pool.release(y, |_| panic!());
+        let mut shrunk = Vec::new();
+        pool.set_capacity(1, |h| shrunk.push(h));
+        assert_eq!(pool.capacity(), 1);
+        assert_eq!(pool.idle(), 1);
+        assert_eq!(shrunk.len(), 1);
+        assert_eq!(pool.live(), 1);
+    }
+
+    #[test]
+    fn semaphore_pool_zero_capacity_never_retains() {
+        let mut pool = ReusablePool::<usize>::new(0);
+        let handle = pool.lease(|| 7);
+        let mut destroyed = Vec::new();
+        pool.release(handle, |h| destroyed.push(h));
+        assert_eq!(destroyed, vec![7]);
+        assert_eq!((pool.live(), pool.idle(), pool.leased()), (0, 0, 0));
+    }
+
+    // ── GenerationRetire：按提交代次延迟销毁（CPU 侧确定性单测） ──
+
+    /// 销毁必须等对应代次的围栏：晚于它的代次先完成，不能提前回收。
+    #[test]
+    fn retire_queue_only_destroys_generations_through_the_confirmed_one() {
+        let mut q = GenerationRetire::<u64>::new();
+        q.defer(7, 70, |_| panic!("gen 7 的围栏还没确认"));
+        q.defer(9, 90, |_| panic!("gen 9 的围栏还没确认"));
+        q.defer(11, 110, |_| panic!("gen 11 的围栏还没确认"));
+        assert_eq!(q.len(), 3);
+
+        let mut destroyed = Vec::new();
+        // 先确认第 6 代：低于所有已 defer 的代次（7/9/11），因此没有任何条目可回收。
+        assert!(q.drain_through(6, |h| destroyed.push(h)).is_empty());
+        assert_eq!(q.len(), 3);
+
+        // 第 10 代确认：回收 gen 7 + gen 9，保留 gen 11。
+        assert_eq!(q.drain_through(10, |h| destroyed.push(h)), vec![7, 9]);
+        assert_eq!(destroyed, vec![70, 90]);
+        assert_eq!(q.len(), 1);
+
+        // 倒退 / 重复调用必须是空操作（幂等），不能重复销毁同一句柄。
+        assert!(q.drain_through(8, |h| destroyed.push(h)).is_empty());
+        assert!(q.drain_through(10, |h| destroyed.push(h)).is_empty());
+        assert_eq!(destroyed, vec![70, 90]);
+        assert_eq!(q.len(), 1);
+
+        assert_eq!(q.drain_through(11, |h| destroyed.push(h)), vec![11]);
+        assert_eq!(destroyed, vec![70, 90, 110]);
+        assert!(q.is_empty());
+        assert_eq!(q.retired_through(), Some(11));
+    }
+
+    /// 已确认完成的代次再 defer：立即销毁，不入队（否则永远等不到 drain）。
+    #[test]
+    fn retire_queue_defers_completed_generation_immediately() {
+        let mut q = GenerationRetire::<u64>::new();
+        q.drain_through(5, |_| {});
+        let mut destroyed = Vec::new();
+        q.defer(5, 55, |h| destroyed.push(h));
+        q.defer(4, 44, |h| destroyed.push(h));
+        assert_eq!(destroyed, vec![55, 44]);
+        assert!(q.is_empty());
+
+        // 更新的代次仍要排队。
+        q.defer(6, 66, |h| destroyed.push(h));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.drain_through(6, |h| destroyed.push(h)), vec![6]);
+        assert_eq!(destroyed, vec![55, 44, 66]);
+    }
+
+    /// 错误路径：围栏没确认就不回收；后续确认后仍可完整回收，句柄一个不少。
+    #[test]
+    fn retire_queue_survives_failed_wait_and_drains_all_on_shutdown() {
+        let mut q = GenerationRetire::<u64>::new();
+        for g in [3u64, 1, 2] {
+            q.defer(g, g * 10, |_| panic!("围栏未确认就销毁"));
+        }
+        // 模拟一次失败的 wait：什么都不做，资源继续活着。
+        assert_eq!(q.len(), 3);
+        let mut destroyed = Vec::new();
+        assert_eq!(q.drain_all(|h| destroyed.push(h)), vec![3, 1, 2]);
+        destroyed.sort_unstable();
+        assert_eq!(destroyed, vec![10, 20, 30]);
+        assert!(q.is_empty());
     }
 }

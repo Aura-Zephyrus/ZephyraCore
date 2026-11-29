@@ -22,8 +22,9 @@
 //!
 //! # 为什么这一层住在 `zephyra-style` 而不是 `zephyra-core`
 //!
-//! core 的无外部依赖是硬门禁（`cargo tree -p zephyra-core --depth 1` 恰好两行：
-//! 自身与 `zephyra-vector`），所以 core **不能**依赖 `zephyra-bezier`。而 `anim`
+//! core 的外部依赖是硬门禁（`cargo tree -p zephyra-core --depth 1` 恰好出现三行：
+//! `zephyra-core` / `zephyra-vector` / `rayon`；`forbid(unsafe_code)` 不变——rayon 是安全依赖，
+//! 我们的源码仍零 unsafe），所以 core **不能**依赖 `zephyra-bezier`。而 `anim`
 //! 必须依赖它 —— 于是这条边落在 core 之上的纯 CPU 声明层。
 //!
 //! 顺带一提：从职责上它也属于这一层 —— `anim` 的产物是「档位」，而档位
@@ -138,23 +139,27 @@ pub enum Easing {
 impl Easing {
     /// 本曲线的控制点（`Linear` 为 `None`）。
     ///
-    /// # 为什么这条是**唯一**的真源
+    /// # 形状的**唯一**真源在 `zephyra-bezier`
     ///
     /// 以前控制点写在 [`Easing::at`] 的 `match` 里，于是"这条曲线长什么样"
     /// 只有一个地方能回答，而**外部无法查询**—— 想在界面上画出曲线预览、
     /// 或做逐点对照测试，都只能把它复制一份，那必然漂移。
     ///
-    /// 现在形状由 [`Self::curve`] 单点定义，`at` 只负责求值。改形状只需改这一处。
+    /// 现在三条官方形状由 [`Bezier::direct`] / [`Bezier::point_to_point`] /
+    /// [`Bezier::soft_exit`] 在 bezier crate 单点定义（出处仍是官方动效表，
+    /// 改之前先改 `docs/developer/animation.md` §1）。本方法只把「官方档位」
+    /// 映射到那三条曲线，[`Self::at`] 只负责求值；**不要**在这里写
+    /// `Bezier::new(...)` 字面量。
     pub const fn curve(self) -> Option<Bezier> {
         match self {
             // 官方明确"线性"，不是省事 —— 对应原文。所以它没有控制点。
             Self::Linear => None,
             // 官方「直接入口 / 直接退出」cubic-bezier(0,0,0,1)
-            Self::Direct => Some(Bezier::new(0.0, 0.0, 0.0, 1.0)),
+            Self::Direct => Some(Bezier::direct()),
             // 官方「点到点」cubic-bezier(0.55,0.55,0,1)
-            Self::PointToPoint => Some(Bezier::new(0.55, 0.55, 0.0, 1.0)),
+            Self::PointToPoint => Some(Bezier::point_to_point()),
             // 官方「平缓退出」cubic-bezier(1,0,1,1)
-            Self::SoftExit => Some(Bezier::new(1.0, 0.0, 1.0, 1.0)),
+            Self::SoftExit => Some(Bezier::soft_exit()),
             // 应用层菜单曲线：iOS 风格连续流畅减速 0.22,1.0,0.36,1.0（见枚举文档）
             Self::AppleMenu => Some(Bezier::new(0.22, 1.0, 0.36, 1.0)),
         }
@@ -163,8 +168,12 @@ impl Easing {
     /// 曲线在 `t` 处的值（`t` 已夹到 0..1）。
     ///
     /// 线性直返 `t`（零误差、不迭代）；其余交给 [`Self::curve`] 的求值。
+    ///
+    /// 非有限输入的方向与 [`Bezier::at`] 一致：`+∞` ⇒ 1（动画已结束），
+    /// `-∞` / `NaN` ⇒ 0。所以这里只挡 `NaN`（`clamp` 遇 NaN 会返回 NaN），
+    /// ±∞ 交给 `clamp` / `Bezier::at` 夹到端点。
     pub fn at(self, t: f32) -> f32 {
-        if !t.is_finite() {
+        if t.is_nan() {
             return 0.0;
         }
         match self.curve() {
@@ -178,16 +187,19 @@ impl Easing {
 ///
 /// `elapsed` 已夹满 `dur` 以上就算是 1.0 —— 这一步很关键：
 /// 动画的**任何**消费方都不必自己判"放完了没"，否则到处都会漏一次。
+/// `elapsed = +∞` 同义（远超终点 ⇒ 1）；`-∞` / `NaN` / 非正 ⇒ 从 0 开始。
 pub fn progress(elapsed: f32, dur: f32, easing: Easing) -> f32 {
     if !(dur.is_finite() && dur > 0.0) {
         // 时长非法时视为立即完成：返回 1 比返回 0 安全 ——
         // 0 会让动画永远不结束，而那通常表现为"停在初始外观"。
         return 1.0;
     }
-    let raw = if elapsed.is_finite() && elapsed > 0.0 {
-        elapsed / dur
-    } else {
+    // 只挡 NaN 与非正的有穷数；+∞ 必须原样传给 easing.at（见其文档），
+    // 写成 `is_finite()` 会把 +∞ 吞成 0，表现为"时钟坏了反而回到起点"。
+    let raw = if elapsed.is_nan() || elapsed <= 0.0 {
         0.0
+    } else {
+        elapsed / dur
     };
     easing.at(raw)
 }
@@ -220,6 +232,563 @@ pub fn step_with(p: f32, steps: u32) -> Option<u32> {
     Some(n.clamp(1, steps))
 }
 
+// ===========================================================================
+// 动画渲染缓存安全契约（ANIM-CACHE）
+// ===========================================================================
+//
+// 问题：缓存是「输入 → 结果」的映射，而动画的输入里**一定有时钟**。如果缓存
+// 键只看「静态外观输入」（样式类、主题、身份、图集 revision），那么同一份
+// 静态输入在两个不同相位上会命中同一条结果 —— 表现就是转圈停住、颜色不渐变、
+// 换主题后重放上一主题的帧、热重载后相位回不来。
+//
+// 本节的契约只有一条硬规矩：**任何可能随动画变化的结果，键里必须有 epoch
+// 与 phase，而且二者都不允许被量化掉**。epoch 覆盖「语义突变」（主题 / 悬停 /
+// 热重载 / 暂停后恢复 / replay），phase 覆盖「同一条时间线内的连续推进」。
+// 二者合起来构成 [`AnimCacheKey`]；[`NoCrossPhaseCache`] 只接受精确相等的键，
+// [`AnimationOracle`] 每帧把缓存结果与全量重算逐字节对照。
+
+use std::collections::VecDeque;
+
+/// 动画世代。任何让时间线「不再是原来那条」的事件都必须 +1。
+///
+/// 与 `Node::epoch` 的区别：节点世代描述 DOM/样式输入的突变，动画世代描述
+/// **同一节点上时间线的突变**。换主题、replay、reload、pause→resume 都不会
+/// 改变 DOM 身份，却必须让旧帧失效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct AnimEpoch(u64);
+
+impl AnimEpoch {
+    /// 起点。
+    pub const ZERO: Self = Self(0);
+
+    /// 从原始计数构造（测试 / 宿主已有世代时）。
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// 原始计数。
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// 递增一代。u64 回绕在本框架寿命内不可达，仍用饱和加法避免 0 碰撞。
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+/// 动画相位：时间线的**精确**位置，不是样式档位。
+///
+/// `step` 给声明层发分类名用，但**绝不能只拿 step 当缓存键**：同一档里
+/// progress 仍连续变化，拿 step 当键会把 60 帧压成 8 帧，正是"动画冻结"
+/// 的典型成因。所以键同时保存 tick 与 progress 的 f32 位型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnimPhase {
+    tick: u64,
+    progress_bits: u32,
+    step: u16,
+}
+
+impl AnimPhase {
+    /// 静止相位（tick 0、progress +0.0、无档位）。
+    pub const ZERO: Self = Self {
+        tick: 0,
+        progress_bits: 0,
+        step: 0,
+    };
+
+    /// 由帧计数与 progress 构造。`steps` 只影响档位，不影响键的精度。
+    pub fn new(tick: u64, progress: f32, steps: u32) -> Self {
+        let finite = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            tick,
+            progress_bits: finite.to_bits(),
+            step: step_with(finite, steps.max(1)).unwrap_or(0) as u16,
+        }
+    }
+
+    /// 本相位所在的帧序号。
+    pub const fn tick(self) -> u64 {
+        self.tick
+    }
+
+    /// 量化档位（只给分类名用，不参与相等性的简化）。
+    pub const fn step(self) -> u16 {
+        self.step
+    }
+
+    /// progress 的位型（保证 +0/-0 与相邻浮点值都不串位）。
+    pub const fn progress_bits(self) -> u32 {
+        self.progress_bits
+    }
+}
+
+/// 易变输入指纹。FNV-1a 64，稳定跨构建，不依赖 `DefaultHasher` 的种子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct VolatileFingerprint(u64);
+
+impl VolatileFingerprint {
+    /// 起始种子（与 core 的 FNV 族保持一致）。
+    const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+    fn mix(h: u64, bytes: impl Iterator<Item = u8>) -> u64 {
+        let mut h = h;
+        for b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// 用一组 `(属性名, 位型)` 算指纹；顺序参与哈希。
+    pub fn from_bits(entries: &[(&'static str, u64)]) -> Self {
+        let mut h = Self::SEED;
+        for (name, bits) in entries {
+            h = Self::mix(h, name.as_bytes().iter().copied());
+            h ^= 0xff;
+            h = Self::mix(h, bits.to_le_bytes().iter().copied());
+            h = Self::mix(h, [0xffu8].iter().copied());
+        }
+        Self(h)
+    }
+
+    /// 浮点便捷入口：按位比较，避免 NaN 被 `PartialEq` 吞掉。
+    pub fn from_floats(entries: &[(&'static str, f32)]) -> Self {
+        let bits: Vec<(&'static str, u64)> = entries
+            .iter()
+            .map(|(name, value)| (*name, value.to_bits() as u64))
+            .collect();
+        Self::from_bits(&bits)
+    }
+
+    /// 原始 64 位值。
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// 会随动画变化的属性。全部标为 volatile：它们的值不允许从跨帧缓存读取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimatedProperty {
+    /// 不透明度（淡入淡出）。
+    Opacity,
+    /// 颜色 / 笔刷（主题切换与颜色动画）。
+    Color,
+    /// 位移（入场滑动、spinner 轨道）。
+    Translate,
+    /// 缩放（press-scale）。
+    Scale,
+    /// 旋转（spinner）。
+    Rotate,
+    /// 动画进度本身（`animation-progress`）。
+    Progress,
+    /// 路径形变（morph / check-draw）。
+    Path,
+}
+
+impl AnimatedProperty {
+    /// 所有动画属性；新增属性时必须同步这里，门禁才能发现漏标。
+    pub const ALL: [Self; 7] = [
+        Self::Opacity,
+        Self::Color,
+        Self::Translate,
+        Self::Scale,
+        Self::Rotate,
+        Self::Progress,
+        Self::Path,
+    ];
+
+    /// 无例外：动画属性一律易变。
+    pub const fn is_volatile(self) -> bool {
+        true
+    }
+
+    /// 稳定属性名（进入指纹的键）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Opacity => "animation.opacity",
+            Self::Color => "animation.color",
+            Self::Translate => "animation.translate",
+            Self::Scale => "animation.scale",
+            Self::Rotate => "animation.rotate",
+            Self::Progress => "animation.progress",
+            Self::Path => "animation.path",
+        }
+    }
+}
+
+/// 动画感知的缓存键。四个维度缺一不可：
+/// 世代（语义突变）+ 相位（连续推进）+ 易变值（同相位内的属性变化）+ 通道
+/// （同一节点多个动画互不串台）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnimCacheKey {
+    epoch: AnimEpoch,
+    phase: AnimPhase,
+    volatile: VolatileFingerprint,
+    channel: u16,
+}
+
+impl AnimCacheKey {
+    /// 构造键。
+    pub const fn new(
+        epoch: AnimEpoch,
+        phase: AnimPhase,
+        volatile: VolatileFingerprint,
+        channel: u16,
+    ) -> Self {
+        Self {
+            epoch,
+            phase,
+            volatile,
+            channel,
+        }
+    }
+
+    /// 世代。
+    pub const fn epoch(self) -> AnimEpoch {
+        self.epoch
+    }
+
+    /// 相位。
+    pub const fn phase(self) -> AnimPhase {
+        self.phase
+    }
+
+    /// 这是否是给定世代下的结果（晚到的旧世代结果必须被拒绝）。
+    pub const fn belongs_to(self, epoch: AnimEpoch) -> bool {
+        self.epoch.raw() == epoch.raw()
+    }
+
+    /// 只换相位、保留其它维度 —— 动画每帧构造下一帧键的唯一入口。
+    pub const fn with_phase(self, phase: AnimPhase) -> Self {
+        Self { phase, ..self }
+    }
+}
+
+/// 显式标记「不得跨相位复用」的单值缓存。
+///
+/// 容量有界（默认 8），避免长动画每帧一条把缓存撑爆；命中要求键**逐字段**
+/// 相等，因此相位变一代、主题换一次、replay 一次都必然 miss。
+#[derive(Debug)]
+pub struct NoCrossPhaseCache<V> {
+    entries: VecDeque<(AnimCacheKey, V)>,
+    capacity: usize,
+    hits: u64,
+    misses: u64,
+    stale_rejected: u64,
+}
+
+impl<V> Default for NoCrossPhaseCache<V> {
+    fn default() -> Self {
+        Self::with_capacity(8)
+    }
+}
+
+impl<V> NoCrossPhaseCache<V> {
+    /// 指定容量的空缓存（`capacity == 0` 等价于永久旁路）。
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity,
+            hits: 0,
+            misses: 0,
+            stale_rejected: 0,
+        }
+    }
+
+    /// 当前缓存项数（永远不超过 `capacity`）。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 容量。
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// 命中次数。
+    pub const fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// 未命中次数。
+    pub const fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// 被世代守卫拒绝的写入次数。
+    pub const fn stale_rejected(&self) -> u64 {
+        self.stale_rejected
+    }
+
+    /// 查缓存。只有键完全相同才允许复用；相位变化必然 miss。
+    pub fn get(&mut self, key: &AnimCacheKey) -> Option<&V> {
+        let found = self.entries.iter().position(|(k, _)| k == key);
+        match found {
+            Some(i) => {
+                self.hits += 1;
+                // 命中项移到队尾，容量淘汰最旧的（LRU）。
+                if let Some(entry) = self.entries.remove(i) {
+                    self.entries.push_back(entry);
+                }
+                self.entries.back().map(|(_, v)| v)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// 发布结果。世代不符的结果一律拒收（异步/并行计算晚到的旧帧）。
+    pub fn publish(&mut self, key: AnimCacheKey, value: V, current: AnimEpoch) -> bool {
+        if !key.belongs_to(current) {
+            self.stale_rejected += 1;
+            return false;
+        }
+        if self.capacity == 0 {
+            return true;
+        }
+        self.entries.push_back((key, value));
+        while self.entries.len() > self.capacity {
+            self.entries.pop_front();
+        }
+        true
+    }
+
+    /// 丢弃所有不属于当前世代的条目（reload / 主题切换 / replay 后调用）。
+    pub fn drop_other_epochs(&mut self, current: AnimEpoch) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|(k, _)| k.belongs_to(current));
+        before - self.entries.len()
+    }
+}
+
+/// 一条动画时间线。所有会"打断时间线"的事件都显式 bump epoch。
+#[derive(Debug, Clone, Copy)]
+pub struct AnimationTimeline {
+    epoch: AnimEpoch,
+    tick: u64,
+    paused: bool,
+    period_ticks: u64,
+    theme: VolatileFingerprint,
+}
+
+impl AnimationTimeline {
+    /// 以 `period_ticks` 为周期建时间线（必须 > 0，0 视作 1）。
+    pub const fn new(period_ticks: u64) -> Self {
+        Self {
+            epoch: AnimEpoch::ZERO,
+            tick: 0,
+            paused: false,
+            period_ticks: if period_ticks == 0 { 1 } else { period_ticks },
+            theme: VolatileFingerprint(0),
+        }
+    }
+
+    /// 当前世代。
+    pub const fn epoch(&self) -> AnimEpoch {
+        self.epoch
+    }
+
+    /// 当前帧计数。
+    pub const fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// 是否暂停。
+    pub const fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// 当前 progress（0..1，按周期回绕）。
+    pub fn progress(&self) -> f32 {
+        (self.tick % self.period_ticks) as f32 / self.period_ticks as f32
+    }
+
+    /// 当前相位（8 档，与页面入场同密度）。
+    pub fn phase(&self) -> AnimPhase {
+        AnimPhase::new(self.tick, self.progress(), STEPS)
+    }
+
+    /// 推进一帧。暂停时**不**推进相位，但也不复用跨世代结果。
+    pub fn advance(&mut self) -> AnimPhase {
+        if !self.paused {
+            self.tick = self.tick.wrapping_add(1);
+        }
+        self.phase()
+    }
+
+    /// 暂停：相位冻结（此时重复帧是合法的）。
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    /// 恢复：世代 +1，旧相位的缓存结果全部作废。
+    pub fn resume(&mut self) -> AnimEpoch {
+        self.paused = false;
+        self.epoch = self.epoch.next();
+        self.epoch
+    }
+
+    /// 重放：回到相位 0，世代 +1。
+    pub fn replay(&mut self) -> AnimEpoch {
+        self.tick = 0;
+        self.paused = false;
+        self.epoch = self.epoch.next();
+        self.epoch
+    }
+
+    /// 主题切换：世代 +1，主题指纹进易变键。
+    pub fn set_theme(&mut self, theme: VolatileFingerprint) -> AnimEpoch {
+        self.theme = theme;
+        self.epoch = self.epoch.next();
+        self.epoch
+    }
+
+    /// 当前主题指纹。
+    pub const fn theme(&self) -> VolatileFingerprint {
+        self.theme
+    }
+
+    /// 热重载 / 保留状态恢复：相位必须重置到 0，旧世代结果一律作废。
+    /// 即便宿主交回了一个"保留的 tick"，也不允许恢复它 —— 那是 stale phase
+    /// replay 的经典来源。
+    pub fn reload(&mut self, _retained_tick: Option<u64>) -> AnimEpoch {
+        self.tick = 0;
+        self.paused = false;
+        self.epoch = self.epoch.next();
+        self.epoch
+    }
+
+    /// 用当前时间线构造缓存键。
+    pub fn key(&self, volatile: VolatileFingerprint, channel: u16) -> AnimCacheKey {
+        AnimCacheKey::new(
+            self.epoch,
+            self.phase(),
+            volatile.merge(self.theme),
+            channel,
+        )
+    }
+}
+
+impl VolatileFingerprint {
+    /// 并入另一个指纹（顺序敏感）。
+    pub fn merge(self, other: Self) -> Self {
+        Self(Self::mix(self.0, other.0.to_le_bytes().iter().copied()))
+    }
+}
+
+/// 逐帧对照结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameVerdict {
+    /// 缓存与全量重算逐字节相同，且相位推进时确实换了画面。
+    Match,
+    /// 字节不同 —— 缓存发布了错误结果。
+    ByteMismatch,
+    /// 相位推进了但画面没变 —— 冻结帧。
+    Frozen,
+    /// 结果属于旧世代。
+    StaleEpoch,
+}
+
+/// 调试 oracle：每帧把「缓存结果」与「全量重算」逐字节对照，并额外检查
+/// 「相位推进 ⇒ 像素必须变化」（暂停帧除外）。只在诊断/测试构建中使用，
+/// 但它是纯 CPU 的，release 打开也不会引入 unsafe 或全局状态。
+#[derive(Debug, Default)]
+pub struct AnimationOracle {
+    frames: Vec<(u64, AnimPhase, u64)>,
+    mismatches: usize,
+    frozen: usize,
+    stale: usize,
+    last_phase_tick: Option<u64>,
+    last_hash: u64,
+}
+
+impl AnimationOracle {
+    /// 空 oracle。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 稳定字节哈希（FNV-1a 64），用于逐帧指纹与差异定位。
+    pub fn hash(bytes: &[u8]) -> u64 {
+        VolatileFingerprint::mix(VolatileFingerprint::SEED, bytes.iter().copied())
+    }
+
+    /// 记录一帧。`current` 必须与键的世代一致，否则直接判 `StaleEpoch`。
+    pub fn compare_frame(
+        &mut self,
+        index: u64,
+        key: AnimCacheKey,
+        current: AnimEpoch,
+        cached: &[u8],
+        uncached: &[u8],
+    ) -> FrameVerdict {
+        if !key.belongs_to(current) {
+            self.stale += 1;
+            return FrameVerdict::StaleEpoch;
+        }
+        let hash = Self::hash(cached);
+        let verdict = if cached != uncached {
+            self.mismatches += 1;
+            FrameVerdict::ByteMismatch
+        } else if let Some(prev_tick) = self.last_phase_tick {
+            if key.phase().tick() > prev_tick && hash == self.last_hash {
+                self.frozen += 1;
+                FrameVerdict::Frozen
+            } else {
+                FrameVerdict::Match
+            }
+        } else {
+            FrameVerdict::Match
+        };
+        self.last_phase_tick = Some(key.phase().tick());
+        self.last_hash = hash;
+        self.frames.push((index, key.phase(), hash));
+        verdict
+    }
+
+    /// 记录的帧数。
+    pub fn frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// 字节不一致帧数。
+    pub const fn mismatches(&self) -> usize {
+        self.mismatches
+    }
+
+    /// 冻结帧数。
+    pub const fn frozen_frames(&self) -> usize {
+        self.frozen
+    }
+
+    /// 旧世代结果数。
+    pub const fn stale_rejections(&self) -> usize {
+        self.stale
+    }
+
+    /// 完整通过（无差异、无冻结、无旧结果）。
+    pub fn all_ok(&self) -> bool {
+        self.mismatches == 0 && self.frozen == 0 && self.stale == 0
+    }
+
+    /// 逐帧哈希快照（测试与诊断用）。
+    pub fn hashes(&self) -> Vec<(u64, u64)> {
+        self.frames.iter().map(|(i, _, h)| (*i, *h)).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn at_guards_non_finite_input_and_clamps_the_linear_curve() {
+    fn at_maps_positive_infinity_to_end_and_negative_infinity_nan_to_start() {
         for e in [
             Easing::Linear,
             Easing::Direct,
@@ -255,7 +824,7 @@ mod tests {
             Easing::AppleMenu,
         ] {
             assert_eq!(e.at(f32::NAN), 0.0, "{e:?} NaN");
-            assert_eq!(e.at(f32::INFINITY), 0.0, "{e:?} +inf");
+            assert_eq!(e.at(f32::INFINITY), 1.0, "{e:?} +inf ⇒ 已结束");
             assert_eq!(e.at(f32::NEG_INFINITY), 0.0, "{e:?} -inf");
         }
         // 线性分支不迭代，直接夹到 0..1（零误差）。
@@ -270,9 +839,11 @@ mod tests {
         for dur in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             assert_eq!(progress(0.0, dur, Easing::Linear), 1.0, "dur={dur}");
         }
-        // elapsed 非正 / 非有限 ⇒ 从 0 开始（含 NaN 与 ±inf）。
+        // elapsed = +∞ ⇒ 已结束（1）；NaN / -∞ / 非正 ⇒ 从 0 开始。
+        assert_eq!(progress(f32::INFINITY, 100.0, Easing::SoftExit), 1.0);
+        assert_eq!(progress(f32::INFINITY, 100.0, Easing::Linear), 1.0);
         assert_eq!(progress(f32::NAN, 100.0, Easing::Direct), 0.0);
-        assert_eq!(progress(f32::INFINITY, 100.0, Easing::SoftExit), 0.0);
+        assert_eq!(progress(f32::NEG_INFINITY, 100.0, Easing::Direct), 0.0);
         assert_eq!(progress(-1.0, 100.0, Easing::AppleMenu), 0.0);
         assert_eq!(progress(0.0, 100.0, Easing::Linear), 0.0);
 

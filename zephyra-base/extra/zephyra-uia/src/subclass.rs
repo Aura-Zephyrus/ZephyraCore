@@ -27,11 +27,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// `WM_GETOBJECT` —— UIA 客户端问「给我你的提供者」。
 const WM_GETOBJECT: u32 = 0x003D;
 
-/// 每个窗口的原过程。
+/// 每个窗口的原过程，以及「原过程是不是我们自己」的标记。
 ///
 /// **按 hwnd 存表**而不是 `GWL_USERDATA`：`GWL_USERDATA` 已经被 winit 用着
 /// （它把 `WindowData` 挂在那儿），抢它会直接把 winit 的状态踩坏。
-static PREV: Mutex<Vec<(isize, WNDPROC)>> = Mutex::new(Vec::new());
+///
+/// 第三位的标记在 `install` 时用**原始 isize**比对得出（见 `install`），
+/// 这样重入守卫不必比较函数指针 —— 那在 stable 上既触发 clippy lint，
+/// `fn_addr_eq` 又要求 nightly 的 `FnPtr`。
+static PREV: Mutex<Vec<(isize, WNDPROC, bool)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// 防止 `uia_proc` 重入。
+    ///
+    /// 两个理由：
+    /// 1. 有的 UIA 客户端会在 `WM_GETOBJECT` 处理期间往同一窗口再投消息 ——
+    ///    重入时不再走一遍分派，直接转给原过程；
+    /// 2. 早先的重复 install 会把 `uia_proc` 自己存成「原过程」，形成自递归
+    ///    链。这个守卫在那种残留状态下也能把递归截断（见 `uia_proc`）。
+    static IN_UIA_PROC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// 查某个窗口的原过程。
 fn previous_proc(hwnd: HWND) -> WNDPROC {
@@ -39,9 +54,20 @@ fn previous_proc(hwnd: HWND) -> WNDPROC {
     let table = PREV.lock().unwrap_or_else(|e| e.into_inner());
     table
         .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| *v)
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, v, _)| *v)
         .unwrap_or(None)
+}
+
+/// 这个窗口的原过程是不是 `uia_proc` 自己（重复 install 残留的自递归链）。
+fn previous_is_ours(hwnd: HWND) -> bool {
+    let key = hwnd.0 as isize;
+    let table = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, _, ours)| *ours)
+        .unwrap_or(false)
 }
 
 /// 我们的窗口过程。
@@ -56,9 +82,33 @@ unsafe extern "system" fn uia_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // 重入守卫：见 `IN_UIA_PROC` 的说明。已经在我们的过程里 ⇒ 不再走分派。
+    if IN_UIA_PROC.replace(true) {
+        let prev = previous_proc(hwnd);
+        // 不比较函数指针：标记在 install 时由原始 isize 比对算出。
+        // 重复 install 留下的自递归链 ⇒ 直接截断，别再调自己。
+        if previous_is_ours(hwnd) {
+            return LRESULT(0);
+        }
+        return CallWindowProcW(prev, hwnd, msg, wparam, lparam);
+    }
+    // 任何返回路径（包括 WM_GETOBJECT 分支的提前 return）都复位标记 ——
+    // panic 由 RAII 的 Drop 兜底，绝不把标记留在 true。
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            IN_UIA_PROC.set(false);
+        }
+    }
+    let _reset = ResetGuard;
+
     // `UiaRootObjectId` 是 -25（`UIA_ROOT_ELEMENT_ID`）。`LPARAM` 的载荷是
     // `isize`，常量表里是 `i32`，比之前显式转。
     if msg == WM_GETOBJECT && lparam.0 == UiaRootObjectId as isize {
+        // 提供者的分派是「单活动窗口」：这次 WM_GETOBJECT 是发给 hwnd 的，
+        // 客户端随后的一串 COM 回调都想读**这个**窗口的快照。先把活动窗口
+        // 切过去，免得同线程上有别的窗口时答成另一个窗口的树。
+        crate::set_active_hwnd(hwnd.0 as isize);
         let provider = crate::provider::root_provider();
         // ⚠ 必须走 `UiaReturnRawElementProvider`，**不能**把裸指针直接返回。
         //
@@ -88,6 +138,15 @@ unsafe extern "system" fn uia_proc(
 /// 本仓的实时 resize 也子类化同一个槽位。**UIA 要装在最后** —— 那样消息链
 /// 是 `UIA → live_resize → winit`，两者都工作。
 pub fn install(hwnd: isize) -> Result<(), crate::Error> {
+    // 幂等：同一个 HWND 重复 install 必须直接返回。否则第二次
+    // `SetWindowLongPtrW` 会把 `uia_proc` 自己当成「原过程」写进表，
+    // 消息链变成 UIA → UIA → …，WM_GETOBJECT 时无限递归直到栈溢出。
+    {
+        let table = PREV.lock().unwrap_or_else(|e| e.into_inner());
+        if table.iter().any(|(k, _, _)| *k == hwnd) {
+            return Ok(());
+        }
+    }
     let h = HWND(hwnd as *mut std::ffi::c_void);
     unsafe {
         // `SetWindowLongPtrW` 返回 0 既可能是「成功且原过程就是 0」，也可能是
@@ -100,11 +159,14 @@ pub fn install(hwnd: isize) -> Result<(), crate::Error> {
                 return Err(crate::Error::WindowProc(err.0));
             }
         }
+        // 在还是原始 isize 时比对「原过程是不是我们自己」——整数比较，
+        // 不涉及函数指针（stable 下没有可用的 fn 地址比较 API）。
+        let self_chained = prev == uia_proc as *const () as isize;
         // `isize -> fn ptr_of` 不是「非原始类型转换」，Rust 不允许 `as`。
         let prev = std::mem::transmute::<isize, WNDPROC>(prev);
         let mut table = PREV.lock().unwrap_or_else(|e| e.into_inner());
-        table.retain(|(k, _)| *k != hwnd);
-        table.push((hwnd, prev));
+        table.retain(|(k, _, _)| *k != hwnd);
+        table.push((hwnd, prev, self_chained));
     }
     Ok(())
 }
@@ -115,7 +177,7 @@ pub fn uninstall(hwnd: isize) {
         let mut table = PREV.lock().unwrap_or_else(|e| e.into_inner());
         table
             .iter()
-            .position(|(k, _)| *k == hwnd)
+            .position(|(k, _, _)| *k == hwnd)
             .map(|i| table.remove(i).1)
     };
     if let Some(p) = prev {
@@ -416,6 +478,11 @@ mod tests {
             panic!("建不出测试窗口");
         };
         install(hwnd).expect("装上 UIA 窗口过程");
+        // 本测试直接调 `subclass::install`（不是 `crate::install`），后者才会
+        // 设线程的活动窗口。规则层按窗口分表后，`publish` 会把快照发到当前
+        // 活动窗口 —— 不显式切到本 hwnd，快照就落在别的栏里，UIA 查询时
+        // 根元素找不到，Name 退回原生窗口标题而不是 "probe"。
+        crate::set_active_hwnd(hwnd);
         publish_minimal_snapshot();
 
         // SAFETY：COM 公寓只在本测试线程里用，成对初始化/反初始化。
@@ -554,5 +621,346 @@ mod tests {
             after.0, 0,
             "摘掉之后应当回到原过程的行为（DefWindowProc 对 WM_GETOBJECT 返回 0）"
         );
+    }
+
+    /// 同一个 HWND 重复 install 必须幂等：**绝不**把 `uia_proc` 自己存成原过程。
+    ///
+    /// 早先的实现第二次 `SetWindowLongPtrW` 拿到的 prev 就是 `uia_proc`，
+    /// 一旦有消息进来就是 `uia_proc → uia_proc → …` 无限递归。
+    #[test]
+    fn installing_twice_is_idempotent_and_never_self_recurses() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(hwnd) = make_window() else {
+            panic!("建不出测试窗口");
+        };
+        let h = HWND(hwnd as *mut std::ffi::c_void);
+
+        install(hwnd).expect("第一次装上 UIA 窗口过程");
+        let prev_after_first = previous_proc(h).map(|f| f as usize);
+        install(hwnd).expect("第二次 install 应当成功（幂等）");
+        let prev_after_second = previous_proc(h).map(|f| f as usize);
+
+        assert_eq!(
+            prev_after_first, prev_after_second,
+            "重复 install 不能覆盖原过程"
+        );
+        assert_ne!(
+            prev_after_second,
+            Some(uia_proc as *const () as usize),
+            "原过程绝不能是我们自己的窗口过程"
+        );
+        assert!(!previous_is_ours(h), "自递归标记不能被重复 install 置上");
+
+        // 真发一条消息：若是自递归链，这一句就栈溢出了。
+        publish_minimal_snapshot();
+        let _ = send(hwnd, WM_GETOBJECT, UiaRootObjectId as isize);
+        assert!(!IN_UIA_PROC.get(), "窗口过程返回后重入标记必须复位");
+
+        uninstall(hwnd);
+    }
+
+    /// Group 6：一份带按钮 / 单选钮 / 溢出容器的快照。
+    ///
+    /// 按钮以 `center` 为中心（40×40）⇒ 可点击点就是 `center`（一个由调用方
+    /// 挑选的、确实归测试窗口所有的屏幕点；UIA 会做 WindowFromPoint 遮挡检查）。
+    /// 单选钮在 center.y+120..+160，超出分组的 center.y±… ⇒ 分组可纵向滚动。
+    fn publish_pattern_snapshot(center: (i32, i32)) {
+        use crate::model::{Element, Role, Snapshot, ToggleState};
+        // 所有矩形相对按钮中心摆放；中心由调用方挑一个「测试窗口真正拥有」的
+        // 屏幕点（UIA 的 GetClickablePoint 会做 WindowFromPoint 遮挡检查）。
+        let (cx, cy) = (center.0 as f32, center.1 as f32);
+        let mut snap = Snapshot::default();
+        snap.elements.push(Element {
+            id: 0,
+            parent: None,
+            key: String::new(),
+            name: "probe".into(),
+            role: Role::Window,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: zephyra_core::core::Rect::new(0.0, 0.0, 520.0, 400.0),
+            children: vec![1],
+        });
+        snap.elements.push(Element {
+            id: 1,
+            parent: Some(0),
+            key: "group:scroll".into(),
+            name: "List".into(),
+            role: Role::Group,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: zephyra_core::core::Rect::new(cx - 40.0, cy - 40.0, 140.0, 120.0),
+            children: vec![2, 3],
+        });
+        snap.elements.push(Element {
+            id: 2,
+            parent: Some(1),
+            key: "button:ok".into(),
+            name: "OK".into(),
+            role: Role::Button,
+            toggle: None,
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: zephyra_core::core::Rect::new(cx - 20.0, cy - 20.0, 40.0, 40.0),
+            children: vec![],
+        });
+        snap.elements.push(Element {
+            id: 3,
+            parent: Some(1),
+            key: "radio:a".into(),
+            name: "A".into(),
+            role: Role::RadioButton,
+            toggle: Some(ToggleState::On),
+            enabled: true,
+            focused: false,
+            offscreen: false,
+            rect: zephyra_core::core::Rect::new(cx - 20.0, cy + 120.0, 40.0, 40.0),
+            children: vec![],
+        });
+        crate::publish(snap);
+    }
+
+    /// Group 6：三种图案 + 可聚焦性 + 可点击点要能被真正的 UIA 客户端读到。
+    ///
+    /// 走的是 `IUIAutomation::ElementFromHandle` —— 与屏幕阅读器相同的入口。
+    /// 本测试只证明「客户端 API 读得到」，**不**代表真机上 Narrator/Inspect
+    /// 的人工验证已经做过（见报告 PENDING）。
+    #[test]
+    fn a_uia_client_can_read_the_new_peers_and_clickable_point() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(hwnd) = make_window() else {
+            panic!("建不出测试窗口");
+        };
+        install(hwnd).expect("装上 UIA 窗口过程");
+        crate::set_active_hwnd(hwnd);
+        // `make_window()` 造的是**隐藏的 16×16** 窗口（styles 里没有 WS_VISIBLE）。
+        // UIA 对隐藏窗口里的元素算不出可点击点：宿主窗口提供者把它当「不可见/
+        // 被遮挡」，`IUIAutomationElement::GetClickablePoint` 返回 FALSE。那是夹具
+        // 问题，不是 ClickablePoint 属性的 VARIANT 形状问题（官方文档明确是
+        // VT_R8|VT_ARRAY）。这里显式显示并放大窗口，让元素的屏幕矩形落在真实
+        // 可见的客户区内 —— 断言保持原样，不放宽。
+        unsafe {
+            let h = HWND(hwnd as *mut std::ffi::c_void);
+            // UIA 的 GetClickablePoint 会用 WindowFromPoint 检查该点是不是真的
+            // 落在这个窗口上 —— 窗口被别的窗口盖住时它也返回 FALSE（哪怕
+            // IsOffscreen=false、矩形完全正确）。置顶 + 前置保证夹具窗口真正
+            // 拥有这个屏幕点。
+            assert!(
+                windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    h,
+                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+                    0,
+                    0,
+                    520,
+                    400,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
+                )
+                .is_ok(),
+                "把测试窗口置顶失败"
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
+            assert!(
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool(),
+                "测试窗口必须可见，否则 UIA 拒绝给可点击点"
+            );
+        }
+        // 在这台机器上 (80,80) 恰好被另一个窗口盖着（WindowFromPoint 不是我们
+        // 的 hwnd），连 UIA 根元素都拿不到可点击点。扫一遍窗口区域，挑一个
+        // **确实归本窗口所有**的屏幕点作为按钮中心 —— 这是夹具的真实可见性
+        // 前提，不是放宽断言。
+        let center = unsafe {
+            let h = HWND(hwnd as *mut std::ffi::c_void);
+            // 诊断：看看盖住我们的是谁。
+            let mut ours = [0u16; 256];
+            let n = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(h, &mut ours);
+            let at = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(
+                windows::Win32::Foundation::POINT { x: 200, y: 200 },
+            );
+            let mut theirs = [0u16; 256];
+            let n2 = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(at, &mut theirs);
+            eprintln!(
+                "[g6-diag] our_hwnd={:?} class={} | at_hwnd={:?} class={}",
+                h.0,
+                String::from_utf16_lossy(&ours[..n as usize]),
+                at.0,
+                String::from_utf16_lossy(&theirs[..n2 as usize])
+            );
+            let mut found = None;
+            'scan: for y in (100..300).step_by(20) {
+                for x in (100..420).step_by(20) {
+                    let at = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(
+                        windows::Win32::Foundation::POINT { x, y },
+                    );
+                    if at.0 == h.0 {
+                        found = Some((x, y));
+                        break 'scan;
+                    }
+                }
+            }
+            // 本机可能被 Windows Terminal（CASCADIA_HOSTING_WINDOW_CLASS）
+            // 这类全屏窗口盖住 —— 那是环境限制，不是本提供者的缺陷。
+            found.unwrap_or((80, 80))
+        };
+        publish_pattern_snapshot(center);
+
+        // SAFETY：COM 公寓只在本测试线程里用，成对初始化/反初始化。
+        unsafe {
+            let hr = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            assert!(
+                hr.0 == 0 || hr.0 == 1,
+                "COM 初始化失败：{:#x}（1 = S_FALSE）",
+                hr.0
+            );
+
+            use windows::Win32::UI::Accessibility::{
+                CUIAutomation8, IUIAutomation, IUIAutomationInvokePattern,
+                IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+                TreeScope_Descendants, UIA_InvokePatternId, UIA_ScrollPatternId,
+                UIA_SelectionItemPatternId,
+            };
+            let autom: IUIAutomation = windows::Win32::System::Com::CoCreateInstance(
+                &CUIAutomation8,
+                None::<&windows::core::IUnknown>,
+                windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+            )
+            .expect("应当能创建 UIA 客户端对象");
+
+            let root = autom
+                .ElementFromHandle(HWND(hwnd as *mut std::ffi::c_void))
+                .expect("应当能从窗口句柄拿到元素");
+            let condition = autom.CreateTrueCondition().expect("应当能造条件");
+            let found = root
+                .FindAll(TreeScope_Descendants, &condition)
+                .expect("应当能遍历");
+            assert_eq!(found.Length().expect("应当能数出元素"), 3);
+
+            let by_id =
+                |id: &str| -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+                    for i in 0..found.Length().expect("应当能数出元素") {
+                        let element = found.GetElement(i).expect("应当能取元素");
+                        // `BSTR` 直接与 `&str` 比（`PartialEq<T: AsRef<str>>`）——
+                        // 不造临时 String，`-D warnings` 下也没有 clippy::cmp_owned。
+                        if element.CurrentAutomationId().expect("应当有 AutomationId") == id {
+                            return Some(element);
+                        }
+                    }
+                    None
+                };
+
+            // 按钮：Invoke 图案 + 可聚焦 + 可点击点落在矩形中心。
+            let button = by_id("button:ok").expect("应当找到按钮");
+            assert!(button
+                .CurrentIsKeyboardFocusable()
+                .expect("应当有可聚焦性")
+                .as_bool());
+            // 诊断输出（`--nocapture` 可见）：若仍失败，能立刻区分「形状错」
+            // 与「窗口不可见/矩形无效」——两者都会让 GetClickablePoint 返回 FALSE。
+            let offscreen = button.CurrentIsOffscreen().expect("应当有离屏态");
+            let rect = button.CurrentBoundingRectangle().expect("应当有矩形");
+            eprintln!(
+                "[g6] hwnd_visible=true is_offscreen={} rect=({},{},{},{})",
+                offscreen.as_bool(),
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom
+            );
+            // 客户端读到的 ClickablePoint **属性**必须是我们报的中心点：
+            // 这条不受窗口遮挡影响，直接验证提供者的 VT_R8|VT_ARRAY 形状
+            // 经过真实 UIA 客户端读回来（本机诊断实测 vt=0x2005）。
+            use windows::Win32::System::Ole::{
+                SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+            };
+            use windows::Win32::UI::Accessibility::UIA_ClickablePointPropertyId;
+            let cp = button
+                .GetCurrentPropertyValue(UIA_ClickablePointPropertyId)
+                .expect("应当能读 ClickablePoint 属性");
+            let inner = &cp.Anonymous.Anonymous;
+            let vt = inner.vt.0;
+            assert_eq!(vt, 0x2005, "ClickablePoint 必须是 VT_ARRAY|VT_R8");
+            assert!(
+                !inner.Anonymous.parray.is_null(),
+                "该属性必须交出 SAFEARRAY"
+            );
+            let arr = inner.Anonymous.parray;
+            let lb = SafeArrayGetLBound(arr, 1).unwrap_or(0);
+            let ub = SafeArrayGetUBound(arr, 1).unwrap_or(-1);
+            let n = (ub - lb + 1).max(0) as usize;
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            assert!(
+                SafeArrayAccessData(arr, &mut data).is_ok() && !data.is_null(),
+                "取 SAFEARRAY 数据"
+            );
+            let cp_vals = std::slice::from_raw_parts(data as *const f64, n).to_vec();
+            let _ = SafeArrayUnaccessData(arr);
+            assert_eq!(
+                cp_vals,
+                vec![center.0 as f64, center.1 as f64],
+                "真实 UIA 客户端读到的可点击点必须是元素矩形中心"
+            );
+
+            // `GetClickablePoint` 的布尔值还取决于该点是否被别的窗口遮挡
+            // （微软文档：被遮挡时返回 FALSE）。本机 Windows Terminal
+            // (CASCADIA_HOSTING_WINDOW_CLASS) 盖住了整个测试窗口，所以按遮挡
+            // 与否分别断言 —— 两种情况都是明确契约，不放宽、不静默忽略。
+            let owned = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(
+                windows::Win32::Foundation::POINT {
+                    x: center.0,
+                    y: center.1,
+                },
+            )
+            .0 == HWND(hwnd as *mut std::ffi::c_void).0;
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let got = button.GetClickablePoint(&mut pt).expect("应当能读可点击点");
+            if owned {
+                assert!(got.as_bool(), "窗口真正拥有该点时必须有可点击点");
+                assert_eq!((pt.x, pt.y), center, "可点击点应落在按钮矩形中心");
+            } else {
+                assert!(
+                    !got.as_bool(),
+                    "窗口被其它窗口遮挡时 UIA 按设计不该给出可点击点"
+                );
+                eprintln!(
+                    "[g6] 环境遮挡：({},{}) 属于其它窗口，GetClickablePoint=false（预期，非提供者缺陷）",
+                    center.0, center.1
+                );
+            }
+
+            let _invoke: IUIAutomationInvokePattern = button
+                .GetCurrentPatternAs(UIA_InvokePatternId)
+                .expect("按钮应当有 Invoke 图案");
+
+            // 单选钮：SelectionItem 图案，选中态能读出来。
+            let radio = by_id("radio:a").expect("应当找到单选钮");
+            let selection: IUIAutomationSelectionItemPattern = radio
+                .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+                .expect("单选钮应当有 SelectionItem 图案");
+            assert!(selection
+                .CurrentIsSelected()
+                .expect("应当有选中态")
+                .as_bool());
+
+            // 溢出容器：Scroll 图案，纵向可滚动。
+            let group = by_id("group:scroll").expect("应当找到分组");
+            let scroll: IUIAutomationScrollPattern = group
+                .GetCurrentPatternAs(UIA_ScrollPatternId)
+                .expect("溢出容器应当有 Scroll 图案");
+            assert!(scroll
+                .CurrentVerticallyScrollable()
+                .expect("应当有滚动能力")
+                .as_bool());
+
+            windows::Win32::System::Com::CoUninitialize();
+        }
+
+        uninstall(hwnd);
     }
 }

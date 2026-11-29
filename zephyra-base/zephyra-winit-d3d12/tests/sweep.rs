@@ -45,6 +45,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, DXGI_ADAPTER_DESC, DXGI_ADAPTER_DESC1,
 };
+// 码→名称只有一份事实来源，归生产侧所有；本文件不再自带一份会漂移的 match。
+use zephyra_winit_d3d12::swapchain::{dxgi_removed_reason_name, DXGI_REMOVED_REASON_NAMES};
 
 fn hres(r: windows::core::Result<()>) -> Result<(), u32> {
     r.map_err(|e| e.code().0 as u32)
@@ -122,15 +124,15 @@ fn heap_of(device: &ID3D12Device, hdesc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap,
 fn removed_reason(device: &ID3D12Device) -> String {
     match unsafe { device.GetDeviceRemovedReason() } {
         Ok(()) => "S_OK（设备还活着）".to_string(),
-        Err(e) => match e.code().0 as u32 {
-            0x887A0004 => "DXGI_ERROR_DEVICE_HUNG".to_string(),
-            0x887A0005 => "DXGI_ERROR_DEVICE_REMOVED".to_string(),
-            0x887A0006 => "DXGI_ERROR_DEVICE_RESET".to_string(),
-            0x887A0007 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR".to_string(),
-            0x887A000A => "DXGI_ERROR_DEVICE_HUNG（内核态）".to_string(),
-            0x887A0009 => "DXGI_ERROR_INVALID_STATE".to_string(),
-            other => format!("{other:#X}"),
-        },
+        Err(e) => {
+            let code = e.code().0 as u32;
+            let name = dxgi_removed_reason_name(code);
+            if name == "UNKNOWN" {
+                format!("{code:#X}")
+            } else {
+                format!("{name} ({code:#X})")
+            }
+        }
     }
 }
 
@@ -488,4 +490,68 @@ fn d3d12_resource_creation_field_sweep() {
 fn placeholder_keeps_file_compiled() {
     let _ = DXGI_ADAPTER_DESC::default();
     let _ = hres(Ok(()));
+}
+
+/// 码→名称的**等价比对**：测试表（按 Windows SDK `dxgi.h` 逐项核过）必须
+/// 与生产侧 [`DXGI_REMOVED_REASON_NAMES`] 完全一致 —— 既不缺项、也不多项。
+/// 旧测试表把 `0x887A0007` 写成 `DRIVER_INTERNAL_ERROR`，把 `0x887A0004` /
+/// `0x887A000A` 写成 `DEVICE_HUNG`，都是没有依据的漂移。
+#[test]
+fn dxgi_removed_reason_names_match_production() {
+    const EXPECTED: &[(u32, &str)] = &[
+        (0x887A_0001, "DXGI_ERROR_INVALID_CALL"),
+        (0x887A_0003, "DXGI_ERROR_MORE_DATA"),
+        (0x887A_0004, "DXGI_ERROR_UNSUPPORTED"),
+        (0x887A_0005, "DXGI_ERROR_DEVICE_REMOVED"),
+        (0x887A_0006, "DXGI_ERROR_DEVICE_HUNG"),
+        (0x887A_0007, "DXGI_ERROR_DEVICE_RESET"),
+        (0x887A_000A, "DXGI_ERROR_WAS_STILL_DRAWING"),
+        (0x887A_000B, "DXGI_ERROR_FRAME_STATISTICS_DISJOINT"),
+        (0x887A_0020, "DXGI_ERROR_DRIVER_INTERNAL_ERROR"),
+    ];
+
+    // 每个测试项都能从生产表查到同名结果。
+    for &(code, name) in EXPECTED {
+        assert_eq!(
+            dxgi_removed_reason_name(code),
+            name,
+            "码 {code:#X} 的生产侧名称与 SDK 不符"
+        );
+    }
+    // 生产表不能多出测试表没有的项（否则两边各自漂移而单项比对发现不了）。
+    assert_eq!(
+        DXGI_REMOVED_REASON_NAMES.len(),
+        EXPECTED.len(),
+        "生产表与测试表项数不一致"
+    );
+    for &(code, name) in DXGI_REMOVED_REASON_NAMES {
+        assert_eq!(
+            EXPECTED.iter().find(|(c, _)| *c == code).map(|(_, n)| *n),
+            Some(name),
+            "生产表出现测试表未收录的项 {code:#X} = {name}"
+        );
+    }
+
+    // 三条具体的回归断言：真 TDR 是 0x887A0006，不是 0x887A0007。
+    assert_eq!(
+        dxgi_removed_reason_name(0x887A_0006),
+        "DXGI_ERROR_DEVICE_HUNG"
+    );
+    assert_eq!(
+        dxgi_removed_reason_name(0x887A_0007),
+        "DXGI_ERROR_DEVICE_RESET"
+    );
+    assert_ne!(
+        dxgi_removed_reason_name(0x887A_0007),
+        "DXGI_ERROR_DEVICE_HUNG"
+    );
+    assert_eq!(
+        dxgi_removed_reason_name(0x887A_0004),
+        "DXGI_ERROR_UNSUPPORTED"
+    );
+    assert_eq!(
+        dxgi_removed_reason_name(0x887A_000A),
+        "DXGI_ERROR_WAS_STILL_DRAWING"
+    );
+    assert_eq!(dxgi_removed_reason_name(0xDEAD_BEEF), "UNKNOWN");
 }

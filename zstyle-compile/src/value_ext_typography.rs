@@ -730,7 +730,12 @@ fn parse_color_value(
     line: u32,
     css: &str,
 ) -> Result<PropertyValue, ()> {
-    next_color_or_token(input, p, line, css).map(ColorOrToken::into_value)
+    // `ColorOrToken` 现在是 core/vector 的规范类型，不能在那里反向依赖
+    // `PropertyValue`；转换放在编译器这一侧，行为与原来逐字一致。
+    next_color_or_token(input, p, line, css).map(|c| match c {
+        ColorOrToken::Color(color) => PropertyValue::color(color),
+        ColorOrToken::Token(token) => PropertyValue::Resource(token.into()),
+    })
 }
 
 fn parse_decoration_line(

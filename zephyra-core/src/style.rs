@@ -15,7 +15,7 @@ use std::any::Any;
 
 use crate::context::Context;
 use crate::node::Node;
-use crate::property::{PropertyKey, PropertyValue};
+use crate::property::{PropertyKey, PropertyValue, ValueSource};
 
 impl Node {
     /// 是否被折叠（不占位、不绘制）。
@@ -140,6 +140,28 @@ impl Node {
         })
     }
 
+    /// `text-stroke` 的解析版本：字面颜色直接用，`@token` 走当前主题。
+    ///
+    /// 与 `text_shadow` 同构：拼错的角色名返回 `None`（不静默回退成黑色），
+    /// 于是这一帧没有描边，而不是画出一圈错误的黑边。
+    pub fn text_stroke_paint(&self, ctx: Context<'_>) -> Option<crate::text::TextStrokePaint> {
+        use crate::text::{TextStroke, TextStrokeColor, TextStrokePaint};
+
+        let stroke = self.prop::<TextStroke>(&crate::props::TEXT_STROKE, ctx)?;
+        let color = match stroke.color {
+            TextStrokeColor::Color(c) => c,
+            TextStrokeColor::Token(token) => {
+                let resource = PropertyValue::Resource(token.into());
+                let resolved = crate::theme::resolve_resource(ctx.theme, &resource)?;
+                resolved.get::<crate::core::Color>()?
+            }
+        };
+        Some(TextStrokePaint {
+            width: stroke.width.max(0.0),
+            color,
+        })
+    }
+
     /// 文本样式（由本节点的文本属性合成，不含字体 —— 字体是宿主的事）。
     ///
     /// 所有新字段都通过 `PropertyValue::custom` 读取；结构化值由 `.zstyle` 解析器
@@ -147,8 +169,8 @@ impl Node {
     pub fn text_style(&self, ctx: Context<'_>) -> crate::text::TextStyle {
         use crate::props as p;
         use crate::text::{
-            LcdOrder, StrutStyle, TextAlign, TextDecoration, TextDecorationMode,
-            TextDecorationStyle, TextDirection, TextPath,
+            FontStyle, LcdOrder, OpticalSizing, StrutStyle, TextAlign, TextDecoration,
+            TextDecorationMode, TextDecorationStyle, TextDirection, TextPath, TextTransform,
         };
 
         crate::text::TextStyle {
@@ -206,7 +228,36 @@ impl Node {
             decoration_offset: self.opt_num(&p::TEXT_DECORATION_OFFSET, ctx),
             embolden: self.opt_num(&p::TEXT_EMBOLDEN, ctx),
             shadow: self.text_shadow(ctx),
-            lcd: self.prop::<LcdOrder>(&p::TEXT_LCD, ctx),
+            // G03 / G06 / G13 / G09：结构化值都通过同一个 prop::<T> 入口读，
+            // 未设置时回落到 vector 的 `Default`（正体 / 不变换 / auto / 无描边）。
+            font_style: self
+                .prop::<FontStyle>(&p::FONT_STYLE, ctx)
+                .unwrap_or_default(),
+            text_transform: self
+                .prop::<TextTransform>(&p::TEXT_TRANSFORM, ctx)
+                .unwrap_or_default(),
+            optical_sizing: match self.prop::<OpticalSizing>(&p::FONT_OPTICAL_SIZING, ctx) {
+                Some(v) => v,
+                // `.zstyle` 的语法层把 on/off/auto 存成 Bool；宿主也可以
+                // 直接写结构化枚举。两条入口都接受，Bool(false) = Off。
+                None => match self.prop::<bool>(&p::FONT_OPTICAL_SIZING, ctx) {
+                    Some(true) => OpticalSizing::Auto,
+                    Some(false) => OpticalSizing::Off,
+                    None => OpticalSizing::default(),
+                },
+            },
+            font_size_adjust: self.opt_num(&p::FONT_SIZE_ADJUST, ctx),
+            text_stroke: self.text_stroke_paint(ctx),
+            // #2.3：显式 Text.Lcd 优先；未显式且宿主在 DPI / 显示器变化时
+            // 写入了 Text.LcdAuto，则按系统默认子像素顺序 RGB 开启 LCD。
+            // 需要 BGR 的面板由宿主显式写 Text.Lcd: bgr 覆盖。
+            lcd: match self.prop::<LcdOrder>(&p::TEXT_LCD, ctx) {
+                Some(order) => Some(order),
+                None if self.prop::<bool>(&p::TEXT_LCD_AUTO, ctx).unwrap_or(false) => {
+                    Some(LcdOrder::Rgb)
+                }
+                None => None,
+            },
         }
     }
 
@@ -452,19 +503,35 @@ impl Node {
 
     /// 绘制时 X 缩放（以元素中心为原点）。见 [`crate::props::SCALE_X`]。
     /// P4/G15: `scale: x y` 糖按 `as_split()` 展开，仍由同一处消毒。
+    /// A3: 糖与长手共存时按**写入先后**定优先级 —— 后写的更具体声明胜出，
+    /// 不再无条件让 `scale` 糖压掉更具体的 `scale-x`。
     pub fn scale_x(&self, ctx: Context<'_>) -> f32 {
-        if let Some(v) = self.prop::<crate::transform_values::Scale2D>(&crate::props::SCALE, ctx) {
-            return sanitized_scale(v.as_split().0);
-        }
-        sanitized_scale(self.number_or(&crate::props::SCALE_X, 1.0, ctx))
+        let short = self
+            .prop::<crate::transform_values::Scale2D>(&crate::props::SCALE, ctx)
+            .map(|v| v.as_split().0);
+        let long = self.num(&crate::props::SCALE_X, ctx);
+        let pick =
+            if transform_key_written_later(self, &crate::props::SCALE_X, &crate::props::SCALE) {
+                long.or(short)
+            } else {
+                short.or(long)
+            };
+        sanitized_scale(pick.unwrap_or(1.0))
     }
 
     /// 绘制时 Y 缩放。见 [`Self::scale_x`]。
     pub fn scale_y(&self, ctx: Context<'_>) -> f32 {
-        if let Some(v) = self.prop::<crate::transform_values::Scale2D>(&crate::props::SCALE, ctx) {
-            return sanitized_scale(v.as_split().1);
-        }
-        sanitized_scale(self.number_or(&crate::props::SCALE_Y, 1.0, ctx))
+        let short = self
+            .prop::<crate::transform_values::Scale2D>(&crate::props::SCALE, ctx)
+            .map(|v| v.as_split().1);
+        let long = self.num(&crate::props::SCALE_Y, ctx);
+        let pick =
+            if transform_key_written_later(self, &crate::props::SCALE_Y, &crate::props::SCALE) {
+                long.or(short)
+            } else {
+                short.or(long)
+            };
+        sanitized_scale(pick.unwrap_or(1.0))
     }
 
     /// 合成层。
@@ -698,6 +765,31 @@ impl Node {
 /// `NaN` 表示"未设置"，转成 `None`。
 fn finite(v: f32) -> Option<f32> {
     (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+/// A3：`a` 是否比 `b` 晚写入（晚写 = 层叠胜出）。
+///
+/// 规则按 `(specificity, order)` 升序应用，`apply` 又按该顺序把声明写进
+/// `PropertyStore::styled`，所以同层内的 `iter_styled()` 下标就是层叠先后。
+/// 本地值层高于样式层。缺失的键返回 `None`，与 `Some` 比较恒为「更弱」，
+/// 于是只有单条声明时结果与旧实现逐字节一致。
+fn transform_key_written_later(node: &Node, a: &PropertyKey, b: &PropertyKey) -> bool {
+    fn priority(node: &Node, key: &PropertyKey) -> Option<(u8, usize)> {
+        let (_, source) = node.props().lookup(key)?;
+        let rank = match source {
+            ValueSource::Local => 3,
+            ValueSource::Styled => 2,
+            ValueSource::Inherited => 1,
+            ValueSource::Default => 0,
+        };
+        let pos = node
+            .props()
+            .iter_styled()
+            .position(|(k, _)| std::ptr::eq(k, key))
+            .unwrap_or(0);
+        Some((rank, pos))
+    }
+    priority(node, a) > priority(node, b)
 }
 
 /// 绘制缩放的合法化：非有限值与 `<= 0` 一律按"不缩放"处理。

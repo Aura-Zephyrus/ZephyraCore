@@ -121,8 +121,10 @@ const SLOT_COUNT: usize = 2;
 /// # 默认**关**，要显式 `ZEPHYRA_D3D12_DEBUG=1` 才开
 ///
 /// 早先这里是默认开的。实测在本机上，只要开了它，`Gpu::new()` 返回后设备立刻
-/// `DXGI_ERROR_DEVICE_HUNG`（`GetDeviceRemovedReason` 报 `0x887A0007`
-/// `DRIVER_INTERNAL_ERROR`）—— **设备刚建好就挂了，一个字节都还没画**。
+/// 不可用：`GetDeviceRemovedReason` 报 `0x887A0007`，按生产侧唯一码表
+/// [`crate::swapchain::DXGI_REMOVED_REASON_NAMES`] 即 `DXGI_ERROR_DEVICE_RESET`
+///（`DXGI_ERROR_DEVICE_HUNG` 是 `0x887A0006`，`DRIVER_INTERNAL_ERROR` 是
+/// `0x887A0020`）—— **设备刚建好就挂了，一个字节都还没画**。
 ///
 /// 原因是本实现走的是「先建设备，再 `ID3D12Debug::EnableDebugLayer()`」这条
 /// 事后开启的路（见 [`DebugInfo::attach`]）。微软推荐的是**事前**在
@@ -528,7 +530,7 @@ impl Gpu {
     /// 调用方必须先 [`Gpu::wait_gpu`] —— `Reset` 一个 GPU 还在执行的列表是非法的。
     /// `Swapchain::resize` 正是这么排的。
     ///
-    /// https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-reset
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-reset>
     pub fn release_command_list_refs(&mut self) -> Result<(), SurfaceError> {
         for i in 0..SLOT_COUNT {
             // ⚠ 正在录制的槽**必须跳过**：`Close` 一个录着命令的列表会静默丢掉那些
@@ -930,7 +932,7 @@ impl Offscreen {
     ///
     /// [`Self::new`] 建的资源 `SampleDesc.Count` 恒为 1，而采样数是**创建时定死**的 ——
     /// 一张 4× 纹理不能事后变成 1×。折射的 backdrop 副本
-    /// （[`Renderer::refresh_dst_copy`](crate::Renderer::refresh_dst_copy) 的
+    /// （`Renderer::refresh_dst_copy` 的
     /// `ResolveSubresource` 岔路）要的正是**多重采样源**：不把这个构造喂到渲染器
     /// 面前，那条岔路在本仓没有任何自动化覆盖，而它正是 2026-10-24 冻死画廊
     /// （`Close()` 回 `0x80070057`、之后每帧 `Reset` 全败）的那一条。

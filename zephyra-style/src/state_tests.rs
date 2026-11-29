@@ -190,6 +190,57 @@ fn state_selector_specificity_counts_classes_and_states() {
 }
 
 #[test]
+fn state_selector_not_class_exclusion_uses_borrowed_matcher() {
+    let base = Selector {
+        tag: Some(NodeTag::Control),
+        names: vec!["button"],
+    };
+    let rule = StateSelector::new(base.clone()).with_excluded_names(vec!["danger", "muted"]);
+    let ctx = TreeContext::NONE;
+
+    assert!(rule.matches(NodeTag::Control, &["button"], StateFlags::EMPTY, ctx));
+    assert!(
+        !rule.matches(
+            NodeTag::Control,
+            &["button", "danger"],
+            StateFlags::EMPTY,
+            ctx
+        ),
+        "任一排除名出现即不命中"
+    );
+    assert!(!rule.matches(
+        NodeTag::Control,
+        &["button", "muted"],
+        StateFlags::EMPTY,
+        ctx
+    ));
+    assert_eq!(rule.specificity(), 3, ":not(.x) 按分类名权重计");
+
+    // 借用版全语义；旧四参数入口不带排除名，行为保持不变。
+    assert!(!StateSelector::matches_ref_with_names(
+        &base,
+        StateFlags::EMPTY,
+        StateFlags::EMPTY,
+        &[],
+        &["danger"],
+        NodeTag::Control,
+        &["button", "danger"],
+        StateFlags::EMPTY,
+        ctx,
+    ));
+    assert!(StateSelector::matches_ref(
+        &base,
+        StateFlags::EMPTY,
+        StateFlags::EMPTY,
+        &[],
+        NodeTag::Control,
+        &["button", "danger"],
+        StateFlags::EMPTY,
+        ctx,
+    ));
+}
+
+#[test]
 fn motion_presets_carry_official_defaults() {
     assert_eq!(MotionPreset::from_name("enter"), Some(MotionPreset::Enter));
     assert_eq!(MotionPreset::from_name("exit"), Some(MotionPreset::Exit));

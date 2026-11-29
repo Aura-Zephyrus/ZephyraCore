@@ -407,10 +407,11 @@ pub(crate) const PROPS: &[Prop] = &[
     // ===================================================================
     // 名字必须唯一（门禁测试会检查）；别名允许指向同一键但 CSS 名不同。
     // P0 / WP4 — filter / blend / glass
-    // `box-shadow` 是 `filter: drop-shadow(…)` 的语法糖，共用 FILTER 键。
+    // A2：`box-shadow` 是 `filter: drop-shadow(…)` 的语法糖，但必须占**独立键**，
+    // 否则同规则里后写的 `filter:` 会按地址 upsert 盖掉它（阴影丢失）。
     Prop {
         css: "box-shadow",
-        key: &props::FILTER,
+        key: &props::BOX_SHADOW,
     },
     // P1 / WP5 — 伪状态与 zstyle 原生运动词汇
     Prop {
@@ -802,8 +803,12 @@ mod tests {
                 "{alias} must alias {canonical}"
             );
         }
-        // P0: box-shadow 是 filter 的语法糖，共用 FILTER 键。
-        assert!(std::ptr::eq(lookup("box-shadow").unwrap(), &props::FILTER));
+        // A2: box-shadow 有独立键，不再与 filter 共用 FILTER 槽。
+        assert!(std::ptr::eq(
+            lookup("box-shadow").unwrap(),
+            &props::BOX_SHADOW
+        ));
+        assert!(!std::ptr::eq(lookup("box-shadow").unwrap(), &props::FILTER));
     }
 
     #[test]
@@ -839,5 +844,30 @@ mod tests {
         for (i, name) in names.iter().enumerate() {
             assert!(!names[i + 1..].contains(name), "duplicate css name {name}");
         }
+    }
+
+    /// A2：同一条规则里的 `box-shadow` 与 `filter` 必须落成两个不同的键，
+    /// 否则 apply 按地址 upsert 会让后写的 filter 盖掉 drop-shadow。
+    #[test]
+    fn box_shadow_and_filter_share_a_rule_without_colliding_keys() {
+        let src = "box.hero { box-shadow: 0 4px 8px #00000080; filter: blur(2px); }\n";
+        let parsed = crate::parse::parse("a2.zstyle", src);
+        assert!(parsed.is_ok(), "errors: {:?}", parsed.errors);
+        let decls = &parsed.sheet.rules()[0].declarations;
+        assert_eq!(decls.len(), 2, "两个声明都要保留");
+        assert!(!std::ptr::eq(decls[0].key, decls[1].key), "键必须不同");
+        assert!(std::ptr::eq(decls[0].key, &props::BOX_SHADOW));
+        assert!(std::ptr::eq(decls[1].key, &props::FILTER));
+        for d in decls {
+            assert!(
+                d.value.get::<zephyra_core::filter::FilterChain>().is_some(),
+                "两条都应是滤镜链"
+            );
+        }
+        // 新键必须在 core 注册表里，否则 ZST1 编码按 by_name + 指针相等会拒绝它。
+        assert!(
+            crate::encode::encode(&parsed.sheet).is_ok(),
+            "BOX_SHADOW must be ZST1-encodable"
+        );
     }
 }

@@ -7,7 +7,7 @@
 use super::gesture::{StaticGesture, StaticGestures};
 use super::manipulation::{ManipulationDelta, ManipulationState};
 use super::pinch::{PinchDelta, PinchState};
-use super::pointer::{PointerEvent, PointerPhase, PointerTable};
+use super::pointer::{PointerEvent, PointerMeta, PointerMetaStore, PointerPhase, PointerTable};
 
 /// 单个指针事件的识别输出（`Copy`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -34,12 +34,19 @@ pub struct Gesture {
     /// 操作是否刚刚结束（最后一根手指抬起），值是抬手瞬间的速度
     /// —— 惯性的初值（指南的 `ManipulationInertiaStarting`）。
     pub manipulation_ended: Option<(f32, f32)>,
+    /// 本次事件是否被掌面启发式判为低置信度（ Tap / Click 必须被抑制）。
+    pub low_confidence: bool,
+    /// 掌面**首次命中**时压掉的接触点数（0 = 本次没有新的掌面拒绝）。
+    /// 累计由 router 写进 `InputObservability::palm_rejected_count`。
+    pub palm_rejected_contacts: u8,
 }
 
 /// 手势识别器：固定指针表 + 两指捏合 + 静态手势 + 操作数据。
 #[derive(Clone)]
 pub struct Recognizer {
     table: PointerTable,
+    /// 不进 40 字节 `PointerEvent` 的元数据 sidecar。
+    meta: PointerMetaStore,
     pinch: PinchState,
     gestures: StaticGestures,
     manipulation: ManipulationState,
@@ -55,6 +62,7 @@ impl Recognizer {
     pub fn new() -> Self {
         Self {
             table: PointerTable::new(),
+            meta: PointerMetaStore::new(),
             pinch: PinchState::new(),
             gestures: StaticGestures::new(),
             manipulation: ManipulationState::new(),
@@ -93,15 +101,27 @@ impl Recognizer {
     /// - Down：登记指针；活跃 ≥2 时激活捏合并产出 1.0 锚点增量；
     /// - Move：仅更新已登记指针（未知 ID 忽略，与旧语义一致）；
     /// - Up：注销指针；捏合指抬起时结束，剩余 ≥2 指则无缝 regrab；
-    /// - Cancel：注销指针，**不**产出轻点 / 点击类手势（见
-    ///   [`PointerPhase::Cancel`]）。
+    /// - Cancel / CaptureLost：注销指针，**不**产出轻点 / 点击类手势，
+    ///   也**不**产出惯性（见 [`PointerPhase::Cancel`] / [`PointerPhase::CaptureLost`]）。
     #[inline]
     pub fn on_pointer(&mut self, ev: PointerEvent) -> Gesture {
+        // ① sidecar 先记账（Down 分配 frame_id / 主指针，其余累计历史或注销）。
+        match ev.phase {
+            PointerPhase::Down => {
+                self.meta.down(ev.id, ev.source);
+            }
+            PointerPhase::Move => self.meta.note_event(ev.id),
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::CaptureLost => {
+                self.meta.note_event(ev.id);
+                self.meta.remove(ev.id);
+            }
+        }
+
         let static_gesture = self.gestures.on_pointer(ev);
         let mut manipulation = None;
         let mut manipulation_started = false;
         let mut manipulation_ended = None;
-        match ev.phase {
+        let mut g = match ev.phase {
             PointerPhase::Down => {
                 self.table.down(ev.id, ev.x, ev.y);
                 let pinch = self.pinch.on_down(&self.table);
@@ -118,6 +138,8 @@ impl Recognizer {
                     manipulation,
                     manipulation_started,
                     manipulation_ended,
+                    low_confidence: false,
+                    palm_rejected_contacts: 0,
                 }
             }
             PointerPhase::Move => {
@@ -139,6 +161,8 @@ impl Recognizer {
                     manipulation,
                     manipulation_started,
                     manipulation_ended,
+                    low_confidence: false,
+                    palm_rejected_contacts: 0,
                 }
             }
             PointerPhase::Up => {
@@ -156,15 +180,17 @@ impl Recognizer {
                     manipulation,
                     manipulation_started,
                     manipulation_ended,
+                    low_confidence: false,
+                    palm_rejected_contacts: 0,
                 }
             }
-            PointerPhase::Cancel => {
+            PointerPhase::Cancel | PointerPhase::CaptureLost => {
                 let had = self.table.up(ev.id);
                 if had {
                     self.pinch.on_up(&self.table, ev.id);
                 }
-                // ⚠ 取消**不**产出惯性：用户是被系统抢走的，不是「甩手」。
-                // 续上惯性的后果是内容在用户没打算的情况下继续滑。
+                // ⚠ 取消 / 捕获丢失都**不**产出惯性：用户是被系统抢走的，
+                // 不是「甩手」。续上惯性会让内容在用户没打算的情况下继续滑。
                 self.manipulation.on_cancel(&self.table);
                 Gesture {
                     pinch: None,
@@ -175,14 +201,50 @@ impl Recognizer {
                     manipulation,
                     manipulation_started,
                     manipulation_ended,
+                    low_confidence: false,
+                    palm_rejected_contacts: 0,
                 }
             }
+        };
+
+        // ② 掌面启发式（C07）在表更新之后跑，看到的才是本帧真实的接触集合。
+        let was_latched = self.meta.palm_active();
+        let low = self.meta.apply_palm(&self.table);
+        if low {
+            if !was_latched {
+                g.palm_rejected_contacts =
+                    self.meta.active_touch_count().min(u8::MAX as usize) as u8;
+                // 这一轮接触一律不算 Tap / DoubleTap / Holding。
+                self.gestures.clear_tap_state();
+            }
+            g.static_gesture = None;
+            g.low_confidence = true;
         }
+        g
+    }
+
+    /// 某根指针的元数据快照（`None` = 不在册）。
+    #[inline]
+    pub fn pointer_meta(&self, id: u64) -> Option<PointerMeta> {
+        self.meta.get(id)
+    }
+
+    /// 全部活跃指针的元数据（槽位序，零分配）。
+    #[inline]
+    pub fn pointer_metas(&self) -> impl Iterator<Item = PointerMeta> + '_ {
+        self.meta.iter()
+    }
+
+    /// 掌面拒绝是否仍在锁存。
+    #[inline]
+    pub fn palm_active(&self) -> bool {
+        self.meta.palm_active()
     }
 
     /// 全量复位（窗口失焦等异常恢复路径用）。
     pub fn reset(&mut self) {
         self.table = PointerTable::new();
+        self.meta.clear();
         self.pinch = PinchState::new();
         self.gestures = StaticGestures::new();
         self.manipulation = ManipulationState::new();

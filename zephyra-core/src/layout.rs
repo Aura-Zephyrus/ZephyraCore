@@ -21,6 +21,9 @@
 //! 一次间接调用与一次胖指针解引用消失。代价是无法在运行时混排不同布局容器
 //! ——而这本来也不需要（一个容器的子项布局由它自己决定）。
 
+/// Compile-time baked style / layout constants (WP-F).
+pub mod plan;
+
 use crate::context::Context;
 use crate::core::{Point, Rect, Size, Thickness};
 use crate::node::{Dirty, Node};
@@ -522,7 +525,7 @@ impl Stack {
     /// 换来的好处：排列趟每节点零分配。改之前是每节点一个 `Vec<Size>` 加一个
     /// 各子项在主轴上的起点（相对本容器起点）。
     ///
-    /// 规则本体在 [Self::main_offset_rules] —— 切片版与流式版共用同一套，
+    /// 规则本体在 `Self::main_offset_rules` —— 切片版与流式版共用同一套，
     /// 免得 SpaceBetween 的单项特例在两处漂移。
     pub fn main_offsets(&self, sizes: &[Size], available_main: f32) -> Vec<f32> {
         let n = sizes.len();
@@ -549,7 +552,7 @@ impl Stack {
     ///
     /// `min` 与 `max` **都要**改：只把 `max` 设成无穷而留着 `min`，
     /// 子项会拿到"至少要 N 这么宽、上不封顶"这种自相矛盾的约束，
-    /// 而 [`pick_axis`] 的下限夹逼会把结果顶到那个 `min` 上。
+    /// 而 `pick_axis` 的下限夹逼会把结果顶到那个 `min` 上。
     ///
     /// # 为什么这一行就是 resize 便宜的**全部**原因
     ///
@@ -1063,6 +1066,14 @@ fn measure_inner(
     ctx: Context<'_>,
     is_document_scroller: bool,
 ) -> Size {
+    // Baked static measure: the fresh-node `Dirty::Structure` case must still be
+    // able to hit the build-time plan, hence this check precedes the ordinary
+    // "subtree is clean" cache guard. The plan's `measure.content` is planted in
+    // the normal cache so `content_size()` is byte-identical to the unplanned path.
+    if let Some(result) = fresh_baked_measure(node, constraints) {
+        node.cache_measure(constraints, env.viewport, result.clone());
+        return result.size;
+    }
     if !node.subtree_needs_layout() {
         if let Some(size) = node.cached_measure(constraints, env.viewport) {
             return size;
@@ -1163,9 +1174,18 @@ fn measure_inner(
 /// 掉一个会让后面所有下标整体前移，那是 `paint` 侧一个真实踩过的坑
 /// （见 `docs/dev-log/task-resize.md` §完成情况）。
 pub fn arrange(node: &mut Node, bounds: Rect, env: &LayoutEnv, ctx: Context<'_>) {
-    node.set_rect(bounds);
+    // Baked static layout: when the build-time plan was folded under exactly these
+    // bounds, use `plan.rect` as the static offset instead of recomputing geometry.
+    // The plan is consulted only when its size agrees with the caller's bounds, so
+    // enabling baking can never move a single byte of the arranged tree.
+    let baked_rect = node
+        .baked_layout_plan(Constraints::fixed(Size::new(bounds.width, bounds.height)))
+        .filter(|plan| plan.rect.width == bounds.width && plan.rect.height == bounds.height)
+        .map(|plan| Rect::new(bounds.x, bounds.y, plan.rect.width, plan.rect.height));
+    let rect = baked_rect.unwrap_or(bounds);
+    node.set_rect(rect);
     let padding = node.padding(ctx);
-    let inner = bounds.inset(padding);
+    let inner = rect.inset(padding);
     if let Some(flex) = node.flex(ctx) {
         // 滚动容器：主轴无界 —— 与测量趟同源（那边 `available_main = INFINITY`，
         // 见 `measure_flex`）。文档滚动容器（布局树根）的盒子就是 `bounds` =
@@ -1640,6 +1660,32 @@ fn cached_size_or_zero(node: &Node) -> Size {
     node.cached_size().unwrap_or(Size::new(0.0, 0.0))
 }
 
+/// First-layout shortcut for a freshly built baked leaf.
+///
+/// `Node::from_element` starts every node at `Dirty::Structure`, which normally
+/// makes [`measure_inner`] skip the cache entirely. A build-time `LayoutPlan` was
+/// already constant-folded from this exact tree under these exact constraints, so
+/// it is a valid answer even on that first layout. We seed the ordinary measure
+/// cache with its **full** `MeasureResult` — including `content`, which
+/// `Node::content_size()` reads — so every downstream consumer sees the same
+/// bytes as the unplanned path.
+///
+/// Leaves only: taking the shortcut on a parent would skip measuring its children
+/// and leave their cached sizes at zero. A structural diff marks the node dirty
+/// again and clears the measure cache, so a stale plan is never reused after a
+/// real change.
+#[inline]
+fn fresh_baked_measure(node: &Node, constraints: Constraints) -> Option<MeasureResult> {
+    if !node.children().is_empty()
+        || node.dirty() != Dirty::Structure
+        || node.cached_size().is_some()
+    {
+        return None;
+    }
+    node.baked_layout_plan(constraints)
+        .map(|p| p.measure.clone())
+}
+
 /// 显式尺寸（`None` = 由内容决定）。
 fn explicit_size(node: &Node, ctx: Context<'_>) -> (Option<f32>, Option<f32>) {
     (
@@ -1707,4 +1753,109 @@ fn pick_axis(
 /// `NaN` 或负数表示"未设置"，转成 `None`。
 fn finite(v: f32) -> Option<f32> {
     (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+#[cfg(test)]
+mod baked_plan_layout_tests {
+    use super::*;
+    use crate::context::Context;
+    use crate::element::Element;
+    use crate::id::NodeTag;
+    use crate::layout::plan::LayoutPlan;
+    use crate::property::PropertyValue;
+    use crate::theme::Theme;
+    use std::fmt::Write as _;
+
+    fn leaf() -> Element {
+        Element::new(NodeTag::Box)
+            .with(&crate::props::WIDTH, PropertyValue::float(40.0))
+            .with(&crate::props::HEIGHT, PropertyValue::float(24.0))
+    }
+
+    fn geometry(node: &Node, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "rect={:?}|size={:?}|content={:?}",
+            node.rect(),
+            node.cached_size(),
+            node.content_size()
+        );
+        for child in node.children() {
+            geometry(child, out);
+        }
+    }
+
+    #[test]
+    fn baked_first_layout_matches_unplanned_path_byte_for_byte() {
+        let c = Constraints::fixed(Size::new(40.0, 24.0));
+        let bounds = Rect::new(0.0, 0.0, 40.0, 24.0);
+        let env = LayoutEnv::new(Size::new(400.0, 400.0));
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme);
+
+        let plan = LayoutPlan::new(
+            7,
+            c,
+            MeasureResult {
+                size: Size::new(40.0, 24.0),
+                content: Size::new(0.0, 0.0),
+            },
+            bounds,
+        );
+        let mut plain = Node::from_element(&leaf());
+        let mut baked = Node::from_element(&leaf());
+        assert_eq!(baked.dirty(), Dirty::Structure, "fresh-node premise");
+        baked.set_baked(7, None, Some(plan));
+
+        assert_eq!(
+            measure(&mut plain, c, &env, ctx),
+            measure(&mut baked, c, &env, ctx)
+        );
+        arrange(&mut plain, bounds, &env, ctx);
+        arrange(&mut baked, bounds, &env, ctx);
+        let mut plain_snapshot = String::new();
+        let mut baked_snapshot = String::new();
+        geometry(&plain, &mut plain_snapshot);
+        geometry(&baked, &mut baked_snapshot);
+        assert_eq!(plain_snapshot, baked_snapshot);
+    }
+
+    #[test]
+    fn fresh_structure_node_hits_plan_content_on_first_layout() {
+        let c = Constraints::fixed(Size::new(40.0, 24.0));
+        let bounds = Rect::new(0.0, 0.0, 40.0, 24.0);
+        let env = LayoutEnv::new(Size::new(400.0, 400.0));
+        let theme = Theme::dark();
+        let ctx = Context::new(&theme);
+
+        let plan = LayoutPlan::new(
+            7,
+            c,
+            MeasureResult {
+                size: Size::new(40.0, 24.0),
+                content: Size::new(5.0, 6.0),
+            },
+            bounds,
+        );
+        let mut node = Node::from_element(&leaf());
+        assert_eq!(
+            node.dirty(),
+            Dirty::Structure,
+            "fresh nodes start at Structure"
+        );
+        assert!(
+            node.cached_size().is_none(),
+            "fresh nodes have no measure cache"
+        );
+        node.set_baked(7, None, Some(plan));
+
+        assert_eq!(measure(&mut node, c, &env, ctx), Size::new(40.0, 24.0));
+        assert_eq!(
+            node.content_size(),
+            Size::new(5.0, 6.0),
+            "plan.measure.content must be consumed on the first layout"
+        );
+        arrange(&mut node, bounds, &env, ctx);
+        assert_eq!(node.rect(), bounds);
+    }
 }

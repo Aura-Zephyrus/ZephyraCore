@@ -133,17 +133,17 @@ Columns: **ID**, effect, why it is a gap, **subsystem codes**, **flag**, owning 
 |---|---|---|---|---|---|
 | G01 | `font-family` | Key `FONT_FAMILY` exists in props.rs; **no map row, no parser branch**. | (b),(c) | 🟢 | WP1 |
 | G02 | `font-weight` | Key `FONT_WEIGHT` exists; numeric values already parse generically; keyword `bold`/`normal` do not. | (b),(c) | 🟢 | WP1 |
-| G03 | `font-style` (italic/oblique) | No key, no value type, no parser. Needs `zephyra-vector::TextStyle` field (check at integration) → shaper work. | (a),(b),(c),(d) | 🔴 | WP1 |
+| G03 | `font-style` (italic/oblique) | Key+parser landed in P2; renderer landed in PLAN #4: italic face selection via OS/2 `fsSelection`/name, synthetic shear fallback, atlas `ITALIC_FLAG` bit 30. | (a),(b),(c),(d) | 🟢 | WP1 |
 | G04 | `font-variation-settings` | Same semantics as existing `Text.Variations` (`text-variations: wght=700`). Missing alias + keyword vocabulary. | (b),(c) | 🟢 | WP1 |
 | G05 | `font-feature-settings` | Existing `font-features` key/parser; missing CSS alias + `on`/`off` keyword convenience. | (b),(c) | 🟢 | WP1 |
-| G06 | `text-transform` | No key/value/parser; requires text-shaping pass. | (a),(b),(c),(d) | 🔴 | WP1 |
+| G06 | `text-transform` | PLAN #4: grapheme-clustered `Cow<str>` transform in `TextStack::shape_impl` before BiDi/line-break; CJK no-op. | (a),(b),(c),(d) | 🟢 | WP1 |
 | G07 | `white-space` | No key/value/parser; controls wrapping/collapse in layout. | (a),(b),(c),(d) | 🔴 | WP1 |
 | G08 | `text-indent` | No key/value/parser; first-line offset in layout. | (a),(b),(c),(d) | 🔴 | WP1 |
-| G09 | `text-stroke` / `-webkit-text-stroke` (width + color) | No key/value/parser; glyph outline rasterization absent. | (a),(b),(c),(d) | 🔴 | WP1 |
+| G09 | `text-stroke` / `-webkit-text-stroke` (width + color) | PLAN #4: SDF ring from the same outline (`text/text_stroke.rs`), `STROKE_FLAG` bit 29, stroke quad before body, mode 2, `GlyphQuad::color`. | (a),(b),(c),(d) | 🟢 | WP1 |
 | G10 | `text-emphasis` | No key/value/parser. | (a),(b),(c),(d) | 🔴 | WP1 |
 | G11 | `tab-size` | No key/value/parser; shaper work. | (a),(b),(c),(d) | 🔴 | WP1 |
 | G12 | `text-decoration-color` / `text-decoration-line` | Decoration keys exist (bit flags/style/mode/thickness/offset) but no separate color or line-alias. | (a),(b),(c),(d) | 🟡 | WP1 |
-| G13 | `font-optical-sizing`, `font-size-adjust` | No keys; variable-font/shaper integration. | (a),(b),(c),(d) | 🔴 | WP1 |
+| G13 | `font-optical-sizing`, `font-size-adjust` | PLAN #4: `opsz` axis = effective size (reuse C3 path); x-height-based size in `shape_impl`, same px in `ShapedText` for painting. | (a),(b),(c),(d) | 🟢 | WP1 |
 
 ### 3.2 WP2 — Transforms & geometry (G14–G22)
 
@@ -239,17 +239,17 @@ Columns: **ID**, effect, why it is a gap, **subsystem codes**, **flag**, owning 
 |---|---|---|---|
 | G01 | `text-font: @body_font;` **or** `font-family: "Segoe UI";` | map existing `FONT_FAMILY` | Prefer `font-family` for CSS familiarity; quoted string → `PropertyValue::Str`. Empty string = font fallback chain. |
 | G02 | `font-weight: 700;` / `font-weight: bold;` | map `FONT_WEIGHT`; `bold`→700, `normal`→400 | Numeric already works once map row exists. |
-| G03 | `font-style: italic;` / `oblique` / `normal` | new `FontStyle` value | 🔴 needs shaper field. |
+| G03 | `font-style: italic;` / `oblique` / `normal` | `FontStyle` (canonical in vector) | 🟢 face selection + synthetic shear; see §8.5. |
 | G04 | `font-variation-settings: wght=700 wdth=85;` | **alias → `TEXT_VARIATIONS`** | 🟢 zero core work; reuse parser. |
 | G05 | `font-feature-settings: tnum=1, ss01=1;` | **alias → `FONT_FEATURES`** | 🟢 alias + `on/off` keywords only. |
-| G06 | `text-transform: uppercase;` / `lowercase` / `capitalize` / `none` | new `TextTransform` enum | 🔴 shaper pass. |
+| G06 | `text-transform: uppercase;` / `lowercase` / `capitalize` / `none` | `TextTransform` (canonical in vector) | 🟢 grapheme-safe pass before BiDi; see §8.5. |
 | G07 | `white-space: normal\|nowrap\|pre\|pre-wrap` | new `WhiteSpace` enum | 🔴 layout wrap pass. |
 | G08 | `text-indent: 24px;` | float key | 🔴 first-line layout. |
-| G09 | `text-stroke: 1px @accent_fill;` (width + color, positional) | new `TextStroke` struct | 🔴 glyph outline raster. Keep as two keys if cleaner: `text-stroke-width`, `text-stroke-color`. |
+| G09 | `text-stroke: 1px @accent_fill;` (width + color, positional) | `TextStroke` + `TextStrokePaint` | 🟢 SDF ring + `STROKE_FLAG`; see §8.5. |
 | G10 | `text-emphasis: filled circle @accent_fill;` | new `TextEmphasis` struct | 🔴 low priority. |
 | G11 | `tab-size: 4;` | float key | 🔴 shaper. |
 | G12 | `text-decoration-color: @accent_fill;` / `text-decoration-line: underline overline` | new color key + aliases to `TEXT_DECORATION` | 🟡 mostly mapping. |
-| G13 | `font-optical-sizing: on;` / `font-size-adjust: 0.5;` | new keys | 🔴 variable-font work. |
+| G13 | `font-optical-sizing: on;` / `font-size-adjust: 0.5;` | Bool/custom + float keys | 🟢 opsz + x-height sizing; see §8.5. |
 
 ### 4.2 WP2 — Transforms
 
@@ -383,9 +383,9 @@ control.button.primary:focused {
     corner-radius: 12px;
     corner-shape: squircle;
     border-color: @focus_ring;
-    box-shadow: 0 4px 8px #00000080;   /* G42 sugar */
+    box-shadow: 0 4px 8px #00000080;   /* G42 sugar; own key, survives the filter below */
     blend-mode: screen;                /* G33 */
-    filter: blur(2px) pixel-offset(6px, 14px); /* G36 */
+    filter: blur(2px) pixel-offset(6px, 14px); /* G36; no longer clobbers box-shadow */
     translate: 8px -4px;               /* G14 */
     scale: 1.05 1.05;                  /* G15 */
     motion: enter;                     /* G53 */
@@ -538,9 +538,14 @@ no-op or is not consumed; it never silently produces a wrong image.
 - 🔴 **Transforms (G16–G22)**: `rotate`, `skew-x`, `skew-y`, `transform-origin`,
   composed `transform()` — exact data parsed (angles in radians), but `Quad` has no
   transform matrix/pivot, so nothing is drawn differently.
-- 🔴 **Typography (G03, G06–G13)**: `font-style`, `text-transform`, `white-space`,
-  `text-indent`, `text-stroke`, `text-emphasis`, `tab-size`, `text-decoration-color`,
-  `font-optical-sizing`, `font-size-adjust` — syntax + data only; shaper/layout work pending.
+- 🟢 **Typography delivered in PLAN #4** (2026-11-28): `font-style` (G03),
+  `text-transform` (G06), `text-stroke` (G09), `font-optical-sizing` and
+  `font-size-adjust` (G13). Data flows compiler → `PropertyValue::custom` →
+  `Node::text_style` → `TextStyle` → `TextStack` → quads; see §8.5.
+  Gallery pixels: `frontend/formats/style.zstyle` P5 demo block (real MCP capture
+  to be taken after the build freeze is released).
+- 🔴 **Typography still pending**: `white-space`, `text-indent`, `text-emphasis`,
+  `tab-size`, `text-decoration-color` — syntax + data only; layout/shaper work pending.
   `font-family`/`font-weight` (G01/G02) *are* live: the existing getters consume them.
 - 🔴 **Pseudo-elements (G49)**: `::before`/`::after` stay hard errors (no synthetic nodes).
 - 🟡 **Core/data, pixels pending**: `outline*` (values stored; outset paint path pending),
@@ -579,3 +584,41 @@ agent files (P3's import change, P0's `TextShadowToken` relocation, P4's type re
 via a re-export so the agent file itself stayed untouched). New core modules:
 `zephyra-core/src/layout_extra.rs`, `zephyra-core/src/transform_values.rs`.
 All six agent test modules are wired and green; no renderer crate was modified.
+
+### 8.5 PLAN #4 / #2 renderer wiring (2026-11-28)
+
+Five 🟢 typography gaps now have pixels, all inside the renderer-owned files:
+
+| Gap | Implementation | Evidence |
+|---|---|---|
+| G03 `font-style` | `zephyra-vector/src/text/fontset.rs` italic face detection (OS/2 `fsSelection` + name ID 2/4/6) and `select()` scoring; `synthetic_bold::{shear_contours, shear_sdf}` fallback; atlas `ITALIC_FLAG = 1<<30` | `tests/unit/text/italic_tests.rs` |
+| G06 `text-transform` | `TextStack::shape_impl` transforms to `Cow<str>` **before** BiDi/line-break, grapheme-aligned, CJK no-op | `tests/unit/text/transform_tests.rs` |
+| G09 `text-stroke` | `src/text/text_stroke.rs` ring SDF from the same outline; `STROKE_FLAG = 1<<29`; stroke quad emitted before body, mode 2, `GlyphQuad::color` | `tests/unit/text/stroke_tests.rs` |
+| G13 `font-optical-sizing` | `effective_variations()` writes `opsz = effective_size()`; shared by measurement and painting (C3 path) | `tests/unit/text/optical_tests.rs` |
+| G13 `font-size-adjust` | x-height ratio from `FontMetrics::x_height`; adjusted px stored in `ShapedText::px_size` so both passes agree | `tests/unit/text/optical_tests.rs` |
+
+`@font-face` stays **out of scope** (needs an at-rule + host `GlyphSource` seam).
+
+Also landed in the same files: #2.2 `LCD_MAX_PX = 48` — `effective_lcd()` forces
+grayscale above 48px (48 inclusive, 49 off) in `stack.rs` quad emission; #2.3
+`Text.LcdAuto` key — host writes it on DPI/display change, `Node::text_style`
+fills RGB when `Text.Lcd` is not explicit. Vertical LCD remains out of scope.
+
+**Gate status (after build release):** `cargo test -p zstyle-compile` 242/0,
+`cargo test -p zephyra-core` green incl. `fingerprint_tracks_every_advanced_field`,
+`cargo test -p zephyra-vector` 1316 passed / 1 ignored,
+`cargo clippy -p zephyra-vector --all-targets -- -D warnings` green.
+
+**Real MCP verification (window#6, `formats-gallery --route fmt_richtext_markdown`,
+`screenshot(repaint=true)`):** `zephyra-gallery/docs/text-css/fmt_typography_verified.png`
+(1400x800), header crop `fmt_header_verified-000.png`. Title shows the accent
+stroke fringe (`Text.Stroke = <custom>` read back); subtitle is visibly slanted
+(12.27% pixel delta vs the `font-style: normal` A/B crop, which is legible while
+the pre-fix shear was mangled — the shear/ring code had treated the 4-byte
+RGBA/alpha SDF buffer as 1 byte per pixel; fixed in `synthetic_bold::shear_sdf`
+and `text_stroke::ring_sdf`); facts render uppercase from lowercase source;
+status renders capitalized and enlarged (`Font.OpticalSizing = true`,
+`Font.SizeAdjust = 0.75`, `Text.Transform = <custom>`, rect height 16→24px).
+`text.fmt-btn-label` also carries capitalize, but the source labels are already
+Title Case, so that particular rule has no pixel delta — the visible capitalize
+evidence is the status line.

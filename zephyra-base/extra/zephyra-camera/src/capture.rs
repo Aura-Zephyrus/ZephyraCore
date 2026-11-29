@@ -26,6 +26,44 @@ use crate::quality::{
     FrameStatsSnapshot, PacingController, StreamHealth,
 };
 
+/// 打开流之前的状态快照。`set_format` 失败时用它恢复原流，保证"失败不改变当前流"。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StreamSnapshot {
+    device: DeviceInfo,
+    format: FormatInfo,
+    preference: FormatPreference,
+    negotiated_fps: u32,
+}
+
+/// 纯逻辑：由当前对象状态算出回滚快照；未开流或信息不全时不需要回滚。
+fn stream_snapshot_from(
+    is_open: bool,
+    device: Option<&DeviceInfo>,
+    format: Option<FormatInfo>,
+    preference: FormatPreference,
+    negotiated_fps: u32,
+) -> Option<StreamSnapshot> {
+    if !is_open {
+        return None;
+    }
+    Some(StreamSnapshot {
+        device: device?.clone(),
+        format: format?,
+        preference,
+        negotiated_fps,
+    })
+}
+
+/// 纯逻辑：切换格式时使用的严格偏好（精确格式 + 像素格式意图）。
+fn format_preference_for(format: FormatInfo) -> FormatPreference {
+    FormatPreference {
+        resolution: Some(format.resolution),
+        min_fps: format.fps,
+        prefer_nv12: format.is_nv12(),
+        strict_format: true,
+    }
+}
+
 /// nokhwa 后端 → 自有后端类型。
 fn backend_from_api(api: ApiBackend) -> Backend {
     match api {
@@ -301,6 +339,9 @@ pub struct CameraManager {
     last_source_ts: Option<Duration>,
     /// 最近一次枚举的设备快照（供名称/ID 查找与热插拔比较）。
     known_devices: Vec<DeviceInfo>,
+    /// 当前打开设备的媒体类型表。打开流时从同一个 `Camera` 实例读取，
+    /// 避免流活跃时再次 `Camera::new` 造成同设备二次占用（device-busy）。
+    cached_capabilities: Option<(DeviceInfo, DeviceCapabilities)>,
     /// 最近一次 [`Self::refresh_devices`] 算出的差异。
     last_changes: DeviceChanges,
     /// 当前打开的设备与偏好，供 `set_resolution` / 流恢复重开使用。
@@ -363,6 +404,7 @@ impl CameraManager {
             source_periods: std::collections::VecDeque::with_capacity(SOURCE_PERIOD_SAMPLES),
             last_source_ts: None,
             known_devices: Vec::new(),
+            cached_capabilities: None,
             last_changes: DeviceChanges::default(),
             opened_device: None,
             opened_preference: FormatPreference::default(),
@@ -791,9 +833,17 @@ impl CameraManager {
 
     /// 查询设备声明的所有媒体类型。
     ///
-    /// 注意：nokhwa 必须**临时打开设备**才能读取原生媒体类型表，因此调用期间
-    /// 设备会被短暂占用；读完立即释放，不会开启视频流。
+    /// 若本对象正在该设备上开流，直接返回开流时从同一 `Camera` 实例读取并缓存的
+    /// 媒体类型表——MSMF 下再开一个 `Camera::new` 会触发 device-busy。
+    /// 没有活跃流时才**临时打开设备**读取原生媒体类型表，读完立即释放。
     pub fn capabilities(&self, device: &DeviceInfo) -> Result<DeviceCapabilities> {
+        if self.is_open {
+            if let Some((cached_device, caps)) = &self.cached_capabilities {
+                if cached_device == device {
+                    return Ok(caps.clone());
+                }
+            }
+        }
         let mut camera = Camera::new(
             camera_index_from_device_index(device.index()),
             RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate),
@@ -833,6 +883,7 @@ impl CameraManager {
         let native = camera.compatible_camera_formats().unwrap_or_default();
         let capabilities =
             DeviceCapabilities::new(native.iter().map(format_info_from_camera_format).collect());
+        self.cached_capabilities = Some((device.clone(), capabilities.clone()));
         let chosen = select_format(capabilities.formats(), preference).ok_or_else(|| {
             CameraError::CapabilityQuery(format!(
                 "no compatible media type for preference {preference:?}"
@@ -846,27 +897,29 @@ impl CameraManager {
         self.open_selected(device, chosen, preference)
     }
 
-    /// 用已选定的精确媒体类型打开设备（不重新协商格式）。
-    fn open_selected(
-        &mut self,
+    /// 由当前对象状态生成回滚快照（纯逻辑见 [`stream_snapshot_from`]）。
+    fn snapshot_stream(&self) -> Option<StreamSnapshot> {
+        stream_snapshot_from(
+            self.is_open,
+            self.opened_device.as_ref(),
+            self.current_format_info.or(self.fallback_format),
+            self.opened_preference,
+            self.negotiated_fps,
+        )
+    }
+
+    /// 在**没有**其他同设备实例存活的前提下创建并开启一条流。
+    ///
+    /// 精确格式优先；失败时退回默认请求 + 目标分辨率，而不是让两个 `Camera`
+    /// 同时活着（MSMF 下会 device-busy）。能力表从同一个实例读取并一并返回，
+    /// 供 `capabilities(&self)` 复用。
+    fn build_stream(
         device: &DeviceInfo,
         chosen: FormatInfo,
-        preference: &FormatPreference,
-    ) -> Result<()> {
-        if self.is_open {
-            self.close();
-        }
+    ) -> Result<(Camera, bool, DeviceCapabilities)> {
         let index = camera_index_from_device_index(device.index());
-        let mut camera = Camera::new(
-            index.clone(),
-            RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate),
-        )
-        .map_err(|error| CameraError::Open(error.to_string()))?;
-        let target = Resolution::new(chosen.width(), chosen.height());
-        let _ = camera.set_resolution(NokhwaResolution::new(target.width, target.height));
-
-        // 后置 set_frame_format / set_resolution 在此后端不可用（当前帧率被误读为 1），
-        // 因此必须在打开时就以精确格式协商——这对 NV12 直传和多分辨率/帧率切换都适用。
+        // 后置 set_frame_format / set_resolution 在此后端不可用，所以必须在
+        // 打开时就以精确格式协商；这对 NV12 直传和多分辨率/帧率切换都适用。
         let frame_format = frame_from_pixel(chosen.format);
         let requested_formats = [frame_format];
         let request = RequestedFormat::with_formats(
@@ -877,51 +930,142 @@ impl CameraManager {
             )),
             &requested_formats,
         );
-        match Camera::new(index, request) {
+        let mut camera = match Camera::new(index.clone(), request) {
             Ok(exact_camera) => {
                 log::info!("Negotiated exact format {}", chosen.label());
-                camera = exact_camera;
+                exact_camera
             }
             Err(error) => {
-                log::warn!("Exact format negotiation rejected ({error}), keeping default format")
+                log::warn!(
+                    "Exact format negotiation rejected ({error}), falling back to default format"
+                );
+                let mut fallback = Camera::new(
+                    index,
+                    RequestedFormat::new::<RgbFormat>(
+                        RequestedFormatType::AbsoluteHighestFrameRate,
+                    ),
+                )
+                .map_err(|error| CameraError::Open(error.to_string()))?;
+                let target = Resolution::new(chosen.width(), chosen.height());
+                let _ = fallback.set_resolution(NokhwaResolution::new(target.width, target.height));
+                fallback
             }
-        }
-
+        };
+        // 先开流再读能力表：全程只有一个同设备实例。
         camera
             .open_stream()
             .map_err(|error| CameraError::Stream(error.to_string()))?;
-
-        let actual = camera.frame_format();
-        self.native_nv12 = actual == FrameFormat::NV12;
+        let caps = camera
+            .compatible_camera_formats()
+            .map(|formats| {
+                DeviceCapabilities::new(
+                    formats.iter().map(format_info_from_camera_format).collect(),
+                )
+            })
+            .unwrap_or_else(|error| {
+                log::warn!("Capability refresh failed ({error}), caching requested format only");
+                DeviceCapabilities::new(vec![chosen])
+            });
+        let native_nv12 = camera.frame_format() == FrameFormat::NV12;
         log::info!(
             "Camera stream format: {:?} ({})",
-            actual,
-            if self.native_nv12 {
+            camera.frame_format(),
+            if native_nv12 {
                 "zero-copy direct upload path"
             } else {
                 "RGB decode fallback path"
             }
         );
+        Ok((camera, native_nv12, caps))
+    }
 
+    /// 把一条已打开的流装到自身状态上。诊断计数每次（重）开流都清零。
+    fn install_stream(
+        &mut self,
+        device: &DeviceInfo,
+        chosen: FormatInfo,
+        preference: &FormatPreference,
+        camera: Camera,
+        native_nv12: bool,
+        caps: DeviceCapabilities,
+        negotiated_fps: u32,
+    ) {
         self.camera = Some(camera);
         self.is_open = true;
+        self.native_nv12 = native_nv12;
         // 记下**声称**的帧率。它只作为实测前的初值，以及实测样本不足时的兜底。
-        self.negotiated_fps = chosen.fps;
+        self.negotiated_fps = negotiated_fps;
         self.source_periods.clear();
         self.last_source_ts = None;
         self.opened_device = Some(device.clone());
         self.opened_preference = *preference;
+        self.cached_capabilities = Some((device.clone(), caps));
         self.fallback_format = self.current_format_info;
         self.current_format_info = Some(chosen);
-
-        // 每次（重）开流都重置诊断状态：旧流的丢帧统计对新流没有意义。
         self.frame_stats.clear();
         self.drop_log.clear();
         self.frame_rate_estimator.reset();
         self.ewma_fps.reset();
         self.pacing_target = self.effective_pacing_target();
         self.pacing = PacingController::new(self.pacing_target);
-        Ok(())
+    }
+
+    /// 用已选定的精确媒体类型打开设备（不重新协商格式）。
+    ///
+    /// 先释放旧流再创建新的 `Camera`，避免同设备二次占用；若新流创建失败且之前
+    /// 有活跃流，则尝试恢复旧流，使 `set_format` 在调用方看来是原子的。
+    fn open_selected(
+        &mut self,
+        device: &DeviceInfo,
+        chosen: FormatInfo,
+        preference: &FormatPreference,
+    ) -> Result<()> {
+        let previous = self.snapshot_stream();
+        self.close();
+
+        match Self::build_stream(device, chosen) {
+            Ok((camera, native_nv12, caps)) => {
+                self.install_stream(
+                    device,
+                    chosen,
+                    preference,
+                    camera,
+                    native_nv12,
+                    caps,
+                    chosen.fps,
+                );
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(previous) = previous {
+                    match Self::build_stream(&previous.device, previous.format) {
+                        Ok((camera, native_nv12, caps)) => {
+                            self.install_stream(
+                                &previous.device,
+                                previous.format,
+                                &previous.preference,
+                                camera,
+                                native_nv12,
+                                caps,
+                                previous.negotiated_fps,
+                            );
+                            log::warn!(
+                                "Format switch to {} failed ({error}); previous stream restored",
+                                chosen.label()
+                            );
+                        }
+                        Err(restore_error) => {
+                            // 旧流也回不来：如实报告双重失败，不假装一切正常。
+                            log::error!(
+                                "Format switch to {} failed ({error}) and previous stream could not be restored ({restore_error})",
+                                chosen.label()
+                            );
+                        }
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     /// 按数字索引与目标分辨率打开摄像头（兼容旧调用方式）。
@@ -1012,12 +1156,7 @@ impl CameraManager {
             };
         }
         let device = self.opened_device.clone().ok_or(CameraError::NotOpen)?;
-        let preference = FormatPreference {
-            resolution: Some(format.resolution),
-            min_fps: format.fps,
-            prefer_nv12: format.is_nv12(),
-            strict_format: true,
-        };
+        let preference = format_preference_for(format);
         match self.open_selected(&device, format, &preference) {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -1097,21 +1236,27 @@ impl CameraManager {
             .matrix())
     }
 
+    /// 流活跃时用开流时缓存的能力表，避免二次占用设备。
+    fn query_capabilities_for_open_device(
+        &self,
+        device: &DeviceInfo,
+    ) -> Result<DeviceCapabilities> {
+        if let Some((cached_device, caps)) = &self.cached_capabilities {
+            if cached_device == device {
+                return Ok(caps.clone());
+            }
+        }
+        #[cfg(feature = "dx")]
+        if self.gpu.is_some() {
+            return crate::dx::DxCapture::capabilities(device);
+        }
+        self.capabilities(device)
+    }
+
     /// 启用自适应分辨率/帧率：按消费者负载自动在能力范围内切换档位。
     pub fn enable_adaptive(&mut self, policy: crate::device::AdaptivePolicy) -> Result<()> {
-        #[cfg(feature = "dx")]
-        let caps = if self.gpu.is_some() {
-            let device = self.opened_device.as_ref().ok_or(CameraError::NotOpen)?;
-            crate::dx::DxCapture::capabilities(device)?
-        } else {
-            let device = self.opened_device.as_ref().ok_or(CameraError::NotOpen)?;
-            self.capabilities(device)?
-        };
-        #[cfg(not(feature = "dx"))]
-        let caps = {
-            let device = self.opened_device.as_ref().ok_or(CameraError::NotOpen)?;
-            self.capabilities(device)?
-        };
+        let device = self.opened_device.clone().ok_or(CameraError::NotOpen)?;
+        let caps = self.query_capabilities_for_open_device(&device)?;
         let mut selector = crate::quality::AdaptiveSelector::new(policy);
         selector.set_formats(caps.formats().to_vec());
         if let Some(format) = self.current_format_info {
@@ -1132,6 +1277,9 @@ impl CameraManager {
 
     /// 根据当前背压负载向自适应控制器喂数，必要时切换格式。
     /// 被 `set_feedback` 与取帧路径自动调用，通常无需手动调用。
+    ///
+    /// 切换结果必须回传选择器：成功才 `set_current` 推进档位，失败则 `reject`
+    /// 保留旧档位并重启冷却，避免"选择器以为成功、永远不会重试"。
     fn update_adaptive(&mut self, utilization: f32) {
         let recommended = self
             .adaptive
@@ -1141,10 +1289,30 @@ impl CameraManager {
             return;
         };
         if Some(recommended) == self.current_format_info {
+            if let Some(selector) = self.adaptive.as_mut() {
+                selector.set_current(recommended);
+            }
             return;
         }
-        // 统一走 set_format，自动适配 CPU / GPU 两条路径。
-        let _ = self.set_format(recommended);
+        // 统一走 set_format，自动适配 CPU / GPU 两条路径；失败原因由它记入
+        // last_switch_error，这里额外打日志并回传给选择器。
+        match self.set_format(recommended) {
+            Ok(()) => {
+                log::info!("Adaptive format switch succeeded: {}", recommended.label());
+                if let Some(selector) = self.adaptive.as_mut() {
+                    selector.set_current(recommended);
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "Adaptive format switch to {} failed: {error}",
+                    recommended.label()
+                );
+                if let Some(selector) = self.adaptive.as_mut() {
+                    selector.reject(recommended);
+                }
+            }
+        }
     }
 
     /// 用原生 Media Foundation + D3D11 路径打开摄像头（零 CPU 拷贝的 GPU 纹理）。
@@ -1160,6 +1328,8 @@ impl CameraManager {
         with_dx12: bool,
     ) -> Result<()> {
         self.close();
+        // 设备此刻空闲：先把能力表读出来缓存，流活跃后就不再二次打开设备。
+        let caps = crate::dx::DxCapture::capabilities(device).ok();
         let target = preference.resolution.unwrap_or(Resolution::new(640, 480));
         let capture = crate::dx::DxCapture::open(
             device,
@@ -1168,6 +1338,7 @@ impl CameraManager {
             preference.min_fps,
             with_dx12,
         )?;
+        self.cached_capabilities = caps.map(|caps| (device.clone(), caps));
         self.negotiated_fps = capture.fps();
         self.gpu = Some(capture);
         self.is_open = true;
@@ -1193,6 +1364,7 @@ impl CameraManager {
             })?;
         let format = selection.chosen;
         self.close();
+        self.cached_capabilities = Some((device.clone(), caps));
         let capture = crate::dx::DxCapture::open_format(device, &format, with_dx12)?;
         self.negotiated_fps = capture.fps();
         self.gpu = Some(capture);
@@ -1253,6 +1425,7 @@ impl CameraManager {
         }
         self.is_open = false;
         self.native_nv12 = false;
+        self.cached_capabilities = None;
     }
 
     #[must_use]

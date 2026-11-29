@@ -12,8 +12,9 @@
 //!
 //! # 为什么不并进 core
 //!
-//! `zephyra-core` 无外部依赖（`cargo tree -p zephyra-core --depth 1` 恰好两行：
-//! 自身与零 workspace 依赖的 `zephyra-vector`）。CSS 解析器迟早要引 crate，
+//! `zephyra-core` 外部依赖极少（`cargo tree -p zephyra-core --depth 1` 恰好出现三行：
+//! `zephyra-core` / `zephyra-vector` / `rayon`；`zephyra-vector` 仍只依赖 `ab_glyph` / `bytemuck`；
+//! `forbid(unsafe_code)` 不变——rayon 是安全依赖，我们的源码仍零 unsafe）。CSS 解析器迟早要引 crate，
 //! 所以它必须住在这里。
 //!
 //! # 两种模式，一份 IR
@@ -31,6 +32,8 @@
 
 pub mod anim;
 pub mod apply;
+/// ZST1 blob → `StyleSheet` (WP-F). Release entry point; no dev-parser dependency.
+pub mod decode;
 pub mod ir;
 /// P1: 伪状态位标志、结构化伪类与 zstyle 原生 motion 词汇表。
 pub mod state;

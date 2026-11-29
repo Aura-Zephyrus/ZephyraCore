@@ -24,9 +24,11 @@
 //!
 //! 指针事件取自 Windows 触控交互开发人员指南的「指针事件」一节：
 //! **按下 / 抬起 / 移动 / 进入 / 退出 / 取消 / 捕获丢失 / 滚轮**。
-//! 本模块覆盖其中「按下 / 抬起 / 移动 / 取消」四类 —— 「进入 / 退出」在
-//! 保留式 UI 里由命中测试的悬停变化表达（「捕获丢失」由路由器的按下捕获
-//! 语义表达），滚轮走另一条通道（[`crate::input::router`] 之外的 scroll）。
+//! 本模块覆盖「按下 / 抬起 / 移动 / 取消 / 捕获丢失」五类 —— 「进入 / 退出」
+//! 在保留式 UI 里由命中测试的悬停变化表达，滚轮走另一条通道
+//! （[`crate::input::router`] 之外的 scroll）。
+//! 「捕获丢失」是终态而非布尔标记：它和「取消」都要回滚按下态，但路由层给出
+//! **两条不同的事件**，且两者都绝不合成点击。
 //!
 //! 指南的两条硬要求落在本模块上：
 //!
@@ -87,6 +89,22 @@ pub enum PointerPhase {
     ///
     /// 正确的语义是「**这一下不算数**」：清掉按下态、**不**产出点击。
     Cancel,
+    /// 指针捕获**丢失**（A06，Win32 `WM_POINTERCAPTURECHANGED` 的核心对应）。
+    ///
+    /// # 与 `Cancel` 的区别
+    ///
+    /// `Cancel` 是「交互被系统**异常抢走**」（三指/四指系统手势）；
+    /// `CaptureLost` 是「窗口**不再收到**这根指针的后续事件」（捕获被别的窗口/
+    /// 系统接管）。两者都要做**按下态回滚**，且都**绝不**合成点击，但它们是
+    /// **两条不同的路由事件**：
+    ///
+    /// - `Cancel` → `RoutedEvent::Release { released: None }`
+    /// - `CaptureLost` → `RoutedEvent::CaptureLost { pressed }`
+    ///
+    /// 宿主若要区分「系统抢走手势」与「捕获丢失」（例如前者给系统动画、后者
+    /// 回滚拖拽预览），可以分别监听。MCP 的 `touch cancel` 是 **A19**（只映射到
+    /// `Cancel`），**不是**本变体 —— 别用桥的取消命令声称验证了捕获丢失。
+    CaptureLost,
 }
 
 /// 鼠标、或 OS 没有报告压力时使用的默认压力（量程中点）。
@@ -142,6 +160,74 @@ pub struct PointerEvent {
 
 /// 同时跟踪的指针上限。触控设备实际 ≤10 点；手势消费 ≤2 点。
 pub const MAX_POINTERS: usize = 8;
+
+// ─────────── 指针元数据 sidecar ───────────
+//
+// 热路径的 [`PointerEvent`] 必须保持 40 字节（模块头的性能预算），因此
+// 「这根指针是不是主指针 / 属于第几个输入帧 / 见过多少历史 / 是否低置信度」
+// 这类**不参与手势判据热路径**的信息放进按 `pointer_id` 索引的 sidecar。
+
+/// `PointerMeta.flags` 位：这个 id 来自触摸（掌面启发式只统计触摸接触点）。
+pub const POINTER_META_FLAG_TOUCH: u8 = 1 << 0;
+/// `PointerMeta.flags` 位：低置信度接触（掌面拒绝命中后由 sidecar 置位）。
+pub const POINTER_META_FLAG_LOW_CONFIDENCE: u8 = 1 << 1;
+
+/// 掌面拒绝的活跃接触点下限（C07）：少于这个数不做启发式。
+pub const PALM_MIN_CONTACTS: usize = 4;
+/// 掌面拒绝的包围跨度上限（物理 px）：跨度小于它才算「掌面」而不是多指操作。
+///
+/// 指南的回退判据正是「≥4 个接触点 + 跨度 < 300px」。跨度取包围盒宽/高的较大
+/// 值 —— 手指摊开贴住屏幕时宽高都会很小，而真正的多指操作（例如两指缩放）
+/// 触点是分开的。
+pub const PALM_SPAN_PX: f32 = 300.0;
+
+/// 单个指针的**元数据**（不进 40 字节的 [`PointerEvent`]）。
+///
+/// 由 [`PointerMetaStore`] 在 Down 时登记、Move 时累计历史、Up/Cancel/
+/// CaptureLost 时注销。`InputRouter` 通过 `pointer_meta(id)` / `pointer_metas()`
+/// 暴露它，供宿主填入应用面 `InputState`（该字段由 fx / 可观测性所有者接线，
+/// 本组只提供核心侧数据源，详见 `frame_id` 说明）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PointerMeta {
+    /// 与 [`PointerEvent::id`] 相同的指针身份。
+    pub pointer_id: u64,
+    /// 当前**主**接触：最先按下且仍未抬起的那一根。它抬起后按 `frame_id`
+    /// 最早者递补。
+    pub is_primary: bool,
+    /// 输入帧序号（Down 时分配，从 1 递增）。同一根手指的
+    /// Down→Move→Up 共用同一个值；原生 `WM_POINTER` 路径下同一 OS 帧的多个
+    /// 接触点将来可共享它，当前核心按 Down 逐个分配。
+    pub frame_id: u64,
+    /// 这根指针累计收到的事件数（Down 记 1，之后每个 Move/Up/Cancel/
+    /// CaptureLost 加 1）。用于诊断「历史是否足够」，不参与手势阈值。
+    pub history_count: u32,
+    /// [`POINTER_META_FLAG_TOUCH`] / [`POINTER_META_FLAG_LOW_CONFIDENCE`] 等标志位。
+    pub flags: u8,
+}
+
+impl PointerMeta {
+    /// 是否来自触摸。
+    #[inline]
+    pub fn is_touch(&self) -> bool {
+        self.flags & POINTER_META_FLAG_TOUCH != 0
+    }
+
+    /// 是否被掌面启发式判为低置信度。
+    #[inline]
+    pub fn is_low_confidence(&self) -> bool {
+        self.flags & POINTER_META_FLAG_LOW_CONFIDENCE != 0
+    }
+
+    /// 置位/清除低置信度标志。
+    #[inline]
+    pub fn set_low_confidence(&mut self, low: bool) {
+        if low {
+            self.flags |= POINTER_META_FLAG_LOW_CONFIDENCE;
+        } else {
+            self.flags &= !POINTER_META_FLAG_LOW_CONFIDENCE;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -241,6 +327,200 @@ impl PointerTable {
     #[inline]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, f32, f32)> + '_ {
         self.slots.iter().flatten().map(|s| (s.id, s.x, s.y))
+    }
+}
+
+/// `PointerMeta` 的定长 sidecar，以 `pointer_id` 索引（无哈希、无堆分配）。
+///
+/// 与 [`PointerTable`] 同步维护，但**不复制任何热路径字段** —— `PointerEvent`
+/// 因此保持 40 字节。
+#[derive(Clone)]
+pub(crate) struct PointerMetaStore {
+    entries: [Option<PointerMeta>; MAX_POINTERS],
+    next_frame_id: u64,
+    /// 掌面启发式一旦命中就锁存，直到**所有接触点抬起后的下一次 Down** 才解除。
+    ///
+    /// 为什么不随接触点减少立即解除：第 4 根手指按下时命中掌面，随后 4 根手指
+    /// 陆续抬起；若第 4 次 Up 时锁存已清掉，那一下就会合成一次点击 —— 正是
+    /// 「手掌按在屏幕上却误触按钮」的故障。
+    palm_latched: bool,
+}
+
+impl PointerMetaStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: [None; MAX_POINTERS],
+            next_frame_id: 0,
+            palm_latched: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_some()).count()
+    }
+
+    /// 登记一次 Down。新的一轮（上一轮所有指针都已抬起）会清掉掌面锁存。
+    /// 返回分配给这次 Down 的 `frame_id`。
+    pub(crate) fn down(&mut self, id: u64, source: PointerSource) -> u64 {
+        // 先取不可变快照：下面要拿 entries.iter_mut()，在可变借用存活期间
+        // 再调 self.primary_id() 会触发 E0502。primary 在这几行之间不会变化。
+        let existing_primary = self.primary_id();
+        if self.len() == 0 {
+            self.palm_latched = false;
+        }
+        // 同 id 的重复 Down（缺 Up 的外设行为）原位覆盖，不新增帧号之外的槽。
+        if let Some(meta) = self
+            .entries
+            .iter_mut()
+            .find_map(|e| e.as_mut().filter(|m| m.pointer_id == id))
+        {
+            self.next_frame_id += 1;
+            meta.frame_id = self.next_frame_id;
+            meta.history_count = 1;
+            meta.is_primary = existing_primary.is_none_or(|p| p == id);
+            if source == PointerSource::Touch {
+                meta.flags |= POINTER_META_FLAG_TOUCH;
+            }
+            return meta.frame_id;
+        }
+        let is_primary = self.primary_id().is_none();
+        self.next_frame_id += 1;
+        let frame_id = self.next_frame_id;
+        let flags = if source == PointerSource::Touch {
+            POINTER_META_FLAG_TOUCH
+        } else {
+            0
+        };
+        let meta = PointerMeta {
+            pointer_id: id,
+            is_primary,
+            frame_id,
+            history_count: 1,
+            flags,
+        };
+        // 找一个空槽（满表时忽略，与 PointerTable 的防御兜底一致）。
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.is_none()) {
+            *slot = Some(meta);
+        }
+        frame_id
+    }
+
+    /// 累计一次事件历史。未知 id 忽略。
+    #[inline]
+    pub(crate) fn note_event(&mut self, id: u64) {
+        if let Some(meta) = self
+            .entries
+            .iter_mut()
+            .find_map(|e| e.as_mut().filter(|m| m.pointer_id == id))
+        {
+            meta.history_count = meta.history_count.saturating_add(1);
+        }
+    }
+
+    /// 注销一个指针。主指针抬起时，`frame_id` 最早的剩余指针递补为主。
+    pub(crate) fn remove(&mut self, id: u64) {
+        let was_primary = self.get(id).map(|m| m.is_primary).unwrap_or(false);
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.as_ref().is_some_and(|m| m.pointer_id == id))
+        {
+            *slot = None;
+        }
+        if was_primary {
+            let successor = self
+                .entries
+                .iter()
+                .filter_map(|e| *e)
+                .min_by_key(|m| m.frame_id)
+                .map(|m| m.pointer_id);
+            if let Some(succ) = successor {
+                if let Some(meta) = self
+                    .entries
+                    .iter_mut()
+                    .find_map(|e| e.as_mut().filter(|m| m.pointer_id == succ))
+                {
+                    meta.is_primary = true;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: u64) -> Option<PointerMeta> {
+        self.entries
+            .iter()
+            .filter_map(|e| *e)
+            .find(|m| m.pointer_id == id)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = PointerMeta> + '_ {
+        self.entries.iter().filter_map(|e| *e)
+    }
+
+    #[inline]
+    pub(crate) fn primary_id(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .filter_map(|e| *e)
+            .find(|m| m.is_primary)
+            .map(|m| m.pointer_id)
+    }
+
+    #[inline]
+    pub(crate) fn palm_active(&self) -> bool {
+        self.palm_latched
+    }
+
+    /// 当前活跃的**触摸**接触点数（掌面拒绝的计数来源）。
+    #[inline]
+    pub(crate) fn active_touch_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter_map(|e| *e)
+            .filter(|m| m.is_touch())
+            .count()
+    }
+
+    /// 掌面启发式（C07）：活跃**触摸**接触点 ≥4 且包围跨度 <300px ⇒ 低置信度。
+    ///
+    /// 命中后锁存，并给所有活跃接触点置 `POINTER_META_FLAG_LOW_CONFIDENCE`；
+    /// 调用方（recognizer / router）据此抑制 Tap / Click。返回当前是否低置信度。
+    pub(crate) fn apply_palm(&mut self, table: &PointerTable) -> bool {
+        if !self.palm_latched {
+            let (mut n, mut min_x, mut min_y, mut max_x, mut max_y) =
+                (0usize, f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (id, x, y) in table.iter() {
+                if !self.get(id).is_some_and(|m| m.is_touch()) {
+                    continue;
+                }
+                n += 1;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            let span = (max_x - min_x).max(max_y - min_y);
+            if n >= PALM_MIN_CONTACTS && span < PALM_SPAN_PX {
+                self.palm_latched = true;
+            }
+        }
+        let low = self.palm_latched;
+        if low {
+            // 只给仍在册的接触点置位；已抬起的 id 留着 low 位也无害（下次
+            // Down 会原位重建），但这里顺手清掉，避免 sidecar 快照误导应用。
+            for meta in self.entries.iter_mut().filter_map(|e| e.as_mut()) {
+                meta.set_low_confidence(table.position_of(meta.pointer_id).is_some());
+            }
+        }
+        low
+    }
+
+    /// 全量复位。
+    pub(crate) fn clear(&mut self) {
+        *self = Self::new();
     }
 }
 

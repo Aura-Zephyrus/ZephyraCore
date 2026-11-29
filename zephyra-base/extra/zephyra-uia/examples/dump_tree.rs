@@ -46,32 +46,40 @@ fn main() -> windows::core::Result<()> {
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
 
-    // 找目标窗口：桌面的子元素里，标题里含 `filter` 的那个。
+    // 找目标窗口：桌面的子元素里，标题里含 `filter` 的那些。
     //
-    // 过滤串为空时**列出全部**桌面窗口 —— 否则「没找到」这件事没法排查：
-    // 到底是窗口不在这儿，还是标题对不上。
+    // 过滤串为空时**全部**都收下、逐个 dump —— 与模块文档「不给参数 dump
+    // 整个桌面」一致；早先只取第一个匹配窗口，参数为空时偷偷退化成单窗口。
     let root = unsafe { automation.GetRootElement()? };
     let cond = unsafe { automation.CreateTrueCondition()? };
     let children = unsafe { root.FindAll(TreeScope_Children, &cond)? };
-    let mut target: Option<IUIAutomationElement> = None;
+    let mut targets: Vec<IUIAutomationElement> = Vec::new();
     for i in 0..unsafe { children.Length()? } {
         let el = unsafe { children.GetElement(i)? };
         let name = bstr(unsafe { el.CurrentName()? });
         if filter.is_empty() || name.contains(filter) {
             println!("窗口：{name}");
-            if target.is_none() {
-                target = Some(el);
-            }
+            targets.push(el);
             if !filter.is_empty() {
                 break;
             }
         }
     }
-    let Some(target) = target else {
+    if targets.is_empty() {
         println!("没找到标题含 {filter:?} 的窗口");
         return Ok(());
-    };
+    }
+    for target in &targets {
+        dump_target(&automation, target)?;
+    }
+    Ok(())
+}
 
+/// dump 一个窗口的元素树：从「客户端在跟谁说话」一直读到每个后代的图案。
+fn dump_target(
+    automation: &IUIAutomation,
+    target: &IUIAutomationElement,
+) -> windows::core::Result<()> {
     // 客户端到底在跟**谁**说话？
     //
     // 这条很重要：窗口「看得见」不等于「跟我们的提供者说话」—— 系统默认的

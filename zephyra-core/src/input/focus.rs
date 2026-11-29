@@ -171,11 +171,12 @@ impl FocusState {
                 let pos = order.iter().position(|k| k == cur);
                 match pos {
                     Some(i) if !shift => order[(i + 1) % order.len()].clone(),
-                    Some(i) if shift => order[(i + order.len() - 1) % order.len()].clone(),
-                    // 焦点节点不在本棵树的可聚焦列表里（树结构变了）：
-                    // 从首/尾重新进。
-                    Some(_) if !shift => order[0].clone(),
-                    Some(_) => order[order.len() - 1].clone(),
+                    Some(i) => order[(i + order.len() - 1) % order.len()].clone(),
+                    // `position` 找不到时返回 `None`（不是 `Some(_)`）：焦点节点
+                    // 不在本棵树的可聚焦列表里（树结构变了）。按 shift 从尾/首
+                    // 重新进 —— 原来的 `Some(_)` 分支永远不可达，shift 时会错误
+                    // 地跳到第一个而不是最后一个。
+                    None if shift => order[order.len() - 1].clone(),
                     None => order[0].clone(),
                 }
             }
@@ -287,3 +288,73 @@ fn find_node_mut<'a>(node: &'a mut Node, key: &ElementKey) -> Option<&'a mut Nod
 #[cfg(test)]
 #[path = "../../tests/unit/focus.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stale_focus_regression_tests {
+    use super::*;
+    use crate::context::{dark_context, Context};
+    use crate::element::Element;
+    use crate::id::{ElementKey, NodeTag};
+    use crate::property::PropertyValue;
+    use crate::props::FOCUSABLE;
+
+    fn ctx() -> Context<'static> {
+        dark_context()
+    }
+
+    fn focus_name(fs: &FocusState) -> Option<&str> {
+        match fs.focused() {
+            Some(ElementKey::Name(s)) => Some(*s),
+            _ => None,
+        }
+    }
+
+    /// 先聚焦 `a`，再把树换成只含 `c` / `d` 的新树 —— 旧焦点从此"陈旧"
+    /// （`position` 返回 `None`），正是 `tab` 注释描述的场景。
+    fn stale_focus_state() -> FocusState {
+        let old = Element::new(NodeTag::Box)
+            .with_key("old")
+            .with_children([Element::new(NodeTag::Control)
+                .with_key("a")
+                .with(&FOCUSABLE, PropertyValue::bool(true))]);
+        let mut old_root = Node::from_element(&old);
+        let mut fs = FocusState::new();
+        assert!(fs.tab(&mut old_root, false, ctx()));
+        assert_eq!(focus_name(&fs), Some("a"));
+        fs
+    }
+
+    fn replaced_tree() -> Node {
+        Node::from_element(
+            &Element::new(NodeTag::Box).with_key("new").with_children([
+                Element::new(NodeTag::Control)
+                    .with_key("c")
+                    .with(&FOCUSABLE, PropertyValue::bool(true)),
+                Element::new(NodeTag::Control)
+                    .with_key("d")
+                    .with(&FOCUSABLE, PropertyValue::bool(true)),
+            ]),
+        )
+    }
+
+    #[test]
+    fn shift_tab_with_stale_focus_starts_from_last() {
+        let mut fs = stale_focus_state();
+        let mut root = replaced_tree();
+        assert!(fs.tab(&mut root, true, ctx()));
+        assert_eq!(
+            focus_name(&fs),
+            Some("d"),
+            "陈旧焦点 + Shift+Tab 必须从末尾重新进（原来落到第一个）"
+        );
+        assert!(fs.focused().is_some());
+    }
+
+    #[test]
+    fn tab_with_stale_focus_starts_from_first() {
+        let mut fs = stale_focus_state();
+        let mut root = replaced_tree();
+        assert!(fs.tab(&mut root, false, ctx()));
+        assert_eq!(focus_name(&fs), Some("c"), "正向仍从头开始，行为不变");
+    }
+}
